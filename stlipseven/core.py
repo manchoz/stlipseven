@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """High-level orchestration API for StlipSeven (CLI & future GUI backend)."""
 
 from __future__ import annotations
@@ -211,29 +213,39 @@ def create_projects_from_tp7(
     if on_stage:
         on_stage(f"Connecting to TP-7 over USB MTP (selector: {tp7_selector or 'latest'})")
 
-    download_dir = resolved_out / "_tp7_downloads" if keep_downloaded_wav else Path(tempfile.mkdtemp())
-    local_wav, tp7_file = download_tp7_wav(
-        destination_dir=download_dir,
-        selector=tp7_selector,
-    )
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if keep_downloaded_wav:
+        download_dir = resolved_out / "_tp7_downloads"
+    else:
+        tmp_dir = tempfile.TemporaryDirectory(prefix="stlipseven_tp7_")
+        download_dir = Path(tmp_dir.name)
 
-    if on_stage:
-        on_stage(f"Downloaded '{tp7_file.display_path}' ({tp7_file.size_bytes:,} bytes)")
+    try:
+        local_wav, tp7_file = download_tp7_wav(
+            destination_dir=download_dir,
+            selector=tp7_selector,
+        )
 
-    cfg = ProjectConfig(
-        source_wav=local_wav,
-        output_dir=resolved_out,
-        project_name=project_name or local_wav.stem,
-        daw=daw,  # type: ignore[arg-type]
-        threshold_db=threshold_db,
-        bpm=bpm,
-        key=key,
-        warp_clips=warp_clips,
-        align_grid=align_grid,
-        tempo_track=tempo_track,
-        include_silent_tracks=include_silent_tracks,
-        profile=profile,
-        track_names=track_names or {},
-    )
-    proj_result = create_projects_from_wav(cfg, on_stage=on_stage)
-    return proj_result, tp7_file
+        if on_stage:
+            on_stage(f"Downloaded '{tp7_file.display_path}' ({tp7_file.size_bytes:,} bytes)")
+
+        cfg = ProjectConfig(
+            source_wav=local_wav,
+            output_dir=resolved_out,
+            project_name=project_name or local_wav.stem,
+            daw=daw,  # type: ignore[arg-type]
+            threshold_db=threshold_db,
+            bpm=bpm,
+            key=key,
+            warp_clips=warp_clips,
+            align_grid=align_grid,
+            tempo_track=tempo_track,
+            include_silent_tracks=include_silent_tracks,
+            profile=profile,
+            track_names=track_names or {},
+        )
+        proj_result = create_projects_from_wav(cfg, on_stage=on_stage)
+        return proj_result, tp7_file
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()

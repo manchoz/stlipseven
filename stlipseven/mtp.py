@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """Teenage Engineering TP-7 USB & MTP (Media Transfer Protocol) integration."""
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Sequence
 
-from .models import TP7DeviceFile, TP7UsbDevice
+from .models import TP7DeviceFile, TP7UsbDevice, sanitize_path_component
 
 # Teenage Engineering USB Vendor ID (0x2367 = 9063)
 TE_USB_VENDOR_ID = 0x2367
@@ -331,9 +333,19 @@ def download_tp7_wav(
         all_files = list_tp7_wav_files()
         target_file = select_tp7_file(all_files, selector=selector)
 
+    if target_file.file_id < 0:
+        raise TP7MtpError(f"Invalid MTP file ID: {target_file.file_id}")
+
+    raw_leaf = os.path.basename(target_file.filename.replace("\\", "/")).strip()
+    safe_name = sanitize_path_component(raw_leaf, fallback="tp7_recording.wav")
+    if not safe_name.lower().endswith(".wav"):
+        safe_name = f"{safe_name}.wav"
+
     dest_folder = Path(destination_dir).expanduser().resolve()
     dest_folder.mkdir(parents=True, exist_ok=True)
-    local_path = dest_folder / Path(target_file.filename).name
+    local_path = (dest_folder / safe_name).resolve()
+    if local_path.parent != dest_folder:
+        raise TP7MtpError(f"Unsafe target filename from MTP device: {target_file.filename!r}")
 
     proc = subprocess.run(
         [mtp_getfile_bin, str(target_file.file_id), str(local_path)],

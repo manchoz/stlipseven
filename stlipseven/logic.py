@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """Apple Logic Pro (.logicx bundle, .fcpxml, and .tl) multitrack project generator."""
 
 from __future__ import annotations
@@ -22,6 +24,8 @@ from .models import (
     CueMarker,
     StereoPairInfo,
     WavAnalysis,
+    sanitize_path_component,
+    sanitize_xml_text,
 )
 
 # Channel strip IDs for Audio 1 .. Audio 6 in 05 Multi-Track Stereo Production.logicx
@@ -60,12 +64,11 @@ def _find_logic_template_bundle() -> Path | None:
 
 
 def _xml_escape(text: str) -> str:
-    return (
-        text.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
+    return sanitize_xml_text(text)
+
+
+def _opentl_escape(text: str) -> str:
+    return text.replace('"', "'").replace("\r", " ").replace("\n", " ")
 
 
 def _format_rational_seconds(num_frames: int, sample_rate: int) -> str:
@@ -599,7 +602,7 @@ def generate_logic_opentl(
     region_frames = max(1, analysis.num_frames - clamped_offset)
     lines: list[str] = [
         "OpenTL Version=1.2",
-        f'ProjectName="{project_name}"',
+        f'ProjectName="{_opentl_escape(project_name)}"',
         f"SampleRate={analysis.sample_rate}",
         f"BitDepth={analysis.bit_depth}",
         "FrameRate=25",
@@ -610,11 +613,11 @@ def generate_logic_opentl(
         lines.extend(
             [
                 f"[Track {idx}]",
-                f'TrackName="{pair.name}"',
+                f'TrackName="{_opentl_escape(pair.name)}"',
                 "ChannelMode=Stereo",
                 f"SourceChannels={pair.left_channel}-{pair.right_channel}",
-                f'AudioFile="{abs_wav_path.name}"',
-                f'AudioFilePath="{abs_wav_path}"',
+                f'AudioFile="{_opentl_escape(abs_wav_path.name)}"',
+                f'AudioFilePath="{_opentl_escape(str(abs_wav_path))}"',
                 f"StartSample={clamped_offset}",
                 f"LengthSamples={region_frames}",
                 f"PeakdBFS={pair.peak_dbfs:.2f}",
@@ -647,16 +650,21 @@ def generate_logic_project(
         (logic_project_dir, logicx_bundle_path, fcpxml_path, opentl_path)
     """
     base_out = Path(output_dir).expanduser().resolve()
+    safe_name = sanitize_path_component(project_name)
     folder_name = (
-        project_name
-        if project_name.endswith(" Logic Project")
-        else f"{project_name} Logic Project"
+        safe_name
+        if safe_name.endswith(" Logic Project")
+        else f"{safe_name} Logic Project"
     )
-    logic_project_dir = base_out / folder_name
+    logic_project_dir = (base_out / folder_name).resolve()
+    if not logic_project_dir.is_relative_to(base_out):
+        raise ValueError(f"Unsafe Logic project output path: {logic_project_dir}")
     logic_project_dir.mkdir(parents=True, exist_ok=True)
 
-    bundle_name = project_name if project_name.endswith(".logicx") else f"{project_name}.logicx"
-    bundle_path = logic_project_dir / bundle_name
+    bundle_name = safe_name if safe_name.endswith(".logicx") else f"{safe_name}.logicx"
+    bundle_path = (logic_project_dir / bundle_name).resolve()
+    if bundle_path.parent != logic_project_dir:
+        raise ValueError(f"Unsafe .logicx bundle path: {bundle_path}")
 
     # If a template .logicx exists on macOS, copy its base structure first
     template_bundle = _find_logic_template_bundle()
@@ -798,19 +806,19 @@ def generate_logic_project(
         plistlib.dump(manifest_data, fp)
 
     # Generate .fcpxml and .tl timelines alongside the .logicx bundle
-    fcpxml_path = logic_project_dir / f"{project_name}.fcpxml"
+    fcpxml_path = logic_project_dir / f"{safe_name}.fcpxml"
     generate_logic_fcpxml(
         fcpxml_path=fcpxml_path,
-        project_name=project_name,
+        project_name=safe_name,
         analysis=analysis,
         stem_files=copied_stems,
         bpm=bpm,
     )
 
-    opentl_path = logic_project_dir / f"{project_name}.tl"
+    opentl_path = logic_project_dir / f"{safe_name}.tl"
     generate_logic_opentl(
         tl_path=opentl_path,
-        project_name=project_name,
+        project_name=safe_name,
         analysis=analysis,
         stem_files=copied_stems,
         offset_frames=offset_frames,

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """Multi-track WAV/BWF/RF64 parser, 12-ch (48kHz) / 6-ch (96kHz) analyzer, and stereo stem writer.
 
 Includes hardware-accelerated macOS Apple Accelerate (vDSP SIMD) analysis, mmap streaming,
@@ -218,6 +220,9 @@ def _parse_adtl_list(data: bytes, cues: dict[int, CueMarker]) -> None:
         offset += 8 + sub_size + (sub_size & 1)
 
 
+_MAX_METADATA_CHUNK_BYTES = 16 * 1024 * 1024  # Cap non-audio metadata chunk reads
+
+
 def _read_wav_headers(fp: BinaryIO) -> dict:
     """Read RIFF/RF64/BW64 WAV chunks and return format metadata plus data chunk location."""
     fp.seek(0, os.SEEK_END)
@@ -249,12 +254,15 @@ def _read_wav_headers(fp: BinaryIO) -> dict:
         chunk_id, chunk_size = struct.unpack("<4sI", chunk_hdr)
         chunk_start = fp.tell()
 
+        remaining_file = max(0, file_size - chunk_start)
+        safe_meta_read = min(chunk_size, remaining_file, _MAX_METADATA_CHUNK_BYTES)
+
         if chunk_id == b"ds64" and chunk_size >= 24:
-            ds64_bytes = fp.read(min(chunk_size, 64))
+            ds64_bytes = fp.read(min(chunk_size, remaining_file, 64))
             _riff64, data64, _sample_count64 = struct.unpack_from("<QQQ", ds64_bytes, 0)
             rf64_data_size = data64
         elif chunk_id == b"fmt ":
-            fmt_bytes = fp.read(chunk_size)
+            fmt_bytes = fp.read(safe_meta_read)
             if len(fmt_bytes) < 16:
                 raise WavFormatError("Malformed 'fmt ' chunk in WAV file.")
             audio_fmt, num_channels, sample_rate, _byte_rate, block_align, bits_per_sample = (
@@ -289,6 +297,8 @@ def _read_wav_headers(fp: BinaryIO) -> dict:
                 )
             if num_channels < 1:
                 raise WavFormatError(f"Invalid channel count: {num_channels}")
+            if sample_rate <= 0:
+                raise WavFormatError(f"Invalid sample rate: {sample_rate}")
 
             fmt_info = {
                 "sample_rate": sample_rate,
@@ -298,13 +308,13 @@ def _read_wav_headers(fp: BinaryIO) -> dict:
                 "block_align": block_align or (num_channels * (bits_per_sample // 8)),
             }
         elif chunk_id == b"bext":
-            bwf_meta = _parse_bext_chunk(fp.read(chunk_size))
+            bwf_meta = _parse_bext_chunk(fp.read(safe_meta_read))
         elif chunk_id == b"acid" and chunk_size >= 24:
-            acid_bytes = fp.read(min(chunk_size, 32))
+            acid_bytes = fp.read(min(chunk_size, remaining_file, 32))
             if len(acid_bytes) >= 24:
                 try:
                     tempo_val = struct.unpack_from("<f", acid_bytes, 20)[0]
-                    if 20.0 <= tempo_val <= 300.0:
+                    if math.isfinite(tempo_val) and 20.0 <= tempo_val <= 300.0:
                         metadata_bpm = float(round(tempo_val, 2))
                     root_midi = struct.unpack_from("<H", acid_bytes, 4)[0]
                     if 0 <= root_midi <= 127:
@@ -312,11 +322,11 @@ def _read_wav_headers(fp: BinaryIO) -> dict:
                 except Exception:
                     metadata_bpm = None
         elif chunk_id == b"cue ":
-            raw_cue_data = fp.read(chunk_size)
+            raw_cue_data = fp.read(safe_meta_read)
         elif chunk_id == b"LIST" and chunk_size >= 4:
             list_type = fp.read(4)
             if list_type == b"adtl":
-                adtl_chunks.append(fp.read(chunk_size - 4))
+                adtl_chunks.append(fp.read(max(0, safe_meta_read - 4)))
         elif chunk_id == b"data":
             data_offset = chunk_start
             if chunk_size == 0xFFFFFFFF and rf64_data_size is not None:

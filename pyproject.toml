@@ -8,11 +8,20 @@ version = "0.1.0"
 description = "Convert Teenage Engineering TP-7 12-track WAV recordings (via local file or USB MTP) into Ableton Live (.als) and Apple Logic Pro (.logicx / .fcpxml) projects with 6 stereo pairs, keeping only tracks with audio."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "GPL-3.0-or-later" }
+license-files = ["LICENSE"]
 authors = [
     { name = "StlipSeven Contributors" }
 ]
 keywords = ["tp-7", "teenage-engineering", "tx-6", "op-xy", "ableton-live", "logic-pro", "multitrack", "wav", "mtp"]
+classifiers = [
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio",
+]
 dependencies = []
 
 [project.optional-dependencies]

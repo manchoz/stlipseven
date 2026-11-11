@@ -77,3 +77,7 @@ stlipseven --help
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## License
+
+StlipSeven is free software released under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full license text.

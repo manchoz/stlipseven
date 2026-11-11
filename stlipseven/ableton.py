@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """Ableton Live (.als) multitrack project generator for TP-7 recordings."""
 
 from __future__ import annotations
@@ -15,7 +17,15 @@ from pathlib import Path
 from typing import Sequence
 
 from .audio import fast_copy_or_clone
-from .models import CueMarker, ROOT_NOTE_ALIASES, ROOT_TO_MIDI_PITCH, StereoPairInfo, WavAnalysis
+from .models import (
+    ROOT_NOTE_ALIASES,
+    ROOT_TO_MIDI_PITCH,
+    CueMarker,
+    StereoPairInfo,
+    WavAnalysis,
+    sanitize_path_component,
+    sanitize_xml_text,
+)
 
 # Distinct Ableton Live track palette colors for the 6 TP-7 stereo pairs
 TP7_PAIR_COLORS: dict[int, int] = {
@@ -239,12 +249,7 @@ def _build_audio_clip_element(
 
 
 def _xml_escape(text: str) -> str:
-    return (
-        text.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-    )
+    return sanitize_xml_text(text)
 
 
 def _build_fallback_liveset_root() -> ET.Element:
@@ -518,10 +523,13 @@ def generate_ableton_project(
         (project_folder_path, als_file_path)
     """
     base_out = Path(output_dir).expanduser().resolve()
+    safe_name = sanitize_path_component(project_name)
     project_folder_name = (
-        project_name if project_name.endswith(" Project") else f"{project_name} Project"
+        safe_name if safe_name.endswith(" Project") else f"{safe_name} Project"
     )
-    project_dir = base_out / project_folder_name
+    project_dir = (base_out / project_folder_name).resolve()
+    if not project_dir.is_relative_to(base_out):
+        raise ValueError(f"Unsafe project output path: {project_dir}")
     samples_imported_dir = project_dir / "Samples" / "Imported"
     project_info_dir = project_dir / "Ableton Project Info"
 
@@ -537,17 +545,25 @@ def generate_ableton_project(
     for pair in active_stems:
         if pair.stem_path is None or not pair.stem_path.is_file():
             raise FileNotFoundError(f"Missing extracted stereo stem for {pair.name}")
-        dest_stem = samples_imported_dir / pair.stem_filename
+        stem_leaf = sanitize_path_component(Path(pair.stem_filename).name, fallback=f"Track_{pair.pair_index:02d}.wav")
+        dest_stem = samples_imported_dir / stem_leaf
         fast_copy_or_clone(pair.stem_path, dest_stem)
-        rel_path = f"Samples/Imported/{pair.stem_filename}"
+        rel_path = f"Samples/Imported/{stem_leaf}"
         project_stems.append((pair, rel_path, dest_stem))
 
-    # Load base Ableton Live template
+    # Load base Ableton Live template (bounded size, falling back on parse/gzip error)
+    _max_als_xml_bytes = 50 * 1024 * 1024
     template_path = _find_ableton_default_template()
+    root: ET.Element | None = None
     if template_path is not None:
-        with gzip.open(template_path, "rb") as fp:
-            root = ET.fromstring(fp.read())
-    else:
+        try:
+            with gzip.open(template_path, "rb") as fp:
+                xml_bytes = fp.read(_max_als_xml_bytes + 1)
+            if len(xml_bytes) <= _max_als_xml_bytes:
+                root = ET.fromstring(xml_bytes)
+        except (OSError, EOFError, zlib.error, ET.ParseError):
+            root = None
+    if root is None:
         root = _build_fallback_liveset_root()
 
     liveset = root.find("LiveSet")
@@ -734,7 +750,7 @@ def generate_ableton_project(
     if next_pointee_el is not None:
         next_pointee_el.attrib["Value"] = str(next_id + 100)
 
-    als_filename = project_name if project_name.endswith(".als") else f"{project_name}.als"
+    als_filename = safe_name if safe_name.endswith(".als") else f"{safe_name}.als"
     als_path = project_dir / als_filename
 
     xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """StlipSeven: TP-7 12-Track WAV to Ableton Live & Apple Logic Pro Project Generator."""
 
 __version__ = "0.1.0"

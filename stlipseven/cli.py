@@ -1,9 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """Command-line interface for StlipSeven."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -168,10 +172,13 @@ def print_project_result(result: ProjectResult) -> None:
 
 def _open_generated_projects(result: ProjectResult) -> None:
     """Open generated project(s) on macOS if --open was passed."""
+    open_bin = shutil.which("open") or ("/usr/bin/open" if Path("/usr/bin/open").is_file() else None)
+    if not open_bin:
+        return
     if result.ableton_als_path and result.ableton_als_path.is_file():
-        subprocess.run(["open", str(result.ableton_als_path)], check=False)
+        subprocess.run([open_bin, str(result.ableton_als_path)], check=False)
     if result.logic_bundle_path and result.logic_bundle_path.exists():
-        subprocess.run(["open", str(result.logic_bundle_path)], check=False)
+        subprocess.run([open_bin, str(result.logic_bundle_path)], check=False)
 
 
 def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
@@ -400,6 +407,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _handle_convert(args: argparse.Namespace) -> int:
     try:
         track_names = _parse_track_names(args.track_name)
+        if args.bpm is not None and (not math.isfinite(args.bpm) or not 5.0 <= args.bpm <= 990.0):
+            raise ValueError(f"--bpm must be a finite number between 5.0 and 990.0 (got {args.bpm}).")
+        if not math.isfinite(args.threshold_db):
+            raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -578,6 +589,8 @@ def _handle_tp7(args: argparse.Namespace) -> int:
 
 def _handle_demo_wav(args: argparse.Namespace) -> int:
     try:
+        if not math.isfinite(args.duration) or args.duration <= 0:
+            raise ValueError(f"--duration must be > 0 (got {args.duration}).")
         active = tuple(
             int(x.strip()) for x in args.active_pairs.split(",") if x.strip()
         )

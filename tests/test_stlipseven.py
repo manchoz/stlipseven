@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """Comprehensive unit and integration tests for StlipSeven."""
 
 from __future__ import annotations
@@ -20,8 +22,14 @@ from stlipseven.core import (
     create_projects_from_tp7,
     create_projects_from_wav,
 )
-from stlipseven.models import ProjectConfig, TP7DeviceFile
+from stlipseven.models import (
+    ProjectConfig,
+    TP7DeviceFile,
+    sanitize_path_component,
+    sanitize_xml_text,
+)
 from stlipseven.mtp import (
+    download_tp7_wav,
     parse_mtp_files_output,
     parse_mtp_folders_output,
     select_tp7_file,
@@ -764,6 +772,53 @@ File ID: 105
                 aurg_lengths.append(struct.unpack_from("<Q", pay, 22)[0])
         self.assertEqual(aurg_offsets, [expected_frames, expected_frames])
         self.assertEqual(aurg_lengths, [n_frames - expected_frames, n_frames - expected_frames])
+
+    def test_security_path_traversal_and_input_sanitization(self) -> None:
+        """Verify path traversal sanitization, XML escaping, MTP filename confinement, and BPM bounds."""
+        self.assertEqual(sanitize_path_component(".."), "TP7_Recording")
+        self.assertEqual(sanitize_path_component("../../evil\x00name"), "evil_name")
+        self.assertEqual(sanitize_xml_text("Bad\x00 & 'Track' <1>\x07"), "Bad &amp; &apos;Track&apos; &lt;1&gt;")
+
+        # Project creation with path-traversal --name must remain inside output_dir
+        wav_path = generate_demo_tp7_wav(
+            self.tmp_dir / "sec_demo.wav",
+            duration_seconds=0.5,
+            active_pairs=(1,),
+        )
+        safe_out = (self.tmp_dir / "confined_out").resolve()
+        res = create_projects_from_wav(
+            ProjectConfig(
+                source_wav=wav_path,
+                output_dir=safe_out,
+                project_name="../../escape_attempt",
+                daw="both",
+            )
+        )
+        assert res.ableton_als_path is not None and res.logic_bundle_path is not None
+        self.assertTrue(res.ableton_als_path.resolve().is_relative_to(safe_out))
+        self.assertTrue(res.logic_bundle_path.resolve().is_relative_to(safe_out))
+
+        # MTP download must confine untrusted filenames inside destination_dir
+        mtp_dest = (self.tmp_dir / "mtp_dest").resolve()
+
+        def fake_getfile(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            Path(cmd[2]).write_bytes(b"RIFF")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch("stlipseven.mtp.find_mtp_binary", return_value="/usr/local/bin/mtp-getfile"),
+            mock.patch("stlipseven.mtp.subprocess.run", side_effect=fake_getfile),
+        ):
+            dl_path, _ = download_tp7_wav(
+                mtp_dest,
+                device_file=TP7DeviceFile(file_id=7, filename="..\\..\\evil.wav", size_bytes=4),
+            )
+        self.assertEqual(dl_path.parent, mtp_dest)
+        self.assertEqual(dl_path.name, "evil.wav")
+
+        # Invalid CLI BPM values must exit with status 2
+        self.assertEqual(cli_main([str(wav_path), "--bpm", "-10"]), 2)
+        self.assertEqual(cli_main([str(wav_path), "--bpm", "nan"]), 2)
 
 
 if __name__ == "__main__":

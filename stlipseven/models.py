@@ -1,7 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
 """Data models for StlipSeven audio analysis, MTP device files, and DAW project generation."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -42,6 +45,27 @@ LOGIC_SIGNATURE_KEYS_MINOR: dict[str, int] = {
     "A": 23, "E": 24, "B": 25, "F#": 26, "C#": 27, "G#": 28, "D#": 29, "EB": 17,
     "BB": 18, "A#": 18, "F": 19, "C": 20, "G": 21, "D": 22,
 }
+
+
+def sanitize_path_component(name: str, fallback: str = "TP7_Recording") -> str:
+    """Sanitize a string into a safe single path component (no slashes, NULs, or '..' traversal)."""
+    leaf = name.strip().replace("\\", "/").rstrip("/").split("/")[-1]
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "_", leaf).strip(". ")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned
+
+
+def sanitize_xml_text(text: str) -> str:
+    """Strip XML-disallowed ASCII control characters and escape XML special characters."""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    return (
+        cleaned.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
 
 
 def parse_key_signature(raw: str) -> tuple[str, str]:
@@ -287,9 +311,8 @@ class ProjectConfig:
 
     @property
     def resolved_project_name(self) -> str:
-        if self.project_name:
-            return self.project_name.strip()
-        return self.source_wav.stem
+        raw = self.project_name.strip() if self.project_name else self.source_wav.stem
+        return sanitize_path_component(raw, fallback="TP7_Recording")
 
     def resolve_key(self, analysis: WavAnalysis) -> tuple[str, str]:
         """Resolve musical key into (root_note, scale_mode)."""
