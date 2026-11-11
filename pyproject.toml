@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stlipseven"
+version = "0.1.0"
+description = "Convert Teenage Engineering TP-7 12-track WAV recordings (via local file or USB MTP) into Ableton Live (.als) and Apple Logic Pro (.logicx / .fcpxml) projects with 6 stereo pairs, keeping only tracks with audio."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "StlipSeven Contributors" }
+]
+keywords = ["tp-7", "teenage-engineering", "tx-6", "op-xy", "ableton-live", "logic-pro", "multitrack", "wav", "mtp"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+stlipseven = "stlipseven.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["stlipseven*"]

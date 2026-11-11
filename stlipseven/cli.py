@@ -1,0 +1,639 @@
+"""Command-line interface for StlipSeven."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from . import __version__
+from .audio import WavFormatError, generate_demo_tp7_wav
+from .core import (
+    NoActiveAudioTracksError,
+    analyze_tp7_wav,
+    create_projects_from_tp7,
+    create_projects_from_wav,
+)
+from .models import ProjectConfig, ProjectResult, WavAnalysis
+from .mtp import (
+    TP7MtpError,
+    detect_te_usb_devices,
+    download_tp7_wav,
+    is_libmtp_available,
+    list_tp7_wav_files,
+)
+
+
+def _format_db(val: float) -> str:
+    if val == float("-inf"):
+        return "   -inf dB"
+    return f"{val:7.1f} dB"
+
+
+def _render_meter_bar(peak_db: float, threshold_db: float, width: int = 20) -> str:
+    """Render an ASCII level meter bar from -90 dBFS to 0 dBFS."""
+    floor_db = -90.0
+    if peak_db == float("-inf") or peak_db <= floor_db:
+        filled = 0
+    else:
+        ratio = min(1.0, max(0.0, (peak_db - floor_db) / (0.0 - floor_db)))
+        filled = int(round(ratio * width))
+    thresh_ratio = min(1.0, max(0.0, (threshold_db - floor_db) / (0.0 - floor_db)))
+    thresh_pos = min(width - 1, max(0, int(round(thresh_ratio * width))))
+
+    chars: list[str] = []
+    for i in range(width):
+        if i == thresh_pos and i >= filled:
+            chars.append("|")
+        elif i < filled:
+            chars.append("#" if peak_db > threshold_db else ".")
+        else:
+            chars.append("-")
+    return "[" + "".join(chars) + "]"
+
+
+def _parse_track_names(items: Sequence[str] | None) -> dict[int, str]:
+    """Parse --track-name entries like '1=OP-XY' or '3:TX-6 Synth'."""
+    result: dict[int, str] = {}
+    if not items:
+        return result
+    for raw in items:
+        sep = "=" if "=" in raw else (":" if ":" in raw else None)
+        if not sep:
+            raise ValueError(
+                f"Invalid --track-name '{raw}'. Expected format '<pair_num>=<name>' (e.g. '1=OP-XY')."
+            )
+        k_str, val = raw.split(sep, 1)
+        pair_idx = int(k_str.strip())
+        if not 1 <= pair_idx <= 6:
+            raise ValueError(f"Stereo pair index must be between 1 and 6 (got {pair_idx}).")
+        result[pair_idx] = val.strip()
+    return result
+
+
+def print_analysis_summary(analysis: WavAnalysis) -> None:
+    """Print a formatted table of the TP-7 WAV file and its 6 stereo pairs."""
+    size_mb = analysis.file_size_bytes / (1024 * 1024)
+    print(f"\nTP-7 Multitrack WAV: {analysis.source_path.name}")
+    print(
+        f"  Format     : {analysis.num_channels} ch | {analysis.sample_rate} Hz | "
+        f"{analysis.bit_depth}-bit {analysis.sample_format.upper()}"
+    )
+    print(
+        f"  Duration   : {analysis.duration_seconds:.2f}s ({analysis.num_frames:,} frames) | "
+        f"{size_mb:.2f} MB"
+    )
+    print(f"  Threshold  : {analysis.threshold_db:.1f} dBFS")
+    bpm_parts: list[str] = []
+    if analysis.detected_bpm is not None:
+        bpm_parts.append(f"{analysis.detected_bpm:.1f} BPM (detected)")
+    elif analysis.estimated_bpm:
+        bpm_parts.append(f"{analysis.estimated_bpm:.1f} BPM")
+    if analysis.metadata_bpm is not None:
+        bpm_parts.append(f"TP-7 Meta: {analysis.metadata_bpm:.1f} BPM")
+    if analysis.tempo_pair_index is not None:
+        bpm_parts.append(f"Anchor: Track {analysis.tempo_pair_index}")
+    if analysis.beat_offset_seconds > 0.0:
+        bpm_parts.append(f"Beat Offset: {analysis.beat_offset_seconds:.3f}s")
+    if bpm_parts:
+        print(f"  Tempo      : {' | '.join(bpm_parts)}")
+
+    key_parts: list[str] = []
+    if analysis.detected_root and analysis.detected_scale:
+        conf_pct = (
+            f" ({int(round((analysis.key_confidence or 0.0) * 100))}%)"
+            if analysis.key_confidence
+            else ""
+        )
+        key_parts.append(f"{analysis.estimated_key}{conf_pct} (detected)")
+    elif analysis.metadata_root:
+        key_parts.append(f"{analysis.metadata_root} (metadata)")
+    if key_parts:
+        print(f"  Musical Key: {' | '.join(key_parts)}")
+    if analysis.cue_markers:
+        cues_str = ", ".join(
+            f"{c.label}@{c.time_seconds:.2f}s" for c in analysis.cue_markers
+        )
+        print(f"  Cue Markers: {len(analysis.cue_markers)} ({cues_str})")
+    print()
+    print(
+        "  Pair  Channels   Track Name            Peak dBFS    RMS dBFS   Level Meter            Status"
+    )
+    print(
+        "  ----  ---------  --------------------  ----------  ----------  ---------------------  ----------"
+    )
+    for pair in analysis.stereo_pairs:
+        ch_str = f"Ch {pair.left_channel:2d}-{pair.right_channel:<2d}"
+        meter = _render_meter_bar(pair.peak_dbfs, analysis.threshold_db)
+        if pair.has_audio:
+            status = "ACTIVE [✓]"
+        elif pair.is_digital_zero:
+            status = "SILENT (0)"
+        else:
+            status = "NOISE (<thr)"
+        print(
+            f"   #{pair.pair_index}   {ch_str:<9}  {pair.name:<20.20}  "
+            f"{_format_db(pair.peak_dbfs)}  {_format_db(pair.rms_dbfs)}  {meter}  {status}"
+        )
+    print(
+        f"\n  Active Stereo Pairs: {len(analysis.active_pairs)} / {len(analysis.stereo_pairs)}\n"
+    )
+
+
+def print_project_result(result: ProjectResult) -> None:
+    """Print generated DAW project paths."""
+    print_analysis_summary(result.analysis)
+    key_info = f", {result.resolved_key}" if result.resolved_key else ""
+    grid_info = (
+        f", grid aligned +{result.grid_offset_seconds:.3f}s"
+        if result.grid_offset_seconds > 0.0
+        else ""
+    )
+    print(
+        f"Generated Project '{result.project_name}' "
+        f"({len(result.extracted_stems)} stereo tracks, {result.resolved_bpm:.1f} BPM{key_info}{grid_info}):"
+    )
+    if result.ableton_als_path:
+        print(f"  [Ableton Live] Project Folder : {result.ableton_project_dir}")
+        print(f"  [Ableton Live] Live Set (.als): {result.ableton_als_path}")
+    if result.logic_bundle_path:
+        print(f"  [Logic Pro]    Project Folder : {result.logic_project_dir}")
+        print(f"  [Logic Pro]    Bundle (.logicx): {result.logic_bundle_path}")
+        print(f"  [Logic Pro]    Timeline XML   : {result.logic_fcpxml_path}")
+    print()
+
+
+def _open_generated_projects(result: ProjectResult) -> None:
+    """Open generated project(s) on macOS if --open was passed."""
+    if result.ableton_als_path and result.ableton_als_path.is_file():
+        subprocess.run(["open", str(result.ableton_als_path)], check=False)
+    if result.logic_bundle_path and result.logic_bundle_path.exists():
+        subprocess.run(["open", str(result.logic_bundle_path)], check=False)
+
+
+def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "wav_file",
+        nargs="?",
+        help="Path to the multitrack WAV file exported from TP-7 (omit if using --from-tp7).",
+    )
+    parser.add_argument(
+        "--from-tp7",
+        action="store_true",
+        help="Fetch the multitrack WAV file directly from a connected TP-7 via USB MTP.",
+    )
+    parser.add_argument(
+        "--tp7-file",
+        default="latest",
+        help="When using --from-tp7, specify 'latest' (default), an MTP File ID, or filename substring.",
+    )
+    parser.add_argument(
+        "-d",
+        "--daw",
+        choices=["ableton", "logic", "both"],
+        default="both",
+        help="Target DAW project format to generate: 'ableton', 'logic', or 'both' (default: both).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        default=".",
+        help="Directory where the DAW project folder(s) will be created (default: current directory).",
+    )
+    parser.add_argument(
+        "-n",
+        "--name",
+        default=None,
+        help="Custom project name (defaults to the WAV file's stem name).",
+    )
+    parser.add_argument(
+        "-t",
+        "--threshold-db",
+        type=float,
+        default=-70.0,
+        help="Silence detection threshold in dBFS; stereo pairs at or below this peak level are omitted (default: -70.0).",
+    )
+    parser.add_argument(
+        "--bpm",
+        type=float,
+        default=None,
+        help="Project tempo in BPM (default: auto-detected from audio).",
+    )
+    parser.add_argument(
+        "--tempo-track",
+        type=int,
+        default=None,
+        choices=[1, 2, 3, 4, 5, 6],
+        help="Stereo pair (1..6) used to detect tempo and beat grid phase (default: Track 1 when active).",
+    )
+    parser.add_argument(
+        "--align-grid",
+        action="store_true",
+        help="Align all active tracks on Bar 1 Beat 1 using the anchor track's detected beat offset.",
+    )
+    parser.add_argument(
+        "-k",
+        "--key",
+        default=None,
+        help="Project musical key/scale (e.g. 'C#m', 'F minor', 'C major'); default is auto-detected from audio.",
+    )
+    parser.add_argument(
+        "--warp",
+        action="store_true",
+        help="Enable clip warping in Ableton Live (default: unwarped linear stems).",
+    )
+    parser.add_argument(
+        "--include-silent",
+        action="store_true",
+        help="Include all 6 stereo pairs even if silent (overrides silence filtering).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["default", "opxy"],
+        default="default",
+        help="Preset track naming profile ('default' or 'opxy' where Track 1 is 'OP-XY Submix (Drums/Bass/Keys)').",
+    )
+    parser.add_argument(
+        "--track-name",
+        action="append",
+        metavar="PAIR=NAME",
+        help="Custom name for a stereo pair (1..6), e.g. --track-name '1=TX-6 Main' --track-name '2=OP-XY'.",
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Open the generated project in Ableton Live / Logic Pro after creation.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output result as machine-readable JSON.",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="stlipseven",
+        description=(
+            "StlipSeven: Create Ableton Live (.als) and Apple Logic Pro (.logicx / .fcpxml) "
+            "multitrack projects from a Teenage Engineering TP-7 12-track WAV file "
+            "(arranged as 6 stereo pairs, keeping only tracks with audio)."
+        ),
+    )
+    parser.add_argument(
+        "-V", "--version", action="version", version=f"stlipseven {__version__}"
+    )
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    # 1. `convert` subcommand
+    p_convert = subparsers.add_parser(
+        "convert",
+        help="Convert a TP-7 multitrack WAV (local file or via MTP from TP-7) into Ableton/Logic project(s).",
+    )
+    _add_convert_arguments(p_convert)
+
+    # 2. `inspect` subcommand
+    p_inspect = subparsers.add_parser(
+        "inspect",
+        help="Inspect a TP-7 multitrack WAV file and show peak/RMS dBFS levels for all 6 stereo pairs.",
+    )
+    p_inspect.add_argument("wav_file", help="Path to the TP-7 WAV file to inspect.")
+    p_inspect.add_argument(
+        "-t",
+        "--threshold-db",
+        type=float,
+        default=-70.0,
+        help="Silence detection threshold in dBFS (default: -70.0).",
+    )
+    p_inspect.add_argument(
+        "--profile",
+        choices=["default", "opxy"],
+        default="default",
+        help="Preset track naming profile ('default' or 'opxy').",
+    )
+    p_inspect.add_argument(
+        "--tempo-track",
+        type=int,
+        default=None,
+        choices=[1, 2, 3, 4, 5, 6],
+        help="Stereo pair (1..6) used for tempo and beat-offset analysis (default: Track 1 when active).",
+    )
+    p_inspect.add_argument(
+        "--track-name",
+        action="append",
+        metavar="PAIR=NAME",
+        help="Custom name for a stereo pair (1..6).",
+    )
+    p_inspect.add_argument(
+        "--json", action="store_true", help="Output analysis as JSON."
+    )
+
+    # 3. `tp7` subcommand (MTP device operations)
+    p_tp7 = subparsers.add_parser(
+        "tp7",
+        help="Interact directly with a Teenage Engineering TP-7 over USB MTP.",
+    )
+    p_tp7.add_argument(
+        "tp7_action",
+        nargs="?",
+        choices=["list", "pull", "status"],
+        default="list",
+        help="Action: 'list' WAV recordings on TP-7, 'pull' a WAV file to disk, or check USB 'status'.",
+    )
+    p_tp7.add_argument(
+        "--file",
+        default="latest",
+        help="For 'pull': 'latest' (default), MTP File ID, or filename substring.",
+    )
+    p_tp7.add_argument(
+        "-o",
+        "--output-dir",
+        default=".",
+        help="For 'pull': destination directory (default: current directory).",
+    )
+    p_tp7.add_argument("--json", action="store_true", help="Output as JSON.")
+
+    # 4. `demo-wav` subcommand
+    p_demo = subparsers.add_parser(
+        "demo-wav",
+        help="Generate a synthetic 12-channel 24-bit/48kHz TP-7 WAV file for testing.",
+    )
+    p_demo.add_argument(
+        "output_wav",
+        nargs="?",
+        default="TP7_Demo_12ch.wav",
+        help="Output WAV file path (default: TP7_Demo_12ch.wav).",
+    )
+    p_demo.add_argument(
+        "--duration",
+        type=float,
+        default=4.0,
+        help="Duration in seconds (default: 4.0).",
+    )
+    p_demo.add_argument(
+        "--sample-rate",
+        type=int,
+        default=48000,
+        choices=[44100, 48000, 96000],
+        help="Sample rate in Hz (default: 48000).",
+    )
+    p_demo.add_argument(
+        "--bit-depth",
+        type=int,
+        default=24,
+        choices=[16, 24, 32],
+        help="Bit depth (default: 24).",
+    )
+    p_demo.add_argument(
+        "--active-pairs",
+        default="1,3,5",
+        help="Comma-separated list of active stereo pairs 1..6 (default: '1,3,5').",
+    )
+
+    return parser
+
+
+def _handle_convert(args: argparse.Namespace) -> int:
+    try:
+        track_names = _parse_track_names(args.track_name)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if not args.from_tp7 and not args.wav_file:
+        print(
+            "Error: Provide a WAV file path or pass --from-tp7 to fetch directly from a connected TP-7.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        if args.from_tp7:
+            result, tp7_file = create_projects_from_tp7(
+                output_dir=args.output_dir,
+                tp7_selector=args.tp7_file,
+                daw=args.daw,
+                project_name=args.name,
+                threshold_db=args.threshold_db,
+                bpm=args.bpm,
+                key=args.key,
+                warp_clips=args.warp,
+                align_grid=args.align_grid,
+                tempo_track=args.tempo_track,
+                include_silent_tracks=args.include_silent,
+                profile=args.profile,
+                track_names=track_names,
+                on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+            )
+            if args.json:
+                payload = result.to_dict()
+                payload["tp7_source_file"] = tp7_file.to_dict()
+                print(json.dumps(payload, indent=2))
+            else:
+                print_project_result(result)
+        else:
+            cfg = ProjectConfig(
+                source_wav=Path(args.wav_file).expanduser().resolve(),
+                output_dir=Path(args.output_dir).expanduser().resolve(),
+                project_name=args.name,
+                daw=args.daw,
+                threshold_db=args.threshold_db,
+                bpm=args.bpm,
+                key=args.key,
+                warp_clips=args.warp,
+                align_grid=args.align_grid,
+                tempo_track=args.tempo_track,
+                include_silent_tracks=args.include_silent,
+                profile=args.profile,
+                track_names=track_names,
+            )
+            result = create_projects_from_wav(
+                cfg,
+                on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+            )
+            if args.json:
+                print(json.dumps(result.to_dict(), indent=2))
+            else:
+                print_project_result(result)
+
+        if args.open:
+            _open_generated_projects(result)
+        return 0
+
+    except (FileNotFoundError, WavFormatError, NoActiveAudioTracksError, TP7MtpError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"\nError: {exc}", file=sys.stderr)
+        return 1
+
+
+def _handle_inspect(args: argparse.Namespace) -> int:
+    try:
+        track_names = _parse_track_names(args.track_name)
+        analysis = analyze_tp7_wav(
+            wav_path=args.wav_file,
+            threshold_db=args.threshold_db,
+            track_names=track_names,
+            profile=args.profile,
+            tempo_track=args.tempo_track,
+        )
+    except (FileNotFoundError, WavFormatError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(analysis.to_dict(), indent=2))
+    else:
+        print_analysis_summary(analysis)
+    return 0
+
+
+def _handle_tp7(args: argparse.Namespace) -> int:
+    action = args.tp7_action
+    if action == "status":
+        usb_devs = detect_te_usb_devices()
+        libmtp_ok = is_libmtp_available()
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "libmtp_installed": libmtp_ok,
+                        "usb_devices": [
+                            {
+                                "vendor_id": f"0x{d.vendor_id:04x}",
+                                "product_id": f"0x{d.product_id:04x}",
+                                "product_name": d.product_name,
+                                "serial_number": d.serial_number,
+                            }
+                            for d in usb_devs
+                        ],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"libmtp CLI tools installed: {'Yes' if libmtp_ok else 'No (run: brew install libmtp)'}")
+            if usb_devs:
+                print(f"Connected Teenage Engineering USB device(s) ({len(usb_devs)}):")
+                for d in usb_devs:
+                    sn = f" (S/N: {d.serial_number})" if d.serial_number else ""
+                    print(f"  - {d.product_name} [0x{d.vendor_id:04x}:0x{d.product_id:04x}]{sn}")
+            else:
+                print("No Teenage Engineering USB devices currently detected on USB bus.")
+        return 0
+
+    try:
+        if action == "list":
+            files = list_tp7_wav_files()
+            if args.json:
+                print(json.dumps([f.to_dict() for f in files], indent=2))
+            else:
+                if not files:
+                    print("No WAV files found on TP-7.")
+                else:
+                    print(f"\nFound {len(files)} WAV recording(s) on TP-7:")
+                    print("  File ID     Size (MB)   Path on TP-7")
+                    print("  ----------  ----------  ----------------------------------------")
+                    for f in files:
+                        mb = f.size_bytes / (1024 * 1024)
+                        print(f"  {f.file_id:<10d}  {mb:9.2f}   {f.display_path}")
+                    print()
+            return 0
+
+        if action == "pull":
+            local_path, tp7_file = download_tp7_wav(
+                destination_dir=args.output_dir,
+                selector=args.file,
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "local_path": str(local_path),
+                            "tp7_file": tp7_file.to_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"Downloaded '{tp7_file.display_path}' -> {local_path}")
+            return 0
+    except TP7MtpError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+def _handle_demo_wav(args: argparse.Namespace) -> int:
+    try:
+        active = tuple(
+            int(x.strip()) for x in args.active_pairs.split(",") if x.strip()
+        )
+        for p in active:
+            if not 1 <= p <= 6:
+                raise ValueError(f"Active pair number must be 1..6 (got {p})")
+    except ValueError as exc:
+        print(f"Error: Invalid --active-pairs: {exc}", file=sys.stderr)
+        return 2
+
+    out_path = generate_demo_tp7_wav(
+        output_path=args.output_wav,
+        duration_seconds=args.duration,
+        sample_rate=args.sample_rate,
+        bit_depth=args.bit_depth,
+        active_pairs=active,
+    )
+    print(
+        f"Created 12-channel ({args.bit_depth}-bit / {args.sample_rate} Hz) demo TP-7 WAV at:\n"
+        f"  {out_path}\n"
+        f"Active stereo pairs: {list(active)} (remaining pairs are silent/noise floor)."
+    )
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+
+    # Convenience shorthand: if the first argument is not a known subcommand
+    # and isn't -h/--help/-V/--version, treat it as `stlipseven convert ...`
+    known_subcommands = {"convert", "inspect", "tp7", "demo-wav"}
+    if (
+        raw_args
+        and raw_args[0] not in known_subcommands
+        and raw_args[0] not in ("-h", "--help", "-V", "--version")
+    ):
+        raw_args = ["convert", *raw_args]
+
+    parser = build_parser()
+    if not raw_args:
+        parser.print_help()
+        return 0
+
+    args = parser.parse_args(raw_args)
+    if args.command == "convert":
+        return _handle_convert(args)
+    if args.command == "inspect":
+        return _handle_inspect(args)
+    if args.command == "tp7":
+        return _handle_tp7(args)
+    if args.command == "demo-wav":
+        return _handle_demo_wav(args)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

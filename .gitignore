@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Audio recordings & generated DAW projects
+*.wav
+*.als
+*.logicx/
+* Project/
+* Logic Project/
+_tp7_downloads/
