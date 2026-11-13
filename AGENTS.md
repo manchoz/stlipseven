@@ -4,7 +4,7 @@
 
 ## Hard Constraints
 
-1. **Zero external runtime dependencies**: `pyproject.toml` `dependencies = []`. Use only the Python standard library (>= 3.10) plus optional macOS system frameworks (`Accelerate.framework` via `ctypes` for SIMD audio stats and `clonefile` via `libSystem.dylib` for APFS copy-on-write cloning) and optional external `libmtp` CLI tools (`mtp-files`, `mtp-getfile`) for USB transfers.
+1. **Zero external runtime dependencies**: `pyproject.toml` `dependencies = []`. Use only the Python standard library (>= 3.10) plus optional macOS system frameworks (`Accelerate.framework` for SIMD audio stats, `libSystem.dylib` `clonefile` for APFS copy-on-write cloning, and `CoreMIDI`/`CoreFoundation` via `ctypes` for TP-7 SysEx mode switching) and `libmtp` (`libmtp.dylib` via `ctypes` for single-session MTP, with `mtp-files`/`mtp-getfile` CLI fallback).
 2. **Test before finishing**: Always run the full suite:
    ```bash
    python3 -m unittest discover -s tests -v
@@ -18,8 +18,8 @@
 - `stlipseven/core.py` — Orchestration API (`analyze_tp7_wav`, `extract_active_stereo_pairs`, `create_projects_from_wav`, `create_projects_from_tp7`) designed cleanly for CLI and GUI callers.
 - `stlipseven/ableton.py` — Ableton Live `.als` (gzipped XML) generator (`generate_ableton_project`), cloning `DefaultLiveSet.als` when installed or falling back to `_build_fallback_liveset_root`.
 - `stlipseven/logic.py` — Apple Logic Pro `.logicx` bundle (`generate_logic_project`), `ProjectData` binary patcher (`_patch_logic_project_data`), `.fcpxml` (`generate_logic_fcpxml`), and OpenTL (`generate_logic_opentl`) generator.
-- `stlipseven/mtp.py` — TP-7 USB MTP integration wrapping `libmtp` CLI utilities (`detect_te_usb_devices`, `list_tp7_wav_files`, `download_tp7_wav`).
-- `stlipseven/cli.py` — `argparse` CLI (`convert` + shorthand, `inspect`, `tp7`, `demo-wav`) with `--profile`, `--bpm`, `--tempo-track`, `--align-grid`, `-k/--key`, `--warp`, `--json`, and `--open`.
+- `stlipseven/mtp.py` — TP-7 USB/CoreMIDI SysEx & single-session uncached `libmtp.dylib` integration (`detect_te_usb_devices`, `query_tp7_midi_greet`, `switch_tp7_to_mtp_via_midi`, `list_tp7_wav_files`, `inspect_tp7_wav_remote`, `download_tp7_wav`, with `mtp-files`/`mtp-getfile` CLI fallback).
+- `stlipseven/cli.py` — `argparse` CLI (`convert` + shorthand, `inspect`, `tp7` [`list` with `--sort`/`--desc`/`-l --details`, `inspect` with `--peak`, `pull`, `status`], `demo-wav`) with `--profile`, `--bpm`, `--tempo-track`, `--align-grid`, `-k/--key`, `--warp`, `--json`, and `--open`.
 - `tests/test_stlipseven.py` — Unit and end-to-end tests covering 12ch/6ch WAV analysis, tempo/key/grid alignment, Ableton `.als` uniqueness/tempo/key/colors, Logic `.logicx` binary invariants, MTP parsing, and CLI commands.
 
 ## Key Engineering Invariants
@@ -42,3 +42,9 @@ Refer to `.agents/skills/logicx-binary-editing/SKILL.md` for byte-level chunk la
 - Never erase the trailing 16-byte instance UUID in `Envi` (`payload[-16:]`) or the UUID trailer (`[-48:]`) in `AuCO` — `AuCO[-48:-32]` binds to `Envi[-16:]` and `AuCO[-32:-16]` routes to `Output 1-2`.
 - Keep `AuCO` length consistent with `flag_words` at `+26` (`201 + 4 * flag_words` bytes), sync the flag words (`+132 + 4 * k`) with surviving `AuCU` keys, set `No Input` (`0xFFFF` at `+94`), stereo width `(215, 0, 2)` at `+78/+86/+123`, and preserve unity fixed-point fader (`90 << 24` at `+116..119`).
 - Place `AuRg` UUID at `tail[86:102]`, `-1` sentinel at `tail[102:106]`, start frame at `head[6]` (`<Q`), frame length at `head[22]` (`<Q`), and keep `0x24` `CEvLaunchAudio` flags clean (`ev[12:16] = 0`, `ev[56:60] = 0`).
+
+### TP-7 CoreMIDI SysEx & MTP Invariants (`stlipseven/mtp.py`)
+Refer to `.agents/skills/tp7-mtp-protocol/SKILL.md` before editing `stlipseven/mtp.py`. Critical rules:
+- TP-7 exits MTP mode as soon as an MTP session closes; perform discovery + storage/header/partial-read/download in **one open `libmtp` session**.
+- Load macOS `CoreMIDI`/`CoreFoundation` directly via `ctypes.CDLL` (never check `os.path.exists` — frameworks live in the dyld shared cache).
+- Open `libmtp` uncached (`LIBMTP_Open_Raw_Device_Uncached`) and walk via `LIBMTP_Get_Children` + `LIBMTP_Get_Filemetadata` so all files (not just object #1) are visible and `LIBMTP_GetPartialObject` / `LIBMTP_Get_File_To_File` have object info.

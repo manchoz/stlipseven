@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import plistlib
 import struct
 import subprocess
@@ -15,7 +16,12 @@ from pathlib import Path
 from unittest import mock
 import xml.etree.ElementTree as ET
 
-from stlipseven.audio import analyze_wav_file, extract_stereo_stems, generate_demo_tp7_wav
+from stlipseven.audio import (
+    _write_stereo_wav_header,
+    analyze_wav_file,
+    extract_stereo_stems,
+    generate_demo_tp7_wav,
+)
 from stlipseven.cli import main as cli_main
 from stlipseven.core import (
     NoActiveAudioTracksError,
@@ -29,7 +35,9 @@ from stlipseven.models import (
     sanitize_xml_text,
 )
 from stlipseven.mtp import (
+    TP7MtpError,
     download_tp7_wav,
+    list_tp7_wav_files,
     parse_mtp_files_output,
     parse_mtp_folders_output,
     select_tp7_file,
@@ -806,6 +814,7 @@ File ID: 105
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with (
+            mock.patch("stlipseven.mtp._load_libmtp", return_value=None),
             mock.patch("stlipseven.mtp.find_mtp_binary", return_value="/usr/local/bin/mtp-getfile"),
             mock.patch("stlipseven.mtp.subprocess.run", side_effect=fake_getfile),
         ):
@@ -816,9 +825,350 @@ File ID: 105
         self.assertEqual(dl_path.parent, mtp_dest)
         self.assertEqual(dl_path.name, "evil.wav")
 
+        # MTP download timeout must raise TP7MtpError cleanly
+        with (
+            mock.patch("stlipseven.mtp._load_libmtp", return_value=None),
+            mock.patch("stlipseven.mtp.find_mtp_binary", return_value="/usr/local/bin/mtp-getfile"),
+            mock.patch(
+                "stlipseven.mtp.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd=["mtp-getfile"], timeout=600),
+            ),
+        ):
+            with self.assertRaises(TP7MtpError):
+                download_tp7_wav(
+                    mtp_dest,
+                    device_file=TP7DeviceFile(file_id=8, filename="timeout.wav", size_bytes=4),
+                )
+
+        # Control characters in track names must be stripped in Ableton .als and Logic .tl
+        ctrl_out = self.tmp_dir / "ctrl_out"
+        ctrl_res = create_projects_from_wav(
+            ProjectConfig(
+                source_wav=wav_path,
+                output_dir=ctrl_out,
+                daw="both",
+                track_names={1: "Synth\x00\x07Lead"},
+            )
+        )
+        assert ctrl_res.ableton_als_path is not None and ctrl_res.logic_opentl_path is not None
+        with gzip.open(ctrl_res.ableton_als_path, "rb") as fp:
+            als_root = ET.fromstring(fp.read())
+        eff_names = [el.attrib.get("Value") for el in als_root.findall(".//AudioTrack/Name/EffectiveName")]
+        self.assertIn("SynthLead", eff_names)
+        self.assertIn('TrackName="SynthLead"', ctrl_res.logic_opentl_path.read_text(encoding="utf-8"))
+
+        # list_tp7_wav_files must retry once if macOS ptpcamerad was holding the USB lock
+        from stlipseven.models import TP7UsbDevice
+        mtp_list_calls = 0
+
+        def fake_mtp_list_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            nonlocal mtp_list_calls
+            if cmd[0].endswith("mtp-folders"):
+                return subprocess.CompletedProcess(cmd, 0, "10\trecordings\n", "")
+            mtp_list_calls += 1
+            if mtp_list_calls == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "Unable to open raw device 0\n")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "File ID: 42\n   Filename: take.wav\n   File size 163615180 (0x0000000009C091CC) bytes\n   Parent ID: 10\n",
+                "",
+            )
+
+        with (
+            mock.patch("stlipseven.mtp._load_libmtp", return_value=None),
+            mock.patch("stlipseven.mtp.find_mtp_binary", side_effect=lambda n: f"/opt/homebrew/bin/{n}"),
+            mock.patch(
+                "stlipseven.mtp.detect_te_usb_devices",
+                return_value=[TP7UsbDevice(0x2367, 0x0019, "TP-7 MTP Device")],
+            ),
+            mock.patch("stlipseven.mtp._release_macos_ptpcamerad", return_value=True) as rel_mock,
+            mock.patch("stlipseven.mtp.subprocess.run", side_effect=fake_mtp_list_run),
+        ):
+            files = list_tp7_wav_files()
+        self.assertEqual(rel_mock.call_count, 1)
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].file_id, 42)
+        self.assertEqual(files[0].size_bytes, 163615180)
+
+        # Single-session libmtp.dylib download lists and fetches in one open device session
+        fake_lib = mock.MagicMock()
+        fake_lib.LIBMTP_Get_First_Device.return_value = 12345
+
+        def fake_get_to_file(_dev: object, _fid: object, dest_bytes: bytes, _cb: object, _data: object) -> int:
+            Path(dest_bytes.decode("utf-8")).write_bytes(b"RIFF")
+            return 0
+
+        fake_lib.LIBMTP_Get_File_To_File.side_effect = fake_get_to_file
+        single_session_file = TP7DeviceFile(file_id=99, filename="2026-01-29_232837_solo.wav", size_bytes=4)
+        with (
+            mock.patch("stlipseven.mtp._load_libmtp", return_value=fake_lib),
+            mock.patch("stlipseven.mtp._list_wav_files_via_lib", return_value=[single_session_file]) as list_lib_mock,
+        ):
+            ss_path, ss_file = download_tp7_wav(mtp_dest, selector="latest")
+        self.assertEqual(ss_file.file_id, 99)
+        self.assertEqual(ss_path.name, "2026-01-29_232837_solo.wav")
+        self.assertEqual(fake_lib.LIBMTP_Get_First_Device.call_count, 1)
+        self.assertEqual(list_lib_mock.call_count, 1)
+        self.assertEqual(fake_lib.LIBMTP_Release_Device.call_count, 1)
+
+        # TE CoreMIDI SysEx packing, framing, response parsing, and auto-switch trigger
+        from stlipseven.mtp import (
+            _build_te_sysex_request,
+            _ensure_tp7_mtp_mode,
+            _pack_te_7bit,
+            _parse_midi_identity_response,
+            _parse_te_sysex_response,
+            _unpack_te_7bit,
+        )
+
+        raw_payload = bytes([0x01, 0x03, 0x80, 0xFF, ord("m"), ord("t"), ord("p")])
+        self.assertEqual(_unpack_te_7bit(_pack_te_7bit(raw_payload)), raw_payload)
+        self.assertEqual(
+            _build_te_sysex_request(0x19, 5, 0x04, b"\x01\x03"),
+            bytes([0xF0, 0x00, 0x20, 0x76, 0x19, 0x40, 0x60, 0x05, 0x04, 0x00, 0x01, 0x03, 0xF7]),
+        )
+        self.assertEqual(
+            _parse_midi_identity_response(
+                bytes([0xF0, 0x7E, 0x19, 0x06, 0x02, 0x00, 0x20, 0x76, 0x19, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF7])
+            ),
+            0x19,
+        )
+        greet_resp = bytes(
+            [0xF0, 0x00, 0x20, 0x76, 0x19, 0x40, 0x20, 0x01, 0x01, 0x00, 0x00]
+            + list(b"mode:no\x00rmal;pr\x00oduct:T\x00P-7;")
+            + [0xF7]
+        )
+        parsed_greet = _parse_te_sysex_response(greet_resp)
+        self.assertIsNotNone(parsed_greet)
+        self.assertEqual(parsed_greet[:3], (1, 0x01, 0x00))
+        self.assertEqual(parsed_greet[3], b"mode:normal;product:TP-7;")
+
+        with (
+            mock.patch(
+                "stlipseven.mtp.detect_te_usb_devices",
+                return_value=[TP7UsbDevice(0x2367, 0x8019, "TP-7")],
+            ),
+            mock.patch("stlipseven.mtp.switch_tp7_to_mtp_via_midi", return_value=True) as sw_mock,
+        ):
+            self.assertTrue(_ensure_tp7_mtp_mode())
+        self.assertEqual(sw_mock.call_count, 1)
+
+        # tp7 list CLI prints Date & Time parsed from TP-7 filenames and supports --sort/--desc
+        import io
+        from contextlib import redirect_stdout
+        sample_files = [
+            TP7DeviceFile(file_id=2, filename="2026-01-29_232837_solo_sto0beat.wav", size_bytes=163615180),
+            TP7DeviceFile(file_id=3, filename="untitled.wav", size_bytes=1048576),
+            TP7DeviceFile(file_id=1, filename="2026-02-01_100000_jam.wav", size_bytes=52428800),
+        ]
+        from stlipseven.mtp import TP7StorageInfo
+
+        buf = io.StringIO()
+        with (
+            mock.patch("stlipseven.cli.list_tp7_wav_files", return_value=list(sample_files)),
+            mock.patch(
+                "stlipseven.cli.get_last_tp7_storage_info",
+                return_value=TP7StorageInfo(total_bytes=120244404224, free_bytes=77239255040),
+            ),
+            redirect_stdout(buf),
+        ):
+            self.assertEqual(cli_main(["tp7", "list"]), 0)
+        out_str = buf.getvalue()
+        self.assertIn("Date & Time", out_str)
+        self.assertIn("2026-01-29 23:28:37", out_str)
+        self.assertIn("156.04", out_str)
+        self.assertIn("total 207.04 MB | 71.93 GB / 111.99 GB free (64.2%)", out_str)
+
+        # Remote WAV header parser, PCM peak analyzer, and `tp7 inspect --peak` CLI
+        import struct
+        from stlipseven.mtp import (
+            TP7WavHeaderInfo,
+            _analyze_raw_pcm_peak,
+            _parse_cue_positions_from_bytes,
+            _parse_wav_header_bytes,
+        )
+
+        sr = 48000
+        ch = 4
+        bps = 24
+        ba = ch * (bps // 8)
+        br = sr * ba
+        fmt_payload = struct.pack("<HHIIHH", 1, ch, sr, br, ba, bps)
+        acid_payload = struct.pack("<IHHfIHhf", 0, 48, 0, 0.0, 16, 4, 4, 124.5)
+        fake_data_sz = br * 125  # 125 seconds
+        synth_hdr = (
+            b"RIFF"
+            + struct.pack("<I", 0xFFFFFFFF)
+            + b"WAVE"
+            + b"fmt "
+            + struct.pack("<I", len(fmt_payload))
+            + fmt_payload
+            + b"acid"
+            + struct.pack("<I", len(acid_payload))
+            + acid_payload
+            + b"data"
+            + struct.pack("<I", fake_data_sz)
+        )
+        parsed_hdr = _parse_wav_header_bytes(synth_hdr, total_file_size=len(synth_hdr) + fake_data_sz)
+        self.assertIsNotNone(parsed_hdr)
+        self.assertEqual(parsed_hdr.channels, 4)
+        self.assertEqual(parsed_hdr.sample_rate, 48000)
+        self.assertEqual(parsed_hdr.bit_depth, 24)
+        self.assertAlmostEqual(parsed_hdr.duration_seconds, 125.0, places=2)
+        self.assertAlmostEqual(parsed_hdr.bpm or 0.0, 124.5, places=2)
+
+        cue_blob = b"cue " + struct.pack("<II", 4 + 24, 1) + struct.pack("<II4sIII", 1, 0, b"data", 0, 0, 48000)
+        cues = _parse_cue_positions_from_bytes(cue_blob, 48000)
+        self.assertEqual(len(cues), 1)
+        self.assertEqual(cues[0]["seconds"], 1.0)
+
+        # 2ch 16-bit PCM peak: ch0 active (~-6 dBFS), ch1 silent
+        peak_frames = 200
+        pcm16 = bytearray()
+        for i in range(peak_frames):
+            s0 = int(16384 * math.sin(2.0 * math.pi * 440.0 * i / 48000.0))
+            pcm16.extend(struct.pack("<hhhh", s0, s0, 0, 0))
+        peak_pairs = _analyze_raw_pcm_peak(bytes(pcm16), channels=4, bit_depth=16, sample_format="pcm")
+        self.assertTrue(peak_pairs[0]["has_audio"])
+        self.assertFalse(peak_pairs[1]["has_audio"])
+
+        ibuf = io.StringIO()
+        mock_inspect_payload = {
+            "file": sample_files[0].to_dict(),
+            "header": TP7WavHeaderInfo(
+                channels=12,
+                sample_rate=48000,
+                bit_depth=24,
+                sample_format="pcm",
+                duration_seconds=568.1,
+                bpm=120.0,
+                root_note=48,
+                meter_num=4,
+                meter_den=4,
+                data_offset=76,
+                data_size=163615104,
+            ).to_dict(),
+            "cue_markers": [],
+            "peak": {
+                "offset_seconds": 283.5,
+                "sampled_seconds": 1.0,
+                "threshold_db": -70.0,
+                "pairs": peak_pairs,
+            },
+        }
+        with (
+            mock.patch("stlipseven.cli.inspect_tp7_wav_remote", return_value=mock_inspect_payload) as insp_mock,
+            redirect_stdout(ibuf),
+        ):
+            self.assertEqual(cli_main(["tp7", "inspect", "2", "--peak"]), 0)
+        insp_mock.assert_called_once()
+        self.assertIn("12 ch, 48000 Hz, 24-bit PCM", ibuf.getvalue())
+        self.assertIn("ACTIVE", ibuf.getvalue())
+
+        for sort_key, desc, expected_ids in (
+            ("id", False, [1, 2, 3]),
+            ("size", True, [2, 1, 3]),
+            ("date", True, [1, 2, 3]),
+            ("path", False, [2, 1, 3]),
+        ):
+            jbuf = io.StringIO()
+            argv = ["tp7", "list", "--sort", sort_key, "--json"]
+            if desc:
+                argv.append("--desc")
+            with (
+                mock.patch("stlipseven.cli.list_tp7_wav_files", return_value=list(sample_files)),
+                redirect_stdout(jbuf),
+            ):
+                self.assertEqual(cli_main(argv), 0)
+            got_ids = [item["file_id"] for item in json.loads(jbuf.getvalue())]
+            self.assertEqual(got_ids, expected_ids)
+
         # Invalid CLI BPM values must exit with status 2
         self.assertEqual(cli_main([str(wav_path), "--bpm", "-10"]), 2)
         self.assertEqual(cli_main([str(wav_path), "--bpm", "nan"]), 2)
+        self.assertEqual(cli_main(["inspect", str(wav_path), "--threshold-db", "nan"]), 1)
+
+    def test_float32_wav_analysis_logic_cleanup_and_cue_zero(self) -> None:
+        """Verify 32-bit IEEE float tempo/key/offset analysis, Logic .stems cleanup, and cue@0s."""
+        sr = 48000
+        num_ch = 12
+        dur_sec = 8.0
+        n_frames = int(sr * dur_sec)
+        bpm_true = 120.0
+        beat_period = 60.0 / bpm_true
+        offset_true = 0.25
+
+        # Build 32-bit IEEE float WAV: Pair 1 has 120 BPM pulses after 0.25s, Pair 2 has C major chord
+        frames = bytearray()
+        chord_freqs = (261.6256, 329.6276, 391.9954)  # C4, E4, G4
+        for f in range(n_frames):
+            t = f / sr
+            pulse = 0.0
+            if t >= offset_true:
+                phase = (t - offset_true) % beat_period
+                if phase < 0.05:
+                    pulse = 0.6 * math.exp(-phase * 60.0) * math.sin(2.0 * math.pi * 110.0 * phase)
+            chord = 0.15 * sum(math.sin(2.0 * math.pi * freq * t) for freq in chord_freqs)
+            row = [0.0] * num_ch
+            row[0] = pulse
+            row[1] = pulse
+            row[2] = chord
+            row[3] = chord
+            frames.extend(struct.pack("<12f", *row))
+
+        data_bytes = bytes(frames)
+        fmt_chunk = struct.pack("<HHIIHH", 3, num_ch, sr, sr * num_ch * 4, num_ch * 4, 32)
+        cue_chunk = struct.pack("<I", 1) + struct.pack("<II4sIII", 1, 0, b"data", 0, 0, 0)
+        riff_body = (
+            b"WAVE"
+            + b"fmt " + struct.pack("<I", len(fmt_chunk)) + fmt_chunk
+            + b"cue " + struct.pack("<I", len(cue_chunk)) + cue_chunk
+            + b"data" + struct.pack("<I", len(data_bytes)) + data_bytes
+        )
+        wav_path = self.tmp_dir / "float32_test.wav"
+        wav_path.write_bytes(b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body)
+
+        analysis = analyze_wav_file(wav_path)
+        self.assertEqual(analysis.sample_format, "float")
+        self.assertIsNotNone(analysis.detected_bpm)
+        assert analysis.detected_bpm is not None
+        self.assertAlmostEqual(analysis.detected_bpm, bpm_true, delta=2.0)
+        self.assertAlmostEqual(analysis.beat_offset_seconds, offset_true, delta=0.02)
+        self.assertEqual(analysis.detected_root, "C")
+        self.assertEqual(analysis.detected_scale, "major")
+
+        # Logic-only mode must not leave a .stems directory behind and FCPXML must honor align_grid
+        logic_out = self.tmp_dir / "logic_only_out"
+        lg_res = create_projects_from_wav(
+            ProjectConfig(source_wav=wav_path, output_dir=logic_out, daw="logic", align_grid=True)
+        )
+        assert lg_res.logic_project_dir is not None and lg_res.logic_fcpxml_path is not None
+        self.assertFalse((lg_res.logic_project_dir / ".stems").exists())
+        fcpxml_root = ET.fromstring(lg_res.logic_fcpxml_path.read_text(encoding="utf-8"))
+        audio_lanes = fcpxml_root.findall(".//audio")
+        self.assertTrue(audio_lanes)
+        for lane in audio_lanes:
+            self.assertNotEqual(lane.attrib.get("start"), "0s")
+
+        # RF64 header must be emitted when stereo stem data exceeds 4 GiB
+        import io
+        buf = io.BytesIO()
+        _write_stereo_wav_header(buf, sample_rate=48000, bit_depth=24, sample_format="pcm", num_frames=800_000_000)
+        hdr_bytes = buf.getvalue()
+        self.assertEqual(hdr_bytes[:4], b"RF64")
+        self.assertEqual(hdr_bytes[12:16], b"ds64")
+
+        # Ableton cue marker at 0.0s must write Value="0" (not empty string)
+        ab_out = self.tmp_dir / "ableton_cue_out"
+        ab_res = create_projects_from_wav(
+            ProjectConfig(source_wav=wav_path, output_dir=ab_out, daw="ableton")
+        )
+        assert ab_res.ableton_als_path is not None
+        with gzip.open(ab_res.ableton_als_path, "rb") as fp:
+            root = ET.fromstring(fp.read())
+        loc_times = [el.attrib.get("Value") for el in root.findall(".//Locators/Locators/Locator/Time")]
+        self.assertIn("0", loc_times)
 
 
 if __name__ == "__main__":

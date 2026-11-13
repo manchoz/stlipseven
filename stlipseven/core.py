@@ -88,105 +88,106 @@ def create_projects_from_wav(
         analysis=analysis,
     )
 
-    # Extract stems directly into the primary DAW project's audio folder (avoiding a temp copy),
-    # and use macOS APFS Copy-on-Write (clonefile) when also building the secondary DAW project.
+    # Extract stems directly into the primary DAW project's audio folder when generating Ableton,
+    # or into a temporary directory when generating Logic-only so no `.stems` folder is left behind.
+    tmp_stems_dir: tempfile.TemporaryDirectory[str] | None = None
     if config.daw in ("ableton", "both"):
         ab_folder_name = (
             project_name if project_name.endswith(" Project") else f"{project_name} Project"
         )
         primary_stems_dir = output_dir / ab_folder_name / "Samples" / "Imported"
     else:
-        lg_folder_name = (
-            project_name
-            if project_name.endswith(" Logic Project")
-            else f"{project_name} Logic Project"
+        tmp_stems_dir = tempfile.TemporaryDirectory(prefix="stlipseven_logic_stems_")
+        primary_stems_dir = Path(tmp_stems_dir.name)
+
+    try:
+        if on_stage:
+            on_stage(
+                f"Extracting {len(target_pairs)} active stereo pair(s) "
+                f"(out of {len(analysis.stereo_pairs)} total pairs)"
+            )
+
+        extracted = extract_active_stereo_pairs(
+            analysis=analysis,
+            stems_dir=primary_stems_dir,
+            include_silent=config.include_silent_tracks,
         )
-        primary_stems_dir = output_dir / lg_folder_name / ".stems"
 
-    if on_stage:
-        on_stage(
-            f"Extracting {len(target_pairs)} active stereo pair(s) "
-            f"(out of {len(analysis.stereo_pairs)} total pairs)"
+        resolved_bpm = (
+            float(config.bpm)
+            if config.bpm is not None and config.bpm > 0
+            else analysis.estimated_bpm
         )
+        grid_offset_seconds = 0.0
+        if config.align_grid:
+            if config.bpm is not None and config.bpm > 0 and abs(config.bpm - analysis.estimated_bpm) > 0.05:
+                grid_offset_seconds = estimate_wav_beat_offset(
+                    config.source_wav,
+                    bpm=resolved_bpm,
+                    pair_index=analysis.tempo_pair_index,
+                )
+            else:
+                grid_offset_seconds = analysis.beat_offset_seconds
+        resolved_root, resolved_scale = config.resolve_key(analysis)
+        resolved_key_str = f"{resolved_root} {resolved_scale}"
+        result.resolved_key = resolved_key_str
+        result.resolved_bpm = resolved_bpm
+        result.grid_offset_seconds = grid_offset_seconds
 
-    extracted = extract_active_stereo_pairs(
-        analysis=analysis,
-        stems_dir=primary_stems_dir,
-        include_silent=config.include_silent_tracks,
-    )
-
-    resolved_bpm = (
-        float(config.bpm)
-        if config.bpm is not None and config.bpm > 0
-        else analysis.estimated_bpm
-    )
-    grid_offset_seconds = 0.0
-    if config.align_grid:
-        if config.bpm is not None and config.bpm > 0 and abs(config.bpm - analysis.estimated_bpm) > 0.05:
-            grid_offset_seconds = estimate_wav_beat_offset(
-                config.source_wav,
+        if config.daw in ("ableton", "both"):
+            if on_stage:
+                on_stage(
+                    f"Generating Ableton Live project ({len(extracted)} stereo tracks, {resolved_bpm:.1f} BPM, {resolved_key_str})"
+                )
+            ab_dir, als_path = generate_ableton_project(
+                project_name=project_name,
+                output_dir=output_dir,
+                analysis=analysis,
+                active_stems=extracted,
                 bpm=resolved_bpm,
-                pair_index=analysis.tempo_pair_index,
+                root_note=resolved_root,
+                scale_mode=resolved_scale,
+                time_sig_numerator=config.time_sig_numerator,
+                time_sig_denominator=config.time_sig_denominator,
+                warp_clips=config.warp_clips,
+                grid_offset_seconds=grid_offset_seconds,
             )
-        else:
-            grid_offset_seconds = analysis.beat_offset_seconds
-    resolved_root, resolved_scale = config.resolve_key(analysis)
-    resolved_key_str = f"{resolved_root} {resolved_scale}"
-    result.resolved_key = resolved_key_str
-    result.resolved_bpm = resolved_bpm
-    result.grid_offset_seconds = grid_offset_seconds
+            result.ableton_project_dir = ab_dir
+            result.ableton_als_path = als_path
 
-    if config.daw in ("ableton", "both"):
-        if on_stage:
-            on_stage(
-                f"Generating Ableton Live project ({len(extracted)} stereo tracks, {resolved_bpm:.1f} BPM, {resolved_key_str})"
+        if config.daw in ("logic", "both"):
+            if on_stage:
+                on_stage(
+                    f"Generating Apple Logic Pro project ({len(extracted)} stereo tracks, {resolved_bpm:.1f} BPM, {resolved_key_str})"
+                )
+            lg_dir, bundle_path, fcpxml_path, tl_path = generate_logic_project(
+                project_name=project_name,
+                output_dir=output_dir,
+                analysis=analysis,
+                active_stems=extracted,
+                bpm=resolved_bpm,
+                root_note=resolved_root,
+                scale_mode=resolved_scale,
+                time_sig_numerator=config.time_sig_numerator,
+                time_sig_denominator=config.time_sig_denominator,
+                grid_offset_seconds=grid_offset_seconds,
             )
-        ab_dir, als_path = generate_ableton_project(
-            project_name=project_name,
-            output_dir=output_dir,
-            analysis=analysis,
-            active_stems=extracted,
-            bpm=resolved_bpm,
-            root_note=resolved_root,
-            scale_mode=resolved_scale,
-            time_sig_numerator=config.time_sig_numerator,
-            time_sig_denominator=config.time_sig_denominator,
-            warp_clips=config.warp_clips,
-            grid_offset_seconds=grid_offset_seconds,
-        )
-        result.ableton_project_dir = ab_dir
-        result.ableton_als_path = als_path
+            result.logic_project_dir = lg_dir
+            result.logic_bundle_path = bundle_path
+            result.logic_fcpxml_path = fcpxml_path
+            result.logic_opentl_path = tl_path
 
-    if config.daw in ("logic", "both"):
-        if on_stage:
-            on_stage(
-                f"Generating Apple Logic Pro project ({len(extracted)} stereo tracks, {resolved_bpm:.1f} BPM, {resolved_key_str})"
-            )
-        lg_dir, bundle_path, fcpxml_path, tl_path = generate_logic_project(
-            project_name=project_name,
-            output_dir=output_dir,
-            analysis=analysis,
-            active_stems=extracted,
-            bpm=resolved_bpm,
-            root_note=resolved_root,
-            scale_mode=resolved_scale,
-            time_sig_numerator=config.time_sig_numerator,
-            time_sig_denominator=config.time_sig_denominator,
-            grid_offset_seconds=grid_offset_seconds,
-        )
-        result.logic_project_dir = lg_dir
-        result.logic_bundle_path = bundle_path
-        result.logic_fcpxml_path = fcpxml_path
-        result.logic_opentl_path = tl_path
+        for pair in extracted:
+            if result.ableton_project_dir is not None:
+                pair.stem_path = result.ableton_project_dir / "Samples" / "Imported" / pair.stem_filename
+            elif result.logic_bundle_path is not None:
+                pair.stem_path = result.logic_bundle_path / "Media" / "Audio Files" / pair.stem_filename
 
-    for pair in extracted:
-        if result.ableton_project_dir is not None:
-            pair.stem_path = result.ableton_project_dir / "Samples" / "Imported" / pair.stem_filename
-        elif result.logic_bundle_path is not None:
-            pair.stem_path = result.logic_bundle_path / "Media" / "Audio Files" / pair.stem_filename
-
-    result.extracted_stems = extracted
-    return result
+        result.extracted_stems = extracted
+        return result
+    finally:
+        if tmp_stems_dir is not None:
+            tmp_stems_dir.cleanup()
 
 
 def create_projects_from_tp7(

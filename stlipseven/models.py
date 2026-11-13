@@ -56,9 +56,14 @@ def sanitize_path_component(name: str, fallback: str = "TP7_Recording") -> str:
     return cleaned
 
 
+def strip_xml_control_chars(text: str) -> str:
+    """Strip ASCII control characters disallowed in XML 1.0."""
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+
+
 def sanitize_xml_text(text: str) -> str:
     """Strip XML-disallowed ASCII control characters and escape XML special characters."""
-    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    cleaned = strip_xml_control_chars(text)
     return (
         cleaned.replace("&", "&amp;")
         .replace("<", "&lt;")

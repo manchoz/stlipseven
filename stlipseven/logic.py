@@ -26,6 +26,7 @@ from .models import (
     WavAnalysis,
     sanitize_path_component,
     sanitize_xml_text,
+    strip_xml_control_chars,
 )
 
 # Channel strip IDs for Audio 1 .. Audio 6 in 05 Multi-Track Stereo Production.logicx
@@ -68,7 +69,7 @@ def _xml_escape(text: str) -> str:
 
 
 def _opentl_escape(text: str) -> str:
-    return text.replace('"', "'").replace("\r", " ").replace("\n", " ")
+    return strip_xml_control_chars(text).replace('"', "'").replace("\r", " ").replace("\n", " ")
 
 
 def _format_rational_seconds(num_frames: int, sample_rate: int) -> str:
@@ -84,6 +85,7 @@ def generate_logic_fcpxml(
     analysis: WavAnalysis,
     stem_files: Sequence[tuple[StereoPairInfo, Path]],
     bpm: float = 120.0,
+    offset_frames: int = 0,
 ) -> Path:
     """Generate a Final Cut Pro XML (.fcpxml v1.8) multi-lane audio timeline for Logic Pro.
 
@@ -91,7 +93,11 @@ def generate_logic_fcpxml(
     Logic Pro's `MAVideo.framework` FCPXML importer (`File > Import > Final Cut Pro XML...`).
     """
     sr = analysis.sample_rate
+    clamped_offset = max(0, min(max(0, analysis.num_frames - 1), offset_frames))
+    region_frames = max(1, analysis.num_frames - clamped_offset)
     dur_str = _format_rational_seconds(analysis.num_frames, sr)
+    clip_start_str = _format_rational_seconds(clamped_offset, sr)
+    clip_dur_str = _format_rational_seconds(region_frames, sr)
 
     assets_xml: list[str] = []
     audio_lanes_xml: list[str] = []
@@ -107,8 +113,8 @@ def generate_logic_fcpxml(
         )
         audio_lanes_xml.append(
             f'                        <audio name="{_xml_escape(pair.name)}" '
-            f'lane="-{idx}" offset="0s" ref="{asset_id}" start="0s" '
-            f'duration="{dur_str}" role="{role_name}" srcCh="1, 2" />'
+            f'lane="-{idx}" offset="0s" ref="{asset_id}" start="{clip_start_str}" '
+            f'duration="{clip_dur_str}" role="{role_name}" srcCh="1, 2" />'
         )
 
     markers_xml: list[str] = []
@@ -693,9 +699,10 @@ def generate_logic_project(
     for pair in active_stems:
         if pair.stem_path is None or not pair.stem_path.is_file():
             raise FileNotFoundError(f"Missing extracted stereo stem for {pair.name}")
-        dest_wav = media_audio_dir / pair.stem_filename
+        stem_leaf = sanitize_path_component(Path(pair.stem_filename).name, fallback=f"Track_{pair.pair_index:02d}.wav")
+        dest_wav = media_audio_dir / stem_leaf
         fast_copy_or_clone(pair.stem_path, dest_wav)
-        relative_audio_files.append(f"Audio Files/{pair.stem_filename}")
+        relative_audio_files.append(f"Audio Files/{stem_leaf}")
         copied_stems.append((pair, dest_wav))
 
     # Update Resources/ProjectInformation.plist
@@ -793,11 +800,11 @@ def generate_logic_project(
         "ActiveStereoTracks": [
             {
                 "PairIndex": p.pair_index,
-                "TrackName": p.name,
+                "TrackName": strip_xml_control_chars(p.name),
                 "Channels": f"{p.left_channel}-{p.right_channel}",
                 "PeakdBFS": round(p.peak_dbfs, 2),
                 "RMSdBFS": round(p.rms_dbfs, 2),
-                "AudioFile": f"Media/Audio Files/{p.stem_filename}",
+                "AudioFile": f"Media/Audio Files/{sanitize_path_component(Path(p.stem_filename).name, fallback=f'Track_{p.pair_index:02d}.wav')}",
             }
             for p, _ in copied_stems
         ],
@@ -813,6 +820,7 @@ def generate_logic_project(
         analysis=analysis,
         stem_files=copied_stems,
         bpm=bpm,
+        offset_frames=offset_frames,
     )
 
     opentl_path = logic_project_dir / f"{safe_name}.tl"

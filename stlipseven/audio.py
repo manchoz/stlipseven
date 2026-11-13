@@ -409,6 +409,18 @@ def _extract_stereo_pair_bytes(
 
     if right_ch_idx == left_ch_idx + 1:
         # Fast path for adjacent stereo pairs (Ch 1-2, Ch 3-4, ..., Ch 11-12)
+        if sampwidth == 4 and (stride % 8 == 0) and (left_offset % 8 == 0):
+            # 32-bit stereo pair = 8 bytes = 1 x uint64 ("Q")
+            with mv.cast("Q") as src_u64, out_mv.cast("Q") as dst_u64:
+                dst_u64[:] = src_u64[left_offset // 8 :: stride // 8]
+            return out_mv
+        if sampwidth == 4 and (stride % 4 == 0) and (left_offset % 4 == 0):
+            with mv.cast("I") as src_u32, out_mv.cast("I") as dst_u32:
+                u32_stride = stride // 4
+                u32_offset = left_offset // 4
+                dst_u32[0::2] = src_u32[u32_offset :: u32_stride]
+                dst_u32[1::2] = src_u32[u32_offset + 1 :: u32_stride]
+            return out_mv
         if sampwidth == 3 and (stride % 2 == 0) and (left_offset % 2 == 0):
             # 24-bit stereo pair = 6 bytes = 3 x uint16 ("H")!
             with mv.cast("H") as src_u16, out_mv.cast("H") as dst_u16:
@@ -637,6 +649,7 @@ def detect_audio_tempo(
     active_channel_indices: Sequence[int] | None = None,
     min_bpm: float = 60.0,
     max_bpm: float = 200.0,
+    sample_format: str = "pcm",
 ) -> tuple[float | None, float]:
     """Detect musical tempo (BPM) from multitrack audio using onset novelty and comb autocorrelation.
 
@@ -675,15 +688,21 @@ def detect_audio_tempo(
 
         energies: list[float] = []
         msb_offset = bytes_per_sample - 1
+        is_float32 = sample_format == "float" and bit_depth == 32
         for h in range(num_hops):
             hop_raw = raw[h * hop_bytes : (h + 1) * hop_bytes]
-            sum_sq = 0
+            sum_sq = 0.0
             for f in range(0, hop_size, 4):
                 f_base = f * frame_bytes
                 for ch in active_channel_indices:
-                    val = hop_raw[f_base + ch * bytes_per_sample + msb_offset]
-                    if val > 127:
-                        val -= 256
+                    if is_float32:
+                        val = struct.unpack_from("<f", hop_raw, f_base + ch * 4)[0]
+                        if not math.isfinite(val):
+                            val = 0.0
+                    else:
+                        val = hop_raw[f_base + ch * bytes_per_sample + msb_offset]
+                        if val > 127:
+                            val -= 256
                     sum_sq += val * val
             energies.append(math.sqrt(sum_sq))
 
@@ -745,6 +764,7 @@ def detect_beat_offset(
     bit_depth: int,
     bpm: float,
     active_channel_indices: Sequence[int] | None = None,
+    sample_format: str = "pcm",
 ) -> float:
     """Detect the start time offset (in seconds) of the first beat on the anchor channels.
 
@@ -777,18 +797,25 @@ def detect_beat_offset(
     hop_bytes = hop * frame_bytes
     msb_offset = bytes_per_sample - 1
     frame_stride = max(1, hop // 16)
+    is_float32 = sample_format == "float" and bit_depth == 32
+    rms_scale = 1.0 if is_float32 else 128.0
     rms: list[float] = []
     for h in range(num_hops):
         base = h * hop_bytes
-        sum_sq = 0
+        sum_sq = 0.0
         for f in range(0, hop, frame_stride):
             f_base = base + f * frame_bytes
             for ch in ch_indices:
-                val = raw[f_base + ch * bytes_per_sample + msb_offset]
-                if val > 127:
-                    val -= 256
+                if is_float32:
+                    val = struct.unpack_from("<f", raw, f_base + ch * 4)[0]
+                    if not math.isfinite(val):
+                        val = 0.0
+                else:
+                    val = raw[f_base + ch * bytes_per_sample + msb_offset]
+                    if val > 127:
+                        val -= 256
                 sum_sq += val * val
-        rms.append(math.sqrt(sum_sq) / 128.0)
+        rms.append(math.sqrt(sum_sq) / rms_scale)
 
     peak_rms = max(rms)
     if peak_rms <= 1e-6:
@@ -875,6 +902,7 @@ def estimate_wav_beat_offset(
             bit_depth=hdr["bit_depth"],
             bpm=bpm,
             active_channel_indices=chs,
+            sample_format=hdr["sample_format"],
         )
 
 
@@ -888,6 +916,7 @@ def detect_audio_key(
     active_channel_indices: Sequence[int] | None = None,
     window_duration_seconds: float = 15.0,
     positions: Sequence[float] = (0.15, 0.35, 0.55),
+    sample_format: str = "pcm",
 ) -> tuple[str | None, str | None, float]:
     """Detect root note and musical scale (major/minor) using multi-window chromagram and key profiles.
 
@@ -932,7 +961,19 @@ def detect_audio_key(
 
         # Decimate and average active channels to mono
         ds_samples: list[float] = []
-        if bit_depth == 24:
+        if sample_format == "float" and bit_depth == 32:
+            for f in range(0, actual_frames - ds_factor, ds_factor):
+                acc = 0.0
+                for s in range(ds_factor):
+                    base_idx = (f + s) * frame_bytes
+                    ch_sum = 0.0
+                    for ch in ch_indices:
+                        val = struct.unpack_from("<f", raw, base_idx + ch * 4)[0]
+                        if math.isfinite(val):
+                            ch_sum += val
+                    acc += ch_sum / num_active_ch
+                ds_samples.append(acc / ds_factor)
+        elif bit_depth == 24:
             for f in range(0, actual_frames - ds_factor, ds_factor):
                 acc = 0.0
                 for s in range(ds_factor):
@@ -1204,6 +1245,7 @@ def analyze_wav_file(
             sample_rate=sample_rate,
             bit_depth=bit_depth,
             active_channel_indices=rhythm_channels,
+            sample_format=sample_format,
         )
 
         phase_bpm = (
@@ -1221,6 +1263,7 @@ def analyze_wav_file(
                 bit_depth=bit_depth,
                 bpm=phase_bpm,
                 active_channel_indices=rhythm_channels,
+                sample_format=sample_format,
             )
             if phase_bpm and phase_bpm > 0
             else 0.0
@@ -1241,6 +1284,7 @@ def analyze_wav_file(
             sample_rate=sample_rate,
             bit_depth=bit_depth,
             active_channel_indices=harmonic_channels,
+            sample_format=sample_format,
         )
 
         return WavAnalysis(
@@ -1274,7 +1318,7 @@ def _write_stereo_wav_header(
     sample_format: Literal["pcm", "float"],
     num_frames: int,
 ) -> None:
-    """Write a standard 44-byte stereo RIFF WAVE header."""
+    """Write a standard 44-byte RIFF WAVE header, or RF64/ds64 when data exceeds 4 GiB."""
     num_channels = 2
     sampwidth = bit_depth // 8
     block_align = num_channels * sampwidth
@@ -1283,10 +1327,37 @@ def _write_stereo_wav_header(
     riff_size = 36 + data_size
     audio_fmt = WAVE_FORMAT_IEEE_FLOAT if sample_format == "float" else WAVE_FORMAT_PCM
 
+    if data_size > 0xFFFFFFFF or riff_size > 0xFFFFFFFF:
+        rf64_riff_size = 72 + data_size
+        header = struct.pack(
+            "<4sI4s4sIQQQI4sIHHIIHH4sI",
+            b"RF64",
+            0xFFFFFFFF,
+            b"WAVE",
+            b"ds64",
+            28,
+            rf64_riff_size,
+            data_size,
+            num_frames,
+            0,
+            b"fmt ",
+            16,
+            audio_fmt,
+            num_channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bit_depth,
+            b"data",
+            0xFFFFFFFF,
+        )
+        fp.write(header)
+        return
+
     header = struct.pack(
         "<4sI4s4sIHHIIHH4sI",
         b"RIFF",
-        min(riff_size, 0xFFFFFFFF),
+        riff_size,
         b"WAVE",
         b"fmt ",
         16,
@@ -1297,7 +1368,7 @@ def _write_stereo_wav_header(
         block_align,
         bit_depth,
         b"data",
-        min(data_size, 0xFFFFFFFF),
+        data_size,
     )
     fp.write(header)
 

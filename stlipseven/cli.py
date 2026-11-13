@@ -7,9 +7,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -26,9 +28,35 @@ from .mtp import (
     TP7MtpError,
     detect_te_usb_devices,
     download_tp7_wav,
+    get_last_tp7_header_map,
+    get_last_tp7_storage_info,
+    inspect_tp7_wav_remote,
     is_libmtp_available,
     list_tp7_wav_files,
+    query_tp7_midi_greet,
 )
+
+
+def _parse_tp7_filename_datetime(filename: str) -> str | None:
+    """Extract 'YYYY-MM-DD HH:MM:SS' from a TP-7 filename like '2026-01-29_232837_solo.wav'."""
+    m = re.match(
+        r"^(?P<y>\d{4})-?(?P<m>\d{2})-?(?P<d>\d{2})[_T -](?P<H>\d{2})-?(?P<M>\d{2})-?(?P<S>\d{2})(?:\D|$)",
+        Path(filename).name,
+    )
+    if not m:
+        return None
+    try:
+        dt = datetime(
+            int(m.group("y")),
+            int(m.group("m")),
+            int(m.group("d")),
+            int(m.group("H")),
+            int(m.group("M")),
+            int(m.group("S")),
+        )
+    except ValueError:
+        return None
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _format_db(val: float) -> str:
@@ -343,24 +371,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp7 = subparsers.add_parser(
         "tp7",
         help="Interact directly with a Teenage Engineering TP-7 over USB MTP.",
+        description=(
+            "Interact directly with a Teenage Engineering TP-7 over USB MTP. "
+            "To put the TP-7 into MTP mode, hold Stop while turning Power on (Power + Stop)."
+        ),
     )
     p_tp7.add_argument(
         "tp7_action",
         nargs="?",
-        choices=["list", "pull", "status"],
+        choices=["list", "inspect", "pull", "status"],
         default="list",
-        help="Action: 'list' WAV recordings on TP-7, 'pull' a WAV file to disk, or check USB 'status'.",
+        help="Action: 'list' WAV recordings, 'inspect' a remote WAV header (--peak for audio), 'pull' to disk, or 'status'.",
+    )
+    p_tp7.add_argument(
+        "tp7_target",
+        nargs="?",
+        default=None,
+        help="Optional target for 'inspect'/'pull' ('latest', File ID, or filename substring).",
     )
     p_tp7.add_argument(
         "--file",
         default="latest",
-        help="For 'pull': 'latest' (default), MTP File ID, or filename substring.",
+        help="For 'inspect'/'pull': 'latest' (default), MTP File ID, or filename substring.",
     )
     p_tp7.add_argument(
         "-o",
         "--output-dir",
         default=".",
         help="For 'pull': destination directory (default: current directory).",
+    )
+    p_tp7.add_argument(
+        "--sort",
+        choices=["id", "size", "date", "path", "duration", "channels"],
+        default=None,
+        help="For 'list': sort recordings by 'id', 'size', 'date', 'path', 'duration', or 'channels'.",
+    )
+    p_tp7.add_argument(
+        "--desc",
+        action="store_true",
+        help="For 'list': reverse the sort order (descending).",
+    )
+    p_tp7.add_argument(
+        "-l",
+        "--details",
+        action="store_true",
+        help="For 'list': also read WAV headers to display Format and BPM columns.",
+    )
+    p_tp7.add_argument(
+        "--peak",
+        action="store_true",
+        help="For 'inspect': read a short audio slice via MTP to measure per-pair peak/RMS levels without downloading.",
+    )
+    p_tp7.add_argument(
+        "--peak-seconds",
+        type=float,
+        default=1.0,
+        help="For 'inspect --peak': seconds of audio to sample from the middle of the file (default: 1.0).",
+    )
+    p_tp7.add_argument(
+        "--threshold-db",
+        type=float,
+        default=-70.0,
+        help="For 'inspect --peak': silence threshold in dBFS (default: -70.0).",
     )
     p_tp7.add_argument("--json", action="store_true", help="Output as JSON.")
 
@@ -485,6 +557,8 @@ def _handle_convert(args: argparse.Namespace) -> int:
 
 def _handle_inspect(args: argparse.Namespace) -> int:
     try:
+        if not math.isfinite(args.threshold_db):
+            raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
         track_names = _parse_track_names(args.track_name)
         analysis = analyze_tp7_wav(
             wav_path=args.wav_file,
@@ -512,6 +586,11 @@ def _handle_tp7(args: argparse.Namespace) -> int:
     if action == "status":
         usb_devs = detect_te_usb_devices()
         libmtp_ok = is_libmtp_available()
+        greet_info = (
+            query_tp7_midi_greet()
+            if any(d.product_id == 0x8019 or "mtp" not in d.product_name.lower() for d in usb_devs)
+            else None
+        )
         if args.json:
             print(
                 json.dumps(
@@ -526,43 +605,188 @@ def _handle_tp7(args: argparse.Namespace) -> int:
                             }
                             for d in usb_devs
                         ],
+                        "midi_greet": greet_info,
                     },
                     indent=2,
                 )
             )
         else:
-            print(f"libmtp CLI tools installed: {'Yes' if libmtp_ok else 'No (run: brew install libmtp)'}")
+            print(f"libmtp available: {'Yes' if libmtp_ok else 'No (run: brew install libmtp)'}")
             if usb_devs:
                 print(f"Connected Teenage Engineering USB device(s) ({len(usb_devs)}):")
                 for d in usb_devs:
                     sn = f" (S/N: {d.serial_number})" if d.serial_number else ""
-                    print(f"  - {d.product_name} [0x{d.vendor_id:04x}:0x{d.product_id:04x}]{sn}")
+                    mode_hint = (
+                        " [USB Audio/MIDI mode — auto-switches to MTP via MIDI on list/pull]"
+                        if d.product_id == 0x8019 or "mtp" not in d.product_name.lower()
+                        else " [MTP mode ready]"
+                    )
+                    print(f"  - {d.product_name} [0x{d.vendor_id:04x}:0x{d.product_id:04x}]{sn}{mode_hint}")
+                if greet_info:
+                    parts: list[str] = []
+                    if greet_info.get("sw_version"):
+                        parts.append(f"Firmware: {greet_info['sw_version']}")
+                    if greet_info.get("os_version"):
+                        parts.append(f"OS: {greet_info['os_version']}")
+                    if greet_info.get("mode"):
+                        parts.append(f"Mode: {greet_info['mode']}")
+                    if greet_info.get("sku"):
+                        base = greet_info.get("base_sku")
+                        sku_str = f"{greet_info['sku']} (base {base})" if base and base != greet_info["sku"] else greet_info["sku"]
+                        parts.append(f"SKU: {sku_str}")
+                    if parts:
+                        print(f"    MIDI SysEx info: {' | '.join(parts)}")
             else:
                 print("No Teenage Engineering USB devices currently detected on USB bus.")
+                print("Tip: Connect the TP-7 via USB-C (auto-switches via MIDI, or hold Power + Stop for MTP).")
         return 0
 
     try:
         if action == "list":
-            files = list_tp7_wav_files()
+            need_headers = bool(args.details or args.sort in ("duration", "channels"))
+            files = list_tp7_wav_files(include_headers=need_headers)
+            headers = get_last_tp7_header_map() if need_headers else {}
+            if args.sort == "id":
+                files.sort(key=lambda f: f.file_id, reverse=args.desc)
+            elif args.sort == "size":
+                files.sort(key=lambda f: (f.size_bytes, f.file_id), reverse=args.desc)
+            elif args.sort == "date":
+                files.sort(
+                    key=lambda f: (_parse_tp7_filename_datetime(f.filename) or "", f.file_id),
+                    reverse=args.desc,
+                )
+            elif args.sort == "path":
+                files.sort(key=lambda f: (f.display_path.lower(), f.file_id), reverse=args.desc)
+            elif args.sort == "duration":
+                files.sort(
+                    key=lambda f: (
+                        headers[f.file_id].duration_seconds if f.file_id in headers else -1.0,
+                        f.file_id,
+                    ),
+                    reverse=args.desc,
+                )
+            elif args.sort == "channels":
+                files.sort(
+                    key=lambda f: (
+                        headers[f.file_id].channels if f.file_id in headers else -1,
+                        f.file_id,
+                    ),
+                    reverse=args.desc,
+                )
+            elif args.desc:
+                files.reverse()
             if args.json:
-                print(json.dumps([f.to_dict() for f in files], indent=2))
+                payload = []
+                for f in files:
+                    item = f.to_dict()
+                    if f.file_id in headers:
+                        item["header"] = headers[f.file_id].to_dict()
+                    payload.append(item)
+                print(json.dumps(payload, indent=2))
             else:
+                storage = get_last_tp7_storage_info()
+
+                def _fmt_bytes(n: int) -> str:
+                    return (
+                        f"{n / (1024 ** 3):.2f} GB"
+                        if n >= 1024 ** 3
+                        else f"{n / (1024 ** 2):.2f} MB"
+                    )
+
+                storage_str = (
+                    f" | {_fmt_bytes(storage.free_bytes)} / {_fmt_bytes(storage.total_bytes)} free ({storage.free_percent:.1f}%)"
+                    if storage is not None
+                    else ""
+                )
                 if not files:
-                    print("No WAV files found on TP-7.")
+                    print(f"No WAV files found on TP-7.{storage_str}")
                 else:
-                    print(f"\nFound {len(files)} WAV recording(s) on TP-7:")
-                    print("  File ID     Size (MB)   Path on TP-7")
-                    print("  ----------  ----------  ----------------------------------------")
-                    for f in files:
-                        mb = f.size_bytes / (1024 * 1024)
-                        print(f"  {f.file_id:<10d}  {mb:9.2f}   {f.display_path}")
+                    total_bytes = sum(f.size_bytes for f in files)
+                    total_str = _fmt_bytes(total_bytes)
+                    print(f"\nFound {len(files)} WAV recording(s) on TP-7 (total {total_str}{storage_str}):")
+                    if args.details:
+                        print("  ID    Size (MB)   Format          BPM    Date & Time          Path on TP-7")
+                        print("  ----  ----------  --------------  -----  -------------------  ----------------------------------------")
+                        for f in files:
+                            mb = f.size_bytes / (1024 * 1024)
+                            dt_str = _parse_tp7_filename_datetime(f.filename) or "-"
+                            hdr = headers.get(f.file_id)
+                            fmt_str = hdr.format_label if hdr else "-"
+                            bpm_str = f"{hdr.bpm:.1f}" if (hdr and hdr.bpm is not None) else "-"
+                            print(
+                                f"  {f.file_id:<4d}  {mb:9.2f}   {fmt_str:<14s}  {bpm_str:<5s}  {dt_str:<19s}  {f.display_path}"
+                            )
+                    else:
+                        print("  ID    Size (MB)   Date & Time          Path on TP-7")
+                        print("  ----  ----------  -------------------  ----------------------------------------")
+                        for f in files:
+                            mb = f.size_bytes / (1024 * 1024)
+                            dt_str = _parse_tp7_filename_datetime(f.filename) or "-"
+                            print(f"  {f.file_id:<4d}  {mb:9.2f}   {dt_str:<19s}  {f.display_path}")
                     print()
             return 0
 
+        if action == "inspect":
+            target_sel = args.tp7_target or args.file
+            info = inspect_tp7_wav_remote(
+                selector=target_sel,
+                peak=args.peak,
+                peak_seconds=args.peak_seconds,
+                threshold_db=args.threshold_db,
+            )
+            if args.json:
+                print(json.dumps(info, indent=2))
+            else:
+                f_info = info["file"]
+                h_info = info["header"]
+                total_s = max(0, int(round(float(h_info["duration_seconds"]))))
+                hh, rem = divmod(total_s, 3600)
+                mm, ss = divmod(rem, 60)
+                dur_str = f"{hh:d}:{mm:02d}:{ss:02d}" if hh else f"{mm:02d}:{ss:02d}"
+                mb = int(f_info["size_bytes"]) / (1024 * 1024)
+                print(f"\nTP-7 Remote Inspect: {f_info['display_path']} (ID {f_info['file_id']}, {mb:.2f} MB)")
+                print(
+                    f"  Format: {h_info['channels']} ch, {h_info['sample_rate']} Hz, "
+                    f"{h_info['bit_depth']}-bit {h_info['sample_format'].upper()} | Duration: {dur_str} ({h_info['duration_seconds']:.2f}s)"
+                )
+                acid_parts: list[str] = []
+                if h_info.get("bpm") is not None:
+                    acid_parts.append(f"BPM: {h_info['bpm']:.2f}")
+                if h_info.get("meter"):
+                    acid_parts.append(f"Meter: {h_info['meter']}")
+                if h_info.get("root_note") is not None:
+                    acid_parts.append(f"Root MIDI: {h_info['root_note']}")
+                if acid_parts:
+                    print(f"  ACID metadata: {' | '.join(acid_parts)}")
+                if any(h_info.get(k) for k in ("bext_description", "bext_originator", "bext_orig_date")):
+                    print(
+                        f"  BEXT: desc={h_info.get('bext_description') or '-'} | "
+                        f"orig={h_info.get('bext_originator') or '-'} | "
+                        f"date={h_info.get('bext_orig_date') or '-'} {h_info.get('bext_orig_time') or ''}".rstrip()
+                    )
+                cues = info.get("cue_markers") or []
+                print(f"  Cue markers: {len(cues)}")
+                for c in cues[:10]:
+                    print(f"    - Cue {c['cue_id']}: {c['seconds']}s (sample {c['sample_offset']})")
+                peak_info = info.get("peak")
+                if peak_info is not None:
+                    print(
+                        f"  Audio peak ({peak_info['sampled_seconds']}s @ {peak_info['offset_seconds']}s, "
+                        f"threshold {peak_info['threshold_db']} dBFS):"
+                    )
+                    for p in peak_info["pairs"]:
+                        pk = f"{p['peak_dbfs']:.2f} dBFS" if p["peak_dbfs"] is not None else "-inf (digital zero)"
+                        rms = f"{p['rms_dbfs']:.2f} dBFS" if p["rms_dbfs"] is not None else "-inf"
+                        status = "ACTIVE" if p["has_audio"] else "silent"
+                        print(f"    Pair {p['pair_index']} ({p['channels']}): {status:<6s} | Peak {pk} | RMS {rms}")
+                print()
+            return 0
+
         if action == "pull":
+            target_sel = args.tp7_target or args.file
             local_path, tp7_file = download_tp7_wav(
                 destination_dir=args.output_dir,
-                selector=args.file,
+                selector=target_sel,
             )
             if args.json:
                 print(

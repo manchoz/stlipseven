@@ -38,14 +38,16 @@ python3 -m stlipseven convert path/to/TP7_Recording.wav \
 
 ### 2. Fetch Directly from TP-7 over USB (MTP)
 
-Requires `libmtp` on macOS (`brew install libmtp`). Close Teenage Engineering Field Kit or Android File Transfer first so MTP isn't locked by another process.
+1. Connect the TP-7 via USB-C and put it into **MTP mode** by holding **Stop** while turning **Power** on (**Power + Stop**).
+2. Requires `libmtp` (`brew install libmtp` on macOS). Close Teenage Engineering Field Kit or Android File Transfer so another app isn't claiming the USB session (on macOS, StlipSeven will automatically warn and stop `ptpcamerad` if it is holding the USB MTP lock).
 
 ```bash
 # Check USB & MTP status
 python3 -m stlipseven tp7 status
 
-# List WAV recordings on the TP-7
+# List WAV recordings on the TP-7 (optionally sort by id, size, date, or path)
 python3 -m stlipseven tp7 list
+python3 -m stlipseven tp7 list --sort date --desc
 
 # Pull the latest WAV recording from the TP-7 and generate Ableton + Logic projects
 python3 -m stlipseven convert --from-tp7 -o ./Projects

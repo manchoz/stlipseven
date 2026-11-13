@@ -25,17 +25,8 @@ from .models import (
     WavAnalysis,
     sanitize_path_component,
     sanitize_xml_text,
+    strip_xml_control_chars,
 )
-
-# Distinct Ableton Live track palette colors for the 6 TP-7 stereo pairs
-TP7_PAIR_COLORS: dict[int, int] = {
-    1: 9,   # Warm Orange (Track 1 / Ch 1-2)
-    2: 14,  # Yellow-Gold (Track 2 / Ch 3-4)
-    3: 24,  # Cyan-Teal   (Track 3 / Ch 5-6)
-    4: 41,  # Cobalt Blue (Track 4 / Ch 7-8)
-    5: 52,  # Violet      (Track 5 / Ch 9-10)
-    6: 60,  # Crimson Red (Track 6 / Ch 11-12)
-}
 
 
 def _find_ableton_default_template() -> Path | None:
@@ -609,20 +600,21 @@ def generate_ableton_project(
         track_el.attrib["Id"] = str(base_track_id + idx)
         next_id = _remap_track_pointee_ids(track_el, next_id)
 
-        color_idx = track_colors[idx] if idx < len(track_colors) else TP7_PAIR_COLORS.get(pair.pair_index, 9)
+        color_idx = track_colors[idx]
         color_el = track_el.find("Color")
         if color_el is not None:
             color_el.attrib["Value"] = str(color_idx)
 
+        safe_track_name = strip_xml_control_chars(pair.name)
         name_el = track_el.find("Name")
         if name_el is not None:
             eff = name_el.find("EffectiveName")
             usr = name_el.find("UserName")
             ann = name_el.find("Annotation")
             if eff is not None:
-                eff.attrib["Value"] = pair.name
+                eff.attrib["Value"] = safe_track_name
             if usr is not None:
-                usr.attrib["Value"] = pair.name
+                usr.attrib["Value"] = safe_track_name
             if ann is not None:
                 ann.attrib["Value"] = (
                     f"TP-7 Stereo Pair {pair.pair_index} (Ch {pair.left_channel}-{pair.right_channel}) | "
@@ -781,7 +773,7 @@ def _populate_locators(
         beat_time = max(0.0, cue.time_seconds * (bpm / 60.0))
         loc_el = ET.SubElement(inner_loc, "Locator", {"Id": str(idx)})
         ET.SubElement(loc_el, "LomId", {"Value": "0"})
-        ET.SubElement(loc_el, "Time", {"Value": f"{beat_time:.6f}".rstrip("0").rstrip(".")})
-        ET.SubElement(loc_el, "Name", {"Value": cue.label or f"Cue {cue.cue_id}"})
+        ET.SubElement(loc_el, "Time", {"Value": f"{beat_time:.6f}".rstrip("0").rstrip(".") or "0"})
+        ET.SubElement(loc_el, "Name", {"Value": strip_xml_control_chars(cue.label or f"Cue {cue.cue_id}")})
         ET.SubElement(loc_el, "Annotation", {"Value": "TP-7 Cue Marker"})
         ET.SubElement(loc_el, "IsSongStart", {"Value": "false"})
