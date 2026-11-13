@@ -84,16 +84,15 @@ StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integ
 ## Recommended Dev Environment (Humans & Agents)
 
 - **CLI & Python Tooling**: `uv` (env/build/publish), `ruff` (linting via `[tool.ruff]` in [`pyproject.toml`](pyproject.toml)), `pytest` (optional test runner alongside `unittest`), and `libmtp` (`brew install libmtp`) for live TP-7 MTP testing.
-- **Editor / IDE Plugins**: In VS Code, Cursor, or Antigravity IDE, install the **Python** and **Ruff** (`charliermarsh.ruff`) extensions and select `.venv/bin/python` (created by `uv sync`) as the interpreter so in-editor diagnostics match `uv run ruff check .`.
+- **Editor / IDE Plugins**:
+  - **VS Code / Cursor / Antigravity IDE**: Install the **Python** and **Ruff** (`charliermarsh.ruff`) extensions and select `.venv/bin/python` (created by `uv sync`) as the interpreter so in-editor diagnostics match `uv run ruff check .`.
+  - **Zed**: Select `.venv/bin/python` as the Python toolchain and install the **Ruff** extension (Zed picks up `[tool.ruff]` from [`pyproject.toml`](pyproject.toml) automatically).
 - **Hardware & DAW Rig (optional, for end-to-end verification)**:
   - **TP-7**: Connect directly via USB-C (avoid unpowered hubs) and close Teenage Engineering Field Kit or Android File Transfer so nothing else claims the USB MTP interface.
   - **DAWs**: Ableton Live 11/12 and/or Apple Logic Pro in `/Applications/` to verify template discovery (`DefaultLiveSet.als`, `05 Multi-Track Stereo Production.logicx`) and real DAW loading.
-- **AI Coding Agents**:
-  - [`AGENTS.md`](AGENTS.md) at the repo root is automatically picked up by compatible coding agents for hard constraints, codebase map, and invariants.
-  - Specialized skills live under `.agents/skills/`:
-    - [`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md) — Logic Pro `ProjectData` & `MetaData.plist` binary rules.
-    - [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md) — TP-7 CoreMIDI SysEx & single-session uncached `libmtp.dylib` invariants.
-  - Put scratch `.wav` files and generated `* Project/` / `* Logic Project/` outputs in `/tmp` (or keep them untracked, as enforced by [`.gitignore`](.gitignore)).
+- **AI Coding Agents & Harnesses (Pi.dev, Codex, Claude Code, etc.)**:
+  - [`AGENTS.md`](AGENTS.md) at the repo root and `.agents/skills/` ([`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md), [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md)) are the single source of truth — avoid duplicating instructions into harness-specific files.
+  - **Recommended harness workflow (e.g. Pi.dev)**: Start in the repo root so [`AGENTS.md`](AGENTS.md) is loaded, have the agent read the relevant `.agents/skills/*/SKILL.md` before editing `logic.py` or `mtp.py`, write scratch `.wav`/DAW outputs to `/tmp` (never commit them), and verify every change with `uv run ruff check .` and `python3 -m unittest discover -s tests -v`.
 
 ## Release Checklist (PyPI)
 
