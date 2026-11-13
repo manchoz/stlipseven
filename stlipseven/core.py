@@ -206,6 +206,7 @@ def create_projects_from_tp7(
     profile: str = "default",
     track_names: dict[int, str] | None = None,
     on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[ProjectResult, TP7DeviceFile]:
     """Fetch a multitrack WAV directly from a TP-7 via USB MTP and generate DAW project(s)."""
     resolved_out = Path(output_dir).expanduser().resolve()
@@ -222,10 +223,13 @@ def create_projects_from_tp7(
         download_dir = Path(tmp_dir.name)
 
     try:
-        local_wav, tp7_file = download_tp7_wav(
-            destination_dir=download_dir,
-            selector=tp7_selector,
-        )
+        dl_kwargs: dict[str, object] = {
+            "destination_dir": download_dir,
+            "selector": tp7_selector,
+        }
+        if on_progress is not None:
+            dl_kwargs["on_progress"] = on_progress
+        local_wav, tp7_file = download_tp7_wav(**dl_kwargs)  # type: ignore[arg-type]
 
         if on_stage:
             on_stage(f"Downloaded '{tp7_file.display_path}' ({tp7_file.size_bytes:,} bytes)")

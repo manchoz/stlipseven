@@ -987,6 +987,11 @@ File ID: 105
         out_str = buf.getvalue()
         self.assertIn("Date & Time", out_str)
         self.assertIn("2026-01-29 23:28:37", out_str)
+        self.assertIn("-- 2026-01", out_str)
+        self.assertIn("-- Undated", out_str)
+        self.assertIn("-- 2026-02", out_str)
+        self.assertLess(out_str.index("-- 2026-01"), out_str.index("-- Undated"))
+        self.assertLess(out_str.index("-- Undated"), out_str.index("-- 2026-02"))
         self.assertIn("156.04", out_str)
         self.assertIn("total 207.04 MB | 71.93 GB / 111.99 GB free (64.2%)", out_str)
 
@@ -1094,6 +1099,68 @@ File ID: 105
                 self.assertEqual(cli_main(argv), 0)
             got_ids = [item["file_id"] for item in json.loads(jbuf.getvalue())]
             self.assertEqual(got_ids, expected_ids)
+
+        # Transfer progress bar on `tp7 pull` and `convert --from-tp7`
+        pulled_wav = self.tmp_dir / "pulled" / "2026-01-29_232837_solo_sto0beat.wav"
+        pulled_wav.parent.mkdir(parents=True, exist_ok=True)
+        pulled_wav.write_bytes(wav_path.read_bytes())
+
+        def _fake_pull(destination_dir, selector=None, device_file=None, on_progress=None):
+            if on_progress is not None:
+                on_progress(524288, 1048576)
+                on_progress(1048576, 1048576)
+            return pulled_wav, sample_files[0]
+
+        pull_out, pull_err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch("stlipseven.cli.download_tp7_wav", side_effect=_fake_pull),
+            redirect_stdout(pull_out),
+            contextlib.redirect_stderr(pull_err),
+        ):
+            self.assertEqual(cli_main(["tp7", "pull", "2", "-o", str(pulled_wav.parent)]), 0)
+        self.assertIn("Transferring [", pull_err.getvalue())
+        self.assertIn("100.0%", pull_err.getvalue())
+        self.assertIn("MB/s", pull_err.getvalue())
+        self.assertIn("ETA ", pull_err.getvalue())
+        self.assertIn("Downloaded '2026-01-29_232837_solo_sto0beat.wav'", pull_out.getvalue())
+
+        from_tp7_out, from_tp7_err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch("stlipseven.core.download_tp7_wav", side_effect=_fake_pull),
+            redirect_stdout(from_tp7_out),
+            contextlib.redirect_stderr(from_tp7_err),
+        ):
+            self.assertEqual(
+                cli_main(["convert", "--from-tp7", "2", "--daw", "ableton", "-o", str(self.tmp_dir / "tp7_proj")]),
+                0,
+            )
+        self.assertIn("Transferring [", from_tp7_err.getvalue())
+        self.assertIn("100.0%", from_tp7_err.getvalue())
+
+        # Ctrl-C / KeyboardInterrupt exits cleanly with 130 and cleans up partial downloads
+        cancel_err = io.StringIO()
+        with (
+            mock.patch("stlipseven.cli.download_tp7_wav", side_effect=KeyboardInterrupt),
+            contextlib.redirect_stderr(cancel_err),
+        ):
+            self.assertEqual(cli_main(["tp7", "pull", "2", "-o", str(pulled_wav.parent)]), 130)
+        self.assertIn("Cancelled.", cancel_err.getvalue())
+
+        partial_file = self.tmp_dir / "partial_dl" / "2026-01-29_232837_solo_sto0beat.wav"
+
+        def _fake_mtp_interrupt(*_args, **_kwargs):
+            partial_file.parent.mkdir(parents=True, exist_ok=True)
+            partial_file.write_bytes(b"RIFFPARTIAL")
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch("stlipseven.mtp._load_libmtp", return_value=None),
+            mock.patch("stlipseven.mtp.find_mtp_binary", return_value="/usr/local/bin/mtp-getfile"),
+            mock.patch("stlipseven.mtp.subprocess.run", side_effect=_fake_mtp_interrupt),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                download_tp7_wav(partial_file.parent, device_file=sample_files[0])
+        self.assertFalse(partial_file.exists())
 
         # Invalid CLI BPM values must exit with status 2
         self.assertEqual(cli_main([str(wav_path), "--bpm", "-10"]), 2)

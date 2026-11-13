@@ -7,13 +7,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
 from . import __version__
 from .audio import WavFormatError, generate_demo_tp7_wav
@@ -26,6 +29,7 @@ from .core import (
 )
 from .models import ProjectConfig, ProjectResult, WavAnalysis
 from .mtp import (
+    _ACTIVE_CANCELLED_WORKER,
     TP7MtpError,
     detect_te_usb_devices,
     download_tp7_wav,
@@ -64,6 +68,83 @@ def _format_db(val: float) -> str:
     if val == float("-inf"):
         return "   -inf dB"
     return f"{val:7.1f} dB"
+
+
+class _TransferProgressBar:
+    """Render a single-line transfer progress bar for MTP downloads."""
+
+    def __init__(self, stream: TextIO | None = None, width: int = 28) -> None:
+        self.stream = stream if stream is not None else sys.stderr
+        self.width = width
+        self.is_tty = bool(getattr(self.stream, "isatty", lambda: False)())
+        self._started_at: float | None = None
+        self._last_update = 0.0
+        self._last_pct = -1
+        self._active = False
+
+    @staticmethod
+    def _fmt_duration(seconds: float) -> str:
+        total_s = max(0, int(round(seconds)))
+        h, rem = divmod(total_s, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+    def update(self, sent: int, total: int) -> None:
+        now = time.monotonic()
+        if self._started_at is None:
+            self._started_at = now
+        elapsed = max(0.0, now - self._started_at)
+        rate_bps = (sent / elapsed) if elapsed >= 0.1 and sent > 0 else 0.0
+        speed_str = f"{rate_bps / (1024 * 1024):.1f} MB/s" if rate_bps > 0 else "-- MB/s"
+        elapsed_str = self._fmt_duration(elapsed)
+        sent_mb = sent / (1024 * 1024)
+
+        if total > 0:
+            pct = min(100.0, max(0.0, (sent / total) * 100.0))
+            pct_int = int(pct)
+            done = sent >= total
+            if self.is_tty:
+                if not done and pct_int == self._last_pct and (now - self._last_update) < 0.08:
+                    return
+            else:
+                bucket = pct_int // 25
+                last_bucket = -1 if self._last_pct < 0 else self._last_pct // 25
+                if not done and bucket == last_bucket:
+                    return
+            filled = int(round(self.width * pct / 100.0))
+            bar = "#" * filled + "-" * (self.width - filled)
+            total_mb = total / (1024 * 1024)
+            if sent >= total:
+                eta_str = "00:00"
+            elif rate_bps > 0:
+                eta_str = self._fmt_duration((total - sent) / rate_bps)
+            else:
+                eta_str = "--:--"
+            line = (
+                f"  Transferring [{bar}] {pct:5.1f}% ({sent_mb:.1f} / {total_mb:.1f} MB)"
+                f" | {speed_str} | {elapsed_str} / ETA {eta_str}"
+            )
+            self._last_pct = pct_int
+        else:
+            if not self.is_tty and self._last_update > 0 and (now - self._last_update) < 1.0:
+                return
+            if self.is_tty and (now - self._last_update) < 0.08:
+                return
+            line = f"  Transferring ... {sent_mb:.1f} MB | {speed_str} | {elapsed_str}"
+
+        if self.is_tty:
+            self.stream.write(f"\r{line}\033[K")
+            self._active = True
+        else:
+            self.stream.write(f"{line}\n")
+        self.stream.flush()
+        self._last_update = now
+
+    def finish(self) -> None:
+        if self._active:
+            self.stream.write("\n")
+            self.stream.flush()
+        self._active = False
 
 
 def _render_meter_bar(peak_db: float, threshold_db: float, width: int = 20) -> str:
@@ -533,22 +614,28 @@ def _handle_convert(args: argparse.Namespace) -> int:
 
     try:
         if args.from_tp7:
-            result, tp7_file = create_projects_from_tp7(
-                output_dir=args.output_dir,
-                tp7_selector=args.tp7_file,
-                daw=args.daw,
-                project_name=args.name,
-                threshold_db=args.threshold_db,
-                bpm=args.bpm,
-                key=args.key,
-                warp_clips=args.warp,
-                align_grid=args.align_grid,
-                tempo_track=args.tempo_track,
-                include_silent_tracks=args.include_silent,
-                profile=args.profile,
-                track_names=track_names,
-                on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
-            )
+            progress_bar = None if args.json else _TransferProgressBar()
+            try:
+                result, tp7_file = create_projects_from_tp7(
+                    output_dir=args.output_dir,
+                    tp7_selector=args.tp7_file,
+                    daw=args.daw,
+                    project_name=args.name,
+                    threshold_db=args.threshold_db,
+                    bpm=args.bpm,
+                    key=args.key,
+                    warp_clips=args.warp,
+                    align_grid=args.align_grid,
+                    tempo_track=args.tempo_track,
+                    include_silent_tracks=args.include_silent,
+                    profile=args.profile,
+                    track_names=track_names,
+                    on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+                    on_progress=progress_bar.update if progress_bar else None,
+                )
+            finally:
+                if progress_bar is not None:
+                    progress_bar.finish()
             if args.json:
                 payload = result.to_dict()
                 payload["tp7_source_file"] = tp7_file.to_dict()
@@ -742,23 +829,31 @@ def _handle_tp7(args: argparse.Namespace) -> int:
                     total_str = _fmt_bytes(total_bytes)
                     print(f"\nFound {len(files)} WAV recording(s) on TP-7 (total {total_str}{storage_str}):")
                     if args.details:
-                        print("  ID    Size (MB)   Format          BPM    Date & Time          Path on TP-7")
-                        print("  ----  ----------  --------------  -----  -------------------  ----------------------------------------")
-                        for f in files:
-                            mb = f.size_bytes / (1024 * 1024)
-                            dt_str = _parse_tp7_filename_datetime(f.filename) or "-"
+                        header = "  ID    Size (MB)   Format          BPM    Date & Time          Path on TP-7"
+                        rule = "  ----  ----------  --------------  -----  -------------------  ----------------------------------------"
+                    else:
+                        header = "  ID    Size (MB)   Date & Time          Path on TP-7"
+                        rule = "  ----  ----------  -------------------  ----------------------------------------"
+                    print(header)
+                    print(rule)
+                    prev_month: object = object()
+                    for f in files:
+                        dt_raw = _parse_tp7_filename_datetime(f.filename)
+                        month_key = dt_raw[:7] if dt_raw else "Undated"
+                        if month_key != prev_month:
+                            prefix = f"  -- {month_key} "
+                            print(f"{prefix}{'-' * max(4, len(rule) - len(prefix))}")
+                            prev_month = month_key
+                        mb = f.size_bytes / (1024 * 1024)
+                        dt_str = dt_raw or "-"
+                        if args.details:
                             hdr = headers.get(f.file_id)
                             fmt_str = hdr.format_label if hdr else "-"
                             bpm_str = f"{hdr.bpm:.1f}" if (hdr and hdr.bpm is not None) else "-"
                             print(
                                 f"  {f.file_id:<4d}  {mb:9.2f}   {fmt_str:<14s}  {bpm_str:<5s}  {dt_str:<19s}  {f.display_path}"
                             )
-                    else:
-                        print("  ID    Size (MB)   Date & Time          Path on TP-7")
-                        print("  ----  ----------  -------------------  ----------------------------------------")
-                        for f in files:
-                            mb = f.size_bytes / (1024 * 1024)
-                            dt_str = _parse_tp7_filename_datetime(f.filename) or "-"
+                        else:
                             print(f"  {f.file_id:<4d}  {mb:9.2f}   {dt_str:<19s}  {f.display_path}")
                     print()
             return 0
@@ -821,10 +916,16 @@ def _handle_tp7(args: argparse.Namespace) -> int:
 
         if action == "pull":
             target_sel = args.tp7_target or args.file
-            local_path, tp7_file = download_tp7_wav(
-                destination_dir=args.output_dir,
-                selector=target_sel,
-            )
+            progress_bar = None if args.json else _TransferProgressBar()
+            try:
+                local_path, tp7_file = download_tp7_wav(
+                    destination_dir=args.output_dir,
+                    selector=target_sel,
+                    on_progress=progress_bar.update if progress_bar else None,
+                )
+            finally:
+                if progress_bar is not None:
+                    progress_bar.finish()
             if args.json:
                 print(
                     json.dumps(
@@ -1008,20 +1109,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     args = parser.parse_args(raw_args)
-    if args.command == "convert":
-        return _handle_convert(args)
-    if args.command == "inspect":
-        return _handle_inspect(args)
-    if args.command == "tp7":
-        return _handle_tp7(args)
-    if args.command == "demo-wav":
-        return _handle_demo_wav(args)
-    if args.command == "completions":
-        return _handle_completions(args)
-    if args.command == "help":
-        return _handle_help(args)
-    if args.command == "examples":
-        return _handle_examples(args)
+    try:
+        if args.command == "convert":
+            return _handle_convert(args)
+        if args.command == "inspect":
+            return _handle_inspect(args)
+        if args.command == "tp7":
+            return _handle_tp7(args)
+        if args.command == "demo-wav":
+            return _handle_demo_wav(args)
+        if args.command == "completions":
+            return _handle_completions(args)
+        if args.command == "help":
+            return _handle_help(args)
+        if args.command == "examples":
+            return _handle_examples(args)
+    except KeyboardInterrupt:
+        print("Cancelled.", file=sys.stderr)
+        if _ACTIVE_CANCELLED_WORKER.is_set():
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(130)
+        return 130
 
     parser.print_help()
     return 0

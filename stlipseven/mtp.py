@@ -13,7 +13,8 @@ import shutil
 import struct
 import subprocess
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +32,8 @@ from .models import TP7DeviceFile, TP7UsbDevice, sanitize_path_component
 
 # Teenage Engineering USB Vendor ID (0x2367 = 9063)
 TE_USB_VENDOR_ID = 0x2367
+
+_ACTIVE_CANCELLED_WORKER = threading.Event()
 
 
 class TP7MtpError(RuntimeError):
@@ -258,6 +261,9 @@ def _load_libmtp() -> ctypes.CDLL | None:
                 ctypes.POINTER(ctypes.c_uint32),
             ]
             lib.LIBMTP_GetPartialObject.restype = ctypes.c_int
+            if hasattr(lib, "LIBMTP_Reset_Device"):
+                lib.LIBMTP_Reset_Device.argtypes = [ctypes.c_void_p]
+                lib.LIBMTP_Reset_Device.restype = ctypes.c_int
             if not _LIBMTP_INITIALIZED:
                 lib.LIBMTP_Init()
                 _LIBMTP_INITIALIZED = True
@@ -1223,31 +1229,143 @@ def download_tp7_wav(
     destination_dir: str | Path,
     selector: str | None = None,
     device_file: TP7DeviceFile | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[Path, TP7DeviceFile]:
     """Download a multitrack WAV file from the TP-7 over MTP into destination_dir."""
     lib = _load_libmtp()
     if lib is not None:
         dev = _open_libmtp_device(lib)
+        local_path: Path | None = None
+        cancelled = threading.Event()
+        released = threading.Event()
+        worker: threading.Thread | None = None
         try:
             target_file = device_file
             if target_file is None:
                 all_files = _list_wav_files_via_lib(lib, dev)
                 target_file = select_tp7_file(all_files, selector=selector)
             local_path = _prepare_safe_dest_path(destination_dir, target_file)
-            rc = lib.LIBMTP_Get_File_To_File(
-                dev,
-                ctypes.c_uint32(target_file.file_id),
-                os.fsencode(str(local_path)),
-                None,
-                None,
-            )
-            if rc != 0 or not local_path.is_file():
-                raise TP7MtpError(
-                    f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7 via libmtp (rc={rc})."
+
+            # Prefer chunked GetPartialObject so Ctrl-C cancels cleanly between completed MTP
+            # transactions, allowing LIBMTP_Release_Device(dev) to close the session cleanly.
+            used_partial = False
+            if target_file.size_bytes > 0 and hasattr(lib, "LIBMTP_GetPartialObject"):
+                chunk_size = 1024 * 1024  # 1 MiB (~25-35 ms per USB transaction on TP-7)
+                offset = 0
+                first_chunk = _read_mtp_partial_bytes(
+                    lib,
+                    dev,
+                    target_file.file_id,
+                    0,
+                    min(chunk_size, target_file.size_bytes),
                 )
-            return local_path, target_file
+                if first_chunk is not None:
+                    used_partial = True
+                    with open(local_path, "wb") as out_f:
+                        out_f.write(first_chunk)
+                        offset = len(first_chunk)
+                        if on_progress is not None:
+                            on_progress(offset, target_file.size_bytes)
+                        while offset < target_file.size_bytes:
+                            req_len = min(chunk_size, target_file.size_bytes - offset)
+                            chunk = _read_mtp_partial_bytes(lib, dev, target_file.file_id, offset, req_len)
+                            if chunk is None:
+                                raise TP7MtpError(
+                                    f"Failed reading chunk at offset {offset} for '{target_file.display_path}' (ID {target_file.file_id})."
+                                )
+                            out_f.write(chunk)
+                            offset += len(chunk)
+                            if on_progress is not None:
+                                on_progress(offset, target_file.size_bytes)
+                    return local_path, target_file
+
+            if not used_partial:
+                cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
+
+                def _progress_trampoline(sent: int, total: int, _data: int | None) -> int:
+                    # Always return 0: libmtp's ptp_read_cancel_func -> ptp_usb_event segfaults on non-zero.
+                    if cancelled.is_set():
+                        return 0
+                    if on_progress is not None:
+                        effective_total = int(total) if total else int(target_file.size_bytes)
+                        try:
+                            on_progress(int(sent), effective_total)
+                        except KeyboardInterrupt:
+                            cancelled.set()
+                    return 0
+
+                cb_ref = cb_type(_progress_trampoline)
+                cb_ptr = ctypes.cast(cb_ref, ctypes.c_void_p)
+                done = threading.Event()
+                rc_box: list[int] = []
+                err_box: list[BaseException] = []
+
+                def _transfer_worker() -> None:
+                    try:
+                        rc_val = lib.LIBMTP_Get_File_To_File(
+                            dev,
+                            ctypes.c_uint32(target_file.file_id),
+                            os.fsencode(str(local_path)),
+                            cb_ptr,
+                            None,
+                        )
+                        rc_box.append(int(rc_val))
+                    except BaseException as exc:  # noqa: BLE001
+                        err_box.append(exc)
+                    finally:
+                        if cancelled.is_set() and hasattr(lib, "LIBMTP_Reset_Device"):
+                            try:
+                                lib.LIBMTP_Reset_Device(dev)
+                            except Exception:
+                                pass
+                        else:
+                            try:
+                                lib.LIBMTP_Release_Device(dev)
+                            except Exception:
+                                pass
+                        released.set()
+                        done.set()
+
+                worker = threading.Thread(target=_transfer_worker, daemon=True)
+                worker.start()
+                while not done.wait(0.1):
+                    pass
+                worker.join(timeout=2.0)
+                if err_box:
+                    raise err_box[0]
+                if cancelled.is_set():
+                    local_path.unlink(missing_ok=True)
+                    raise KeyboardInterrupt
+                rc = rc_box[0] if rc_box else -1
+                if rc != 0 or not local_path.is_file():
+                    raise TP7MtpError(
+                        f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7 via libmtp (rc={rc})."
+                    )
+                if on_progress is not None and target_file.size_bytes > 0:
+                    on_progress(target_file.size_bytes, target_file.size_bytes)
+                return local_path, target_file
+        except KeyboardInterrupt:
+            cancelled.set()
+            if on_progress is not None:
+                sys.stderr.write("\nCancelling transfer — closing TP-7 session, quitting ASAP...\n")
+                sys.stderr.flush()
+            if local_path is not None:
+                local_path.unlink(missing_ok=True)
+            if worker is not None and worker.is_alive():
+                _ACTIVE_CANCELLED_WORKER.set()
+            raise
         finally:
-            lib.LIBMTP_Release_Device(dev)
+            if worker is None and not released.is_set():
+                # Only reachable if setup failed before _transfer_worker started.
+                if cancelled.is_set() and hasattr(lib, "LIBMTP_Reset_Device"):
+                    try:
+                        lib.LIBMTP_Reset_Device(dev)
+                    except Exception:
+                        pass
+                try:
+                    lib.LIBMTP_Release_Device(dev)
+                except Exception:
+                    pass
 
     mtp_getfile_bin = find_mtp_binary("mtp-getfile")
     if not mtp_getfile_bin:
@@ -1278,15 +1396,48 @@ def download_tp7_wav(
                 f"Timed out while downloading '{target_file.display_path}' (ID {target_file.file_id}) from TP-7 via MTP."
             ) from exc
 
-    proc = _run_getfile()
-    if (proc.returncode != 0 or not local_path.is_file()):
-        err_msg = (proc.stderr or proc.stdout or "Unknown MTP transfer error").strip()
-        if ("Unable to open raw device" in err_msg or "libusb_claim_interface" in err_msg) and _release_macos_ptpcamerad():
-            proc = _run_getfile()
-            err_msg = (proc.stderr or proc.stdout or "Unknown MTP transfer error").strip()
-        if proc.returncode != 0 or not local_path.is_file():
-            raise TP7MtpError(
-                f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7: {err_msg}"
-            )
+    def _run_with_progress() -> subprocess.CompletedProcess[str]:
+        if on_progress is None:
+            return _run_getfile()
+        done = threading.Event()
+        result_box: list[subprocess.CompletedProcess[str]] = []
+        error_box: list[BaseException] = []
 
+        def _worker() -> None:
+            try:
+                result_box.append(_run_getfile())
+            except BaseException as exc:  # noqa: BLE001
+                error_box.append(exc)
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        total_bytes = max(0, int(target_file.size_bytes))
+        while not done.wait(0.1):
+            if local_path.exists():
+                written = local_path.stat().st_size
+                on_progress(min(written, total_bytes) if total_bytes else written, total_bytes)
+        thread.join()
+        if error_box:
+            raise error_box[0]
+        return result_box[0]
+
+    try:
+        proc = _run_with_progress()
+        if (proc.returncode != 0 or not local_path.is_file()):
+            err_msg = (proc.stderr or proc.stdout or "Unknown MTP transfer error").strip()
+            if ("Unable to open raw device" in err_msg or "libusb_claim_interface" in err_msg) and _release_macos_ptpcamerad():
+                proc = _run_with_progress()
+                err_msg = (proc.stderr or proc.stdout or "Unknown MTP transfer error").strip()
+            if proc.returncode != 0 or not local_path.is_file():
+                raise TP7MtpError(
+                    f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7: {err_msg}"
+                )
+    except KeyboardInterrupt:
+        local_path.unlink(missing_ok=True)
+        raise
+
+    if on_progress is not None and target_file.size_bytes > 0:
+        on_progress(target_file.size_bytes, target_file.size_bytes)
     return local_path, target_file
