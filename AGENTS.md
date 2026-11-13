@@ -5,8 +5,9 @@
 ## Hard Constraints
 
 1. **Zero external runtime dependencies**: `pyproject.toml` `dependencies = []`. Use only the Python standard library (>= 3.10) plus optional macOS system frameworks (`Accelerate.framework` for SIMD audio stats, `libSystem.dylib` `clonefile` for APFS copy-on-write cloning, and `CoreMIDI`/`CoreFoundation` via `ctypes` for TP-7 SysEx mode switching) and `libmtp` (`libmtp.dylib` via `ctypes` for single-session MTP, with `mtp-files`/`mtp-getfile` CLI fallback).
-2. **Test before finishing**: Always run the full suite:
+2. **Lint & test before finishing**: Always run Ruff and the full test suite:
    ```bash
+   uv run ruff check .
    python3 -m unittest discover -s tests -v
    ```
 3. **Never commit audio recordings or generated DAW projects**: Keep `.wav`, `.als`, `.logicx/`, `* Project/`, and `* Logic Project/` untracked (enforced by `.gitignore`).
@@ -19,8 +20,10 @@
 - `stlipseven/ableton.py` — Ableton Live `.als` (gzipped XML) generator (`generate_ableton_project`), cloning `DefaultLiveSet.als` when installed or falling back to `_build_fallback_liveset_root`.
 - `stlipseven/logic.py` — Apple Logic Pro `.logicx` bundle (`generate_logic_project`), `ProjectData` binary patcher (`_patch_logic_project_data`), `.fcpxml` (`generate_logic_fcpxml`), and OpenTL (`generate_logic_opentl`) generator.
 - `stlipseven/mtp.py` — TP-7 USB/CoreMIDI SysEx & single-session uncached `libmtp.dylib` integration (`detect_te_usb_devices`, `query_tp7_midi_greet`, `switch_tp7_to_mtp_via_midi`, `list_tp7_wav_files`, `inspect_tp7_wav_remote`, `download_tp7_wav`, with `mtp-files`/`mtp-getfile` CLI fallback).
-- `stlipseven/cli.py` — `argparse` CLI (`convert` + shorthand, `inspect`, `tp7` [`list` with `--sort`/`--desc`/`-l --details`, `inspect` with `--peak`, `pull`, `status`], `demo-wav`) with `--profile`, `--bpm`, `--tempo-track`, `--align-grid`, `-k/--key`, `--warp`, `--json`, and `--open`.
-- `tests/test_stlipseven.py` — Unit and end-to-end tests covering 12ch/6ch WAV analysis, tempo/key/grid alignment, Ableton `.als` uniqueness/tempo/key/colors, Logic `.logicx` binary invariants, MTP parsing, and CLI commands.
+- `stlipseven/cli.py` — `argparse` CLI (`convert` + shorthand, `inspect`, `tp7` [`list` with `--sort`/`--desc`/`-l --details`, `inspect` with `--peak`, `pull`, `status`], `demo-wav`, `completions`, `help`, `examples`) with `--profile`, `--bpm`, `--tempo-track`, `--align-grid`, `-k/--key`, `--warp`, `--json`, and `--open`.
+- `stlipseven/completions.py` — Zero-dependency `bash`, `zsh`, and `fish` shell completion generators introspecting `build_parser()`.
+- `tests/test_stlipseven.py` — Unit and end-to-end tests covering 12ch/6ch WAV analysis, tempo/key/grid alignment, Ableton `.als` uniqueness/tempo/key/colors, Logic `.logicx` binary invariants, MTP parsing, and CLI commands (including `completions`, `help`, and `examples`).
+- Documentation: `README.md` (user quick start), `ARCHITECTURE.md` (inner workings), `CONTRIBUTING.md` (developer setup, `uv`, macOS-specific implementations, release checklist).
 
 ## Key Engineering Invariants
 

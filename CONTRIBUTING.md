@@ -2,7 +2,7 @@
 
 Guide for setting up, testing, linting, and releasing **StlipSeven**.
 
-For user documentation, see [`README.md`](README.md). For architecture details and low-level `.als`, `.logicx`, and TP-7 SysEx/MTP binary invariants, see [`AGENTS.md`](AGENTS.md).
+For user documentation, see [`README.md`](README.md). For architecture and inner workings, see [`ARCHITECTURE.md`](ARCHITECTURE.md). For AI agent context and low-level `.als`, `.logicx`, and TP-7 SysEx/MTP binary invariants, see [`AGENTS.md`](AGENTS.md).
 
 ## Prerequisites
 

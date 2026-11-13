@@ -9,6 +9,7 @@ dist/
 .pytest_cache/
 .venv/
 venv/
+uv.lock
 
 # macOS
 .DS_Store
