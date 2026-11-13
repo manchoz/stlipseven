@@ -17,6 +17,7 @@ from typing import Sequence
 
 from . import __version__
 from .audio import WavFormatError, generate_demo_tp7_wav
+from .completions import generate_completion
 from .core import (
     NoActiveAudioTracksError,
     analyze_tp7_wav,
@@ -473,6 +474,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated list of active stereo pairs 1..6 (default: '1,3,5').",
     )
 
+    # 5. `completions` subcommand
+    p_completions = subparsers.add_parser(
+        "completions",
+        help="Generate shell completion script for bash, zsh, or fish.",
+    )
+    p_completions.add_argument(
+        "shell",
+        choices=["bash", "zsh", "fish"],
+        help="Target shell ('bash', 'zsh', or 'fish').",
+    )
+
+    # 6. `help` subcommand (extended recursive help)
+    p_help = subparsers.add_parser(
+        "help",
+        help="Show extended help for all commands recursively.",
+    )
+    p_help.add_argument(
+        "topic",
+        nargs="?",
+        default=None,
+        help="Optional subcommand name to show extended help for.",
+    )
+
+    # 7. `examples` subcommand
+    p_examples = subparsers.add_parser(
+        "examples",
+        help="Show curated usage examples by workflow.",
+    )
+    p_examples.add_argument(
+        "topic",
+        nargs="?",
+        choices=list(_EXAMPLE_SECTIONS.keys()),
+        default=None,
+        help="Optional topic to filter examples ('convert', 'tp7', 'daw', 'inspect', 'completions').",
+    )
+
     return parser
 
 
@@ -840,12 +877,124 @@ def _handle_demo_wav(args: argparse.Namespace) -> int:
     return 0
 
 
+_EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
+    "convert": (
+        "Local WAV Conversion",
+        (
+            ("Convert a TP-7 recording into both Ableton Live & Logic Pro projects", "stlipseven recording.wav"),
+            ("Generate only an Ableton Live project in ./out and open it", "stlipseven convert recording.wav -d ableton -o ./out --open"),
+            ("Generate only a Logic Pro project with a custom project name", "stlipseven convert recording.wav -d logic -n \"Live Jam 01\""),
+            ("Emit machine-readable JSON summary", "stlipseven convert recording.wav --json"),
+        ),
+    ),
+    "tp7": (
+        "TP-7 USB / MTP Workflow",
+        (
+            ("Check TP-7 USB connection, MTP mode, and SysEx greet info", "stlipseven tp7 status"),
+            ("List WAV recordings on the TP-7 with storage usage", "stlipseven tp7 list"),
+            ("List recordings with Format & BPM columns, newest first", "stlipseven tp7 list -l --sort date --desc"),
+            ("Inspect the latest remote WAV header + 1s audio peak scan", "stlipseven tp7 inspect latest --peak"),
+            ("Download a recording by MTP File ID to ./recordings", "stlipseven tp7 pull 2 -o ./recordings"),
+            ("Pull the latest TP-7 recording and create DAW projects directly", "stlipseven --from-tp7 --tp7-file latest"),
+        ),
+    ),
+    "daw": (
+        "Profiles, Tempo, Key & Grid Alignment",
+        (
+            ("Use OP-XY profile (maps Track 1 to OP-XY Submix) and custom track names", "stlipseven recording.wav --profile opxy --track-name \"2=TX-6 Drums\""),
+            ("Detect tempo from Track 2 and align all active clips to Bar 1 Beat 1", "stlipseven recording.wav --tempo-track 2 --align-grid"),
+            ("Override detected BPM and musical key, and enable Ableton clip warping", "stlipseven recording.wav --bpm 124 -k \"F minor\" --warp"),
+        ),
+    ),
+    "inspect": (
+        "Local Inspection & Demo WAV",
+        (
+            ("Inspect a local 12ch/6ch WAV (levels, tempo, key, cue markers)", "stlipseven inspect recording.wav"),
+            ("Inspect with OP-XY naming and output JSON", "stlipseven inspect recording.wav --profile opxy --json"),
+            ("Generate a synthetic 12-channel 24-bit/48kHz test WAV", "stlipseven demo-wav TP7_Demo.wav --duration 8 --active-pairs 1,3,5"),
+        ),
+    ),
+    "completions": (
+        "Shell Completions & Extended Help",
+        (
+            ("Load bash completions in the current shell", "source <(stlipseven completions bash)"),
+            ("Install zsh completions into $fpath", "stlipseven completions zsh > \"${fpath[1]}/_stlipseven\""),
+            ("Install fish completions", "stlipseven completions fish > ~/.config/fish/completions/stlipseven.fish"),
+            ("Print full recursive help for all commands (or one command)", "stlipseven help\n  stlipseven help tp7"),
+        ),
+    ),
+}
+
+
+def _format_examples(topic: str | None = None) -> str:
+    keys = [topic] if topic else list(_EXAMPLE_SECTIONS.keys())
+    blocks: list[str] = []
+    for key in keys:
+        title, items = _EXAMPLE_SECTIONS[key]
+        lines = [f"{title} ({key}):"]
+        for desc, cmd in items:
+            lines.append(f"  # {desc}")
+            lines.append(f"  {cmd}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+def _handle_examples(args: argparse.Namespace) -> int:
+    print(_format_examples(args.topic), end="")
+    return 0
+
+
+def _handle_completions(args: argparse.Namespace) -> int:
+    print(generate_completion(args.shell, build_parser()), end="")
+    return 0
+
+
+def _iter_subparsers(
+    parser: argparse.ArgumentParser,
+) -> list[tuple[str, argparse.ArgumentParser]]:
+    """Return direct (name, subparser) pairs in definition order."""
+    out: list[tuple[str, argparse.ArgumentParser]] = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, subparser in action.choices.items():
+                out.append((name, subparser))
+    return out
+
+
+def _format_recursive_help(parser: argparse.ArgumentParser) -> str:
+    """Format help text for ``parser`` and all nested subcommands recursively."""
+    sections: list[str] = [parser.format_help().rstrip()]
+
+    def _walk(current: argparse.ArgumentParser) -> None:
+        for _name, subparser in _iter_subparsers(current):
+            bar = "=" * 78
+            sections.append(f"\n{bar}\nCOMMAND: {subparser.prog}\n{bar}\n{subparser.format_help().rstrip()}")
+            _walk(subparser)
+
+    _walk(parser)
+    return "\n".join(sections) + "\n"
+
+
+def _handle_help(args: argparse.Namespace) -> int:
+    parser = build_parser()
+    if args.topic:
+        subparsers = dict(_iter_subparsers(parser))
+        target = subparsers.get(args.topic)
+        if target is None:
+            print(f"Error: unknown command '{args.topic}'.", file=sys.stderr)
+            return 2
+        print(_format_recursive_help(target), end="")
+        return 0
+    print(_format_recursive_help(parser), end="")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
 
     # Convenience shorthand: if the first argument is not a known subcommand
     # and isn't -h/--help/-V/--version, treat it as `stlipseven convert ...`
-    known_subcommands = {"convert", "inspect", "tp7", "demo-wav"}
+    known_subcommands = {"convert", "inspect", "tp7", "demo-wav", "completions", "help", "examples"}
     if (
         raw_args
         and raw_args[0] not in known_subcommands
@@ -867,6 +1016,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _handle_tp7(args)
     if args.command == "demo-wav":
         return _handle_demo_wav(args)
+    if args.command == "completions":
+        return _handle_completions(args)
+    if args.command == "help":
+        return _handle_help(args)
+    if args.command == "examples":
+        return _handle_examples(args)
 
     parser.print_help()
     return 0

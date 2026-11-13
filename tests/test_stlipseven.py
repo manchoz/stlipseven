@@ -1170,6 +1170,107 @@ File ID: 105
         loc_times = [el.attrib.get("Value") for el in root.findall(".//Locators/Locators/Locator/Time")]
         self.assertIn("0", loc_times)
 
+    def test_shell_completions_bash_zsh_fish(self) -> None:
+        """Verify `completions` subcommand generates valid scripts for bash, zsh, and fish."""
+        import contextlib
+        import io
+        import shutil
+        import subprocess
+
+        from stlipseven.cli import main as cli_main
+
+        outputs: dict[str, str] = {}
+        for shell in ("bash", "zsh", "fish"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(["completions", shell])
+            self.assertEqual(rc, 0)
+            script = buf.getvalue()
+            outputs[shell] = script
+            for subcmd in ("convert", "inspect", "tp7", "demo-wav", "completions"):
+                self.assertIn(subcmd, script)
+            prefix = "-l " if shell == "fish" else "--"
+            for flag in ("align-grid", "details", "peak"):
+                self.assertIn(f"{prefix}{flag}", script)
+
+        self.assertIn("complete -F _stlipseven_completions stlipseven", outputs["bash"])
+        self.assertIn("#compdef stlipseven", outputs["zsh"])
+        self.assertIn("complete -c stlipseven", outputs["fish"])
+
+        for shell in ("bash", "zsh"):
+            shell_bin = shutil.which(shell)
+            if shell_bin:
+                proc = subprocess.run(
+                    [shell_bin, "-n"],
+                    input=outputs[shell],
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(proc.returncode, 0, f"{shell} -n failed: {proc.stderr}")
+
+    def test_extended_recursive_help_command(self) -> None:
+        """Verify `help` subcommand prints help for root and all subcommands recursively."""
+        import contextlib
+        import io
+
+        from stlipseven.cli import main as cli_main
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["help"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        for cmd in (
+            "COMMAND: stlipseven convert",
+            "COMMAND: stlipseven inspect",
+            "COMMAND: stlipseven tp7",
+            "COMMAND: stlipseven demo-wav",
+            "COMMAND: stlipseven completions",
+            "COMMAND: stlipseven help",
+        ):
+            self.assertIn(cmd, out)
+        self.assertIn("--align-grid", out)
+        self.assertIn("--details", out)
+
+        buf_topic = io.StringIO()
+        with contextlib.redirect_stdout(buf_topic):
+            rc_topic = cli_main(["help", "tp7"])
+        self.assertEqual(rc_topic, 0)
+        self.assertIn("usage: stlipseven tp7", buf_topic.getvalue())
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_bad = cli_main(["help", "nonexistent"])
+        self.assertEqual(rc_bad, 2)
+
+    def test_examples_command(self) -> None:
+        """Verify `examples` subcommand prints curated recipes and supports topic filtering."""
+        import contextlib
+        import io
+
+        from stlipseven.cli import main as cli_main
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["examples"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        for heading in ("Local WAV Conversion (convert):", "TP-7 USB / MTP Workflow (tp7):", "Shell Completions & Extended Help (completions):"):
+            self.assertIn(heading, out)
+
+        buf_tp7 = io.StringIO()
+        with contextlib.redirect_stdout(buf_tp7):
+            rc_tp7 = cli_main(["examples", "tp7"])
+        self.assertEqual(rc_tp7, 0)
+        tp7_out = buf_tp7.getvalue()
+        self.assertIn("stlipseven tp7 inspect latest --peak", tp7_out)
+        self.assertNotIn("Local WAV Conversion (convert):", tp7_out)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                cli_main(["examples", "unknown-topic"])
+        self.assertEqual(cm.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
