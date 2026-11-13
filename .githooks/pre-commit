@@ -1,0 +1,14 @@
+#!/usr/bin/env sh
+set -eu
+
+# Block accidental commits of large audio recordings or generated DAW projects
+forbidden=$(git diff --cached --name-only --diff-filter=ACM | grep -E '(\.wav$|\.als$|\.logicx/| Project/| Logic Project/)' || true)
+if [ -n "$forbidden" ]; then
+  echo "Error: Refusing to commit audio or generated DAW project files:" >&2
+  echo "$forbidden" >&2
+  exit 1
+fi
+
+if command -v uv >/dev/null 2>&1; then
+  uv run ruff check .
+fi

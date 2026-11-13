@@ -46,3 +46,6 @@ line-length = 120
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 ignore = ["E501", "B905"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true

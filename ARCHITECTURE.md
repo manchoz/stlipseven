@@ -12,7 +12,7 @@ For user quick start, see [`README.md`](README.md). For developer setup, see [`C
 - [`stlipseven/audio.py`](stlipseven/audio.py) — WAV/RF64/BW64 parser, `mmap` + `vDSP` level analysis, tempo/beat-offset/key detection, and APFS-aware stereo stem extraction.
 - [`stlipseven/ableton.py`](stlipseven/ableton.py) — Ableton Live `.als` (gzipped XML) generator.
 - [`stlipseven/logic.py`](stlipseven/logic.py) — Apple Logic Pro `.logicx` bundle (`ProjectData` binary patcher + `MetaData.plist`), `.fcpxml`, and `.tl` generator.
-- [`stlipseven/mtp.py`](stlipseven/mtp.py) — TP-7 USB detection, CoreMIDI SysEx Audio/MIDI → MTP switching, and single-session uncached `libmtp.dylib` access.
+- [`stlipseven/midi.py`](stlipseven/midi.py) & [`stlipseven/mtp.py`](stlipseven/mtp.py) — TP-7 USB detection, CoreMIDI SysEx Audio/MIDI → MTP switching, and single-session uncached `libmtp.dylib` access.
 - [`stlipseven/cli.py`](stlipseven/cli.py) & [`stlipseven/completions.py`](stlipseven/completions.py) — CLI subcommands and `bash`/`zsh`/`fish` completion generator.
 
 ---

@@ -26,6 +26,9 @@ uv sync
 
 # Optional: install `stlipseven` globally in editable mode
 uv tool install -e .
+
+# Optional: enable the repo pre-commit hook (blocks .wav/.als/.logicx commits & runs ruff)
+git config core.hooksPath .githooks
 ```
 
 ## Daily Workflow
@@ -94,16 +97,29 @@ StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integ
   - [`AGENTS.md`](AGENTS.md) at the repo root and `.agents/skills/` ([`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md), [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md)) are the single source of truth — avoid duplicating instructions into harness-specific files.
   - **Recommended harness workflow (e.g. Pi.dev)**: Start in the repo root so [`AGENTS.md`](AGENTS.md) is loaded, have the agent read the relevant `.agents/skills/*/SKILL.md` before editing `logic.py` or `mtp.py`, write scratch `.wav`/DAW outputs to `/tmp` (never commit them), and verify every change with `uv run ruff check .` and `python3 -m unittest discover -s tests -v`.
 
+## Hardware & DAW Smoke-Test Checklist
+
+Unit tests mock USB/CoreMIDI; run this quick live check before tagging a release or after touching [`stlipseven/midi.py`](stlipseven/midi.py), [`stlipseven/mtp.py`](stlipseven/mtp.py), [`stlipseven/ableton.py`](stlipseven/ableton.py), or [`stlipseven/logic.py`](stlipseven/logic.py):
+
+```zsh
+stlipseven tp7 status
+stlipseven tp7 list -l --sort date --desc
+stlipseven tp7 inspect latest --peak
+stlipseven convert --from-tp7 --align-grid -o /tmp/tp7_smoke
+```
+Open the generated `.als` in Ableton Live and `.logicx` in Apple Logic Pro to confirm track names, colors, BPM, key, and Bar 1 Beat 1 alignment.
+
 ## Release Checklist (PyPI)
 
-1. Bump `__version__` in `stlipseven/__init__.py` (read dynamically by `pyproject.toml`).
+1. Bump `__version__` in `stlipseven/__init__.py` (read dynamically by `pyproject.toml`) and update [`CHANGELOG.md`](CHANGELOG.md).
 2. Verify lint and tests:
    ```zsh
    uv run ruff check .
    uv run python -m unittest discover -s tests -v
    ```
-3. Build and publish:
+3. Tag, build, and publish:
    ```zsh
+   git tag -a "v$(python3 -c 'import stlipseven; print(stlipseven.__version__)')" -m "Release v..."
    rm -rf dist/
    uv build
    uv publish
