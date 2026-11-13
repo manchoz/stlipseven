@@ -515,35 +515,42 @@ File ID: 105
 
     def test_cli_commands_end_to_end(self) -> None:
         """Test CLI subcommands: demo-wav, inspect --json, convert shorthand."""
+        import contextlib
+        import io
+
         demo_wav = self.tmp_dir / "cli_demo.wav"
-        rc = cli_main(
-            [
-                "demo-wav",
-                str(demo_wav),
-                "--duration",
-                "0.5",
-                "--active-pairs",
-                "2,4",
-            ]
-        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = cli_main(
+                [
+                    "demo-wav",
+                    str(demo_wav),
+                    "--duration",
+                    "0.5",
+                    "--active-pairs",
+                    "2,4",
+                ]
+            )
         self.assertEqual(rc, 0)
         self.assertTrue(demo_wav.is_file())
 
         # Shorthand invocation: `stlipseven <wav_file> -o <out_dir> --json`
         out_dir = self.tmp_dir / "cli_projects"
-        rc2 = cli_main(
-            [
-                str(demo_wav),
-                "-o",
-                str(out_dir),
-                "--daw",
-                "both",
-                "--track-name",
-                "2=TX-6 Synth",
-                "--json",
-            ]
-        )
+        json_out = io.StringIO()
+        with contextlib.redirect_stdout(json_out):
+            rc2 = cli_main(
+                [
+                    str(demo_wav),
+                    "-o",
+                    str(out_dir),
+                    "--daw",
+                    "both",
+                    "--track-name",
+                    "2=TX-6 Synth",
+                    "--json",
+                ]
+            )
         self.assertEqual(rc2, 0)
+        self.assertIn('"project_name": "cli_demo"', json_out.getvalue())
         self.assertTrue((out_dir / "cli_demo Project" / "cli_demo.als").is_file())
         self.assertTrue((out_dir / "cli_demo Logic Project" / "cli_demo.logicx").is_dir())
 
@@ -944,19 +951,22 @@ File ID: 105
         self.assertEqual(parsed_greet[:3], (1, 0x01, 0x00))
         self.assertEqual(parsed_greet[3], b"mode:normal;product:TP-7;")
 
+        import contextlib
+        import io
+        from contextlib import redirect_stdout
+
         with (
             mock.patch(
                 "stlipseven.mtp.detect_te_usb_devices",
                 return_value=[TP7UsbDevice(0x2367, 0x8019, "TP-7")],
             ),
             mock.patch("stlipseven.mtp.switch_tp7_to_mtp_via_midi", return_value=True) as sw_mock,
+            contextlib.redirect_stderr(io.StringIO()),
         ):
             self.assertTrue(_ensure_tp7_mtp_mode())
         self.assertEqual(sw_mock.call_count, 1)
 
         # tp7 list CLI prints Date & Time parsed from TP-7 filenames and supports --sort/--desc
-        import io
-        from contextlib import redirect_stdout
         sample_files = [
             TP7DeviceFile(file_id=2, filename="2026-01-29_232837_solo_sto0beat.wav", size_bytes=163615180),
             TP7DeviceFile(file_id=3, filename="untitled.wav", size_bytes=1048576),
