@@ -1,7 +1,0 @@
-# StlipSeven has zero required third-party PyPI runtime dependencies.
-# Core audio analysis (16/24/32-bit PCM & Float, WAVE_FORMAT_EXTENSIBLE),
-# Ableton Live (.als) generation, Logic Pro (.logicx / .fcpxml) generation,
-# and CLI all use the Python 3.10+ standard library.
-#
-# System dependency (only required when using `--from-tp7` / `tp7` USB MTP commands):
-#   brew install libmtp
