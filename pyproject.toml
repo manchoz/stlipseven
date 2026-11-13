@@ -38,3 +38,11 @@ version = { attr = "stlipseven.__version__" }
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["stlipseven*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "B905"]

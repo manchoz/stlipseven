@@ -12,9 +12,9 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
-import xml.etree.ElementTree as ET
 
 from stlipseven.audio import (
     _write_stereo_wav_header,
@@ -378,7 +378,7 @@ class TestStlipSeven(unittest.TestCase):
                 for t, h, p in chunks
                 if t == "Envi" and len(p) >= 200
             }
-            for cs_idx, ac_pay in audio_aucos:
+            for _cs_idx, ac_pay in audio_aucos:
                 fw = struct.unpack_from("<H", ac_pay, 26)[0]
                 self.assertEqual(len(ac_pay), 201 + 4 * fw)
                 self.assertEqual(ac_pay[24:26], b"\x01\x01")
@@ -982,6 +982,7 @@ File ID: 105
 
         # Remote WAV header parser, PCM peak analyzer, and `tp7 inspect --peak` CLI
         import struct
+
         from stlipseven.mtp import (
             TP7WavHeaderInfo,
             _analyze_raw_pcm_peak,

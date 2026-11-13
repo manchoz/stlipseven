@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from .ableton import generate_ableton_project
 from .audio import analyze_wav_file, estimate_wav_beat_offset, extract_stereo_stems

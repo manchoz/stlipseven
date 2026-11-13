@@ -15,8 +15,9 @@ import mmap
 import os
 import shutil
 import struct
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import BinaryIO, Callable, Literal
+from typing import BinaryIO, Literal
 
 from .models import BwfMetadata, CueMarker, StereoPairInfo, WavAnalysis
 

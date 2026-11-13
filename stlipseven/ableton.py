@@ -7,14 +7,12 @@ from __future__ import annotations
 import copy
 import glob
 import gzip
-import os
 import random
-import shutil
 import time
 import xml.etree.ElementTree as ET
 import zlib
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from .audio import fast_copy_or_clone
 from .models import (

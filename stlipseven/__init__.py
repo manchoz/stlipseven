@@ -4,6 +4,12 @@
 
 __version__ = "0.1.0"
 
+from .core import (
+    analyze_tp7_wav,
+    create_projects_from_tp7,
+    create_projects_from_wav,
+    extract_active_stereo_pairs,
+)
 from .models import (
     BwfMetadata,
     CueMarker,
@@ -13,12 +19,6 @@ from .models import (
     TP7DeviceFile,
     TP7UsbDevice,
     WavAnalysis,
-)
-from .core import (
-    analyze_tp7_wav,
-    create_projects_from_tp7,
-    create_projects_from_wav,
-    extract_active_stereo_pairs,
 )
 
 __all__ = [

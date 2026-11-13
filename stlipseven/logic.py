@@ -12,8 +12,8 @@ import shutil
 import struct
 import urllib.parse
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from .audio import fast_copy_or_clone
 from .models import (
@@ -21,7 +21,6 @@ from .models import (
     LOGIC_SIGNATURE_KEYS_MINOR,
     ROOT_NOTE_ALIASES,
     ROOT_TO_MIDI_PITCH,
-    CueMarker,
     StereoPairInfo,
     WavAnalysis,
     sanitize_path_component,
