@@ -11,6 +11,7 @@
    python3 -m unittest discover -s tests -v
    ```
 3. **Never commit audio recordings or generated DAW projects**: Keep `.wav`, `.als`, `.logicx/`, `* Project/`, and `* Logic Project/` untracked (enforced by `.gitignore`).
+4. **Search before reading**: Use `rg -n` for fast text/symbol lookup, and `ast-grep -l python -p '<pattern>'` (use `ast-grep` rather than `sg`) for structural Python AST queries before reading large files.
 
 ## Codebase Map
 
