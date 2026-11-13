@@ -47,13 +47,23 @@ uv run stlipseven examples
 uv run stlipseven demo-wav /tmp/demo.wav
 ```
 
-### Shell Completions (zsh)
+### Shell Completions (bash, zsh, fish)
 
-```zsh
-mkdir -p ~/.zsh/completions
-stlipseven completions zsh > ~/.zsh/completions/_stlipseven
-```
-Ensure `fpath=(~/.zsh/completions $fpath)` appears before `autoload -Uz compinit && compinit` in `~/.zshrc`, then run `exec zsh`.
+- **Bash** (current session, or add to `~/.bashrc` / `~/.bash_profile`, or save to `~/.local/share/bash-completion/completions/stlipseven`):
+  ```bash
+  source <(stlipseven completions bash)
+  ```
+- **Zsh** (save to a directory in `$fpath` before `compinit`):
+  ```zsh
+  mkdir -p ~/.zsh/completions
+  stlipseven completions zsh > ~/.zsh/completions/_stlipseven
+  ```
+  Ensure `fpath=(~/.zsh/completions $fpath)` appears before `autoload -Uz compinit && compinit` in `~/.zshrc`, then run `exec zsh`.
+- **Fish**:
+  ```fish
+  mkdir -p ~/.config/fish/completions
+  stlipseven completions fish > ~/.config/fish/completions/stlipseven.fish
+  ```
 
 ## Project Rules
 
