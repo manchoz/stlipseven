@@ -15,6 +15,14 @@ For user documentation, see [`README.md`](README.md). For architecture and inner
   ```zsh
   brew install libmtp
   ```
+- **ripgrep (`rg`)** *(optional, fast `.gitignore`-aware code search for humans and agents)*:
+  ```zsh
+  brew install ripgrep
+  ```
+- **ast-grep (`sg`)** *(optional, AST-aware structural Python search)*:
+  ```zsh
+  brew install ast-grep
+  ```
 
 ## Setup
 
@@ -96,7 +104,7 @@ StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integ
 - **AI Coding Agents & Harnesses (Pi.dev, Codex, Claude Code, etc.)**:
   - [`AGENTS.md`](AGENTS.md) at the repo root and `.agents/skills/` ([`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md), [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md)) are the single source of truth — avoid duplicating instructions into harness-specific files.
   - **Recommended harness workflow (e.g. Pi.dev)**: Start in the repo root so [`AGENTS.md`](AGENTS.md) is loaded, have the agent read the relevant `.agents/skills/*/SKILL.md` before editing `logic.py` or `mtp.py`, write scratch `.wav`/DAW outputs to `/tmp` (never commit them), and verify every change with `uv run ruff check .` and `python3 -m unittest discover -s tests -v`.
-  - **Context & token efficiency**: Scope each agent session to one milestone (use `/compact` or a new session after committing), use `rg -n` before reading large modules ([`stlipseven/audio.py`](stlipseven/audio.py), [`stlipseven/mtp.py`](stlipseven/mtp.py)), and run targeted `unittest` cases while iterating before running the full suite.
+  - **Context & token efficiency**: Scope each agent session to one milestone (use `/compact` or a new session after committing), use `rg -n` (or `ast-grep` / IDE LSP go-to-references for structural Python queries) before reading large modules ([`stlipseven/audio.py`](stlipseven/audio.py), [`stlipseven/mtp.py`](stlipseven/mtp.py)), and run targeted `unittest` cases while iterating before running the full suite.
 
 ## Hardware & DAW Smoke-Test Checklist
 
