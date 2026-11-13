@@ -81,6 +81,20 @@ StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integ
 - **Single-Session MTP (`libmtp.dylib`)** — [`stlipseven/mtp.py`](stlipseven/mtp.py): Prefers Homebrew's `libmtp.dylib` (`brew install libmtp`) via `ctypes` for uncached folder traversal and partial WAV header/audio reads, with `mtp-files` / `mtp-getfile` CLI fallback.
 - **DAW Templates & `--open`** — [`stlipseven/ableton.py`](stlipseven/ableton.py), [`stlipseven/logic.py`](stlipseven/logic.py), [`stlipseven/cli.py`](stlipseven/cli.py): Searches `/Applications/Ableton Live*.app` (`DefaultLiveSet.als`) and `/Applications/Logic Pro*.app` (`05 Multi-Track Stereo Production.logicx`) when installed on macOS (falling back to built-in generators/XML), and launches projects via `/usr/bin/open` when `--open` is passed.
 
+## Recommended Dev Environment (Humans & Agents)
+
+- **CLI & Python Tooling**: `uv` (env/build/publish), `ruff` (linting via `[tool.ruff]` in [`pyproject.toml`](pyproject.toml)), `pytest` (optional test runner alongside `unittest`), and `libmtp` (`brew install libmtp`) for live TP-7 MTP testing.
+- **Editor / IDE Plugins**: In VS Code, Cursor, or Antigravity IDE, install the **Python** and **Ruff** (`charliermarsh.ruff`) extensions and select `.venv/bin/python` (created by `uv sync`) as the interpreter so in-editor diagnostics match `uv run ruff check .`.
+- **Hardware & DAW Rig (optional, for end-to-end verification)**:
+  - **TP-7**: Connect directly via USB-C (avoid unpowered hubs) and close Teenage Engineering Field Kit or Android File Transfer so nothing else claims the USB MTP interface.
+  - **DAWs**: Ableton Live 11/12 and/or Apple Logic Pro in `/Applications/` to verify template discovery (`DefaultLiveSet.als`, `05 Multi-Track Stereo Production.logicx`) and real DAW loading.
+- **AI Coding Agents**:
+  - [`AGENTS.md`](AGENTS.md) at the repo root is automatically picked up by compatible coding agents for hard constraints, codebase map, and invariants.
+  - Specialized skills live under `.agents/skills/`:
+    - [`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md) — Logic Pro `ProjectData` & `MetaData.plist` binary rules.
+    - [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md) — TP-7 CoreMIDI SysEx & single-session uncached `libmtp.dylib` invariants.
+  - Put scratch `.wav` files and generated `* Project/` / `* Logic Project/` outputs in `/tmp` (or keep them untracked, as enforced by [`.gitignore`](.gitignore)).
+
 ## Release Checklist (PyPI)
 
 1. Bump `__version__` in `stlipseven/__init__.py` (read dynamically by `pyproject.toml`).
