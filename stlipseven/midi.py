@@ -128,6 +128,73 @@ def parse_te_greet_info(data: bytes) -> dict[str, str]:
     return info
 
 
+def _find_tp7_midi_endpoints(cm: ctypes.CDLL, cf: ctypes.CDLL) -> tuple[int, int]:
+    """Return ``(src_ep, dst_ep)`` for a live TP-7 CoreMIDI endpoint pair, or ``(0, 0)``."""
+    k_cf_utf8 = 0x08000100
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
+
+    cm.MIDIGetNumberOfSources.argtypes = []
+    cm.MIDIGetNumberOfSources.restype = ctypes.c_ulong
+    cm.MIDIGetSource.argtypes = [ctypes.c_ulong]
+    cm.MIDIGetSource.restype = ctypes.c_uint32
+    cm.MIDIGetNumberOfDestinations.argtypes = []
+    cm.MIDIGetNumberOfDestinations.restype = ctypes.c_ulong
+    cm.MIDIGetDestination.argtypes = [ctypes.c_ulong]
+    cm.MIDIGetDestination.restype = ctypes.c_uint32
+    cm.MIDIObjectGetStringProperty.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    cm.MIDIObjectGetStringProperty.restype = ctypes.c_int32
+
+    prop_display = ctypes.c_void_p.in_dll(cm, "kMIDIPropertyDisplayName")
+    prop_name = ctypes.c_void_p.in_dll(cm, "kMIDIPropertyName")
+
+    def _endpoint_name(obj: int) -> str:
+        for prop in (prop_display, prop_name):
+            s_ref = ctypes.c_void_p()
+            if cm.MIDIObjectGetStringProperty(obj, prop, ctypes.byref(s_ref)) == 0 and s_ref.value:
+                buf = ctypes.create_string_buffer(256)
+                ok = cf.CFStringGetCString(s_ref.value, buf, 256, k_cf_utf8)
+                cf.CFRelease(s_ref.value)
+                if ok:
+                    return buf.value.decode("utf-8", errors="replace")
+        return ""
+
+    src_ep = 0
+    for idx in range(cm.MIDIGetNumberOfSources()):
+        ep = cm.MIDIGetSource(idx)
+        if "TP-7" in _endpoint_name(ep):
+            src_ep = ep
+            break
+
+    dst_ep = 0
+    for idx in range(cm.MIDIGetNumberOfDestinations()):
+        ep = cm.MIDIGetDestination(idx)
+        if "TP-7" in _endpoint_name(ep):
+            dst_ep = ep
+            break
+
+    return src_ep, dst_ep
+
+
+def has_tp7_midi_endpoint() -> bool:
+    """Return True if macOS CoreMIDI currently exposes both TP-7 source and destination endpoints."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        cm = ctypes.CDLL("/System/Library/Frameworks/CoreMIDI.framework/CoreMIDI")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    except OSError:
+        return False
+    src_ep, dst_ep = _find_tp7_midi_endpoints(cm, cf)
+    return bool(src_ep and dst_ep)
+
+
 def _run_te_midi_handshake(
     *,
     switch_to_mtp: bool,
@@ -213,33 +280,7 @@ def _run_te_midi_handshake(
     cm.MIDISend.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
     cm.MIDISend.restype = ctypes.c_int32
 
-    prop_display = ctypes.c_void_p.in_dll(cm, "kMIDIPropertyDisplayName")
-    prop_name = ctypes.c_void_p.in_dll(cm, "kMIDIPropertyName")
-
-    def _endpoint_name(obj: int) -> str:
-        for prop in (prop_display, prop_name):
-            s_ref = ctypes.c_void_p()
-            if cm.MIDIObjectGetStringProperty(obj, prop, ctypes.byref(s_ref)) == 0 and s_ref.value:
-                buf = ctypes.create_string_buffer(256)
-                ok = cf.CFStringGetCString(s_ref.value, buf, 256, k_cf_utf8)
-                cf.CFRelease(s_ref.value)
-                if ok:
-                    return buf.value.decode("utf-8", errors="replace")
-        return ""
-
-    src_ep = 0
-    for idx in range(cm.MIDIGetNumberOfSources()):
-        ep = cm.MIDIGetSource(idx)
-        if "TP-7" in _endpoint_name(ep):
-            src_ep = ep
-            break
-
-    dst_ep = 0
-    for idx in range(cm.MIDIGetNumberOfDestinations()):
-        ep = cm.MIDIGetDestination(idx)
-        if "TP-7" in _endpoint_name(ep):
-            dst_ep = ep
-            break
+    src_ep, dst_ep = _find_tp7_midi_endpoints(cm, cf)
 
     if not src_ep or not dst_ep:
         return False, None

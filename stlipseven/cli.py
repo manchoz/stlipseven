@@ -760,6 +760,8 @@ def _handle_tp7(args: argparse.Namespace) -> int:
                         parts.append(f"SKU: {sku_str}")
                     if parts:
                         print(f"    MIDI SysEx info: {' | '.join(parts)}")
+                elif all("mtp" not in d.product_name.lower() for d in usb_devs):
+                    print("    Status: Powered off or in standby (no active MIDI or MTP interface).")
             else:
                 print("No Teenage Engineering USB devices currently detected on USB bus.")
                 print("Tip: Connect the TP-7 via USB-C (auto-switches via MIDI, or hold Power + Stop for MTP).")

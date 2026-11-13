@@ -25,6 +25,7 @@ from .midi import (
     _parse_te_sysex_response as _parse_te_sysex_response,
     _run_te_midi_handshake,
     _unpack_te_7bit as _unpack_te_7bit,
+    has_tp7_midi_endpoint,
     parse_te_greet_info as parse_te_greet_info,
     query_tp7_midi_greet as query_tp7_midi_greet,
 )
@@ -507,6 +508,8 @@ def _ensure_tp7_mtp_mode() -> bool:
     te_devs = detect_te_usb_devices()
     if not te_devs or any(_is_mtp_usb_device(d) for d in te_devs):
         return False
+    if sys.platform == "darwin" and not has_tp7_midi_endpoint():
+        return False
     print(
         "Switching TP-7 from USB Audio/MIDI mode to MTP mode via MIDI...",
         file=sys.stderr,
@@ -520,6 +523,12 @@ def _raise_no_mtp_device_error() -> None:
     if te_devs:
         dev = te_devs[0]
         if not _is_mtp_usb_device(dev):
+            if sys.platform == "darwin" and not has_tp7_midi_endpoint():
+                raise TP7MtpError(
+                    f"Detected {dev.product_name} on USB [0x{dev.vendor_id:04x}:0x{dev.product_id:04x}], "
+                    "but it appears powered off or in standby (no active MIDI or MTP interface).\n"
+                    "Power on the TP-7 (or hold Stop while turning Power on for MTP mode) and try again."
+                )
             raise TP7MtpError(
                 f"Detected {dev.product_name} on USB [0x{dev.vendor_id:04x}:0x{dev.product_id:04x}], "
                 "but it is not in MTP mode and automatic MIDI switching did not complete.\n"
@@ -577,6 +586,14 @@ def _open_uncached_raw_device(lib: ctypes.CDLL) -> ctypes.c_void_p | None:
 def _open_libmtp_device(lib: ctypes.CDLL) -> ctypes.c_void_p:
     """Open the first MTP device via libmtp, auto-switching via MIDI and releasing `ptpcamerad` if needed."""
     _ensure_tp7_mtp_mode()
+    te_devs = detect_te_usb_devices()
+    if (
+        te_devs
+        and not any(_is_mtp_usb_device(d) for d in te_devs)
+        and sys.platform == "darwin"
+        and not has_tp7_midi_endpoint()
+    ):
+        _raise_no_mtp_device_error()
     dev = _open_uncached_raw_device(lib) or lib.LIBMTP_Get_First_Device()
     if not dev:
         te_devs = detect_te_usb_devices()

@@ -910,6 +910,7 @@ File ID: 105
         single_session_file = TP7DeviceFile(file_id=99, filename="2026-01-29_232837_solo.wav", size_bytes=4)
         with (
             mock.patch("stlipseven.mtp._load_libmtp", return_value=fake_lib),
+            mock.patch("stlipseven.mtp.detect_te_usb_devices", return_value=[]),
             mock.patch("stlipseven.mtp._list_wav_files_via_lib", return_value=[single_session_file]) as list_lib_mock,
         ):
             ss_path, ss_file = download_tp7_wav(mtp_dest, selector="latest")
@@ -960,11 +961,27 @@ File ID: 105
                 "stlipseven.mtp.detect_te_usb_devices",
                 return_value=[TP7UsbDevice(0x2367, 0x8019, "TP-7")],
             ),
+            mock.patch("stlipseven.mtp.has_tp7_midi_endpoint", return_value=True),
             mock.patch("stlipseven.mtp.switch_tp7_to_mtp_via_midi", return_value=True) as sw_mock,
             contextlib.redirect_stderr(io.StringIO()),
         ):
             self.assertTrue(_ensure_tp7_mtp_mode())
         self.assertEqual(sw_mock.call_count, 1)
+
+        from stlipseven.mtp import _raise_no_mtp_device_error
+
+        with (
+            mock.patch(
+                "stlipseven.mtp.detect_te_usb_devices",
+                return_value=[TP7UsbDevice(0x2367, 0x8019, "TP-7")],
+            ),
+            mock.patch("stlipseven.mtp.has_tp7_midi_endpoint", return_value=False),
+            mock.patch("stlipseven.mtp.sys.platform", "darwin"),
+        ):
+            self.assertFalse(_ensure_tp7_mtp_mode())
+            with self.assertRaises(TP7MtpError) as ctx:
+                _raise_no_mtp_device_error()
+            self.assertIn("powered off or in standby", str(ctx.exception))
 
         # tp7 list CLI prints Date & Time parsed from TP-7 filenames and supports --sort/--desc
         sample_files = [
