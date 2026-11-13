@@ -61,6 +61,16 @@ Ensure `fpath=(~/.zsh/completions $fpath)` appears before `autoload -Uz compinit
 2. **Never commit generated audio or DAW projects**: Keep `.wav`, `.als`, `.logicx/`, `* Project/`, and `* Logic Project/` untracked (enforced by `.gitignore`).
 3. **Verify before committing**: Both `uv run ruff check .` and `uv run python -m unittest discover -s tests -v` must pass.
 
+## macOS-Specific Implementation
+
+StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integrations (loaded via `ctypes` or standard macOS paths, each with a safe fallback when unavailable):
+
+- **SIMD Audio Stats (`Accelerate.framework`)** — [`stlipseven/audio.py`](stlipseven/audio.py): On `darwin` little-endian, loads `/System/Library/Frameworks/Accelerate.framework/Accelerate` (`vDSP`) for fast Peak/RMS calculation; falls back to pure-Python `array` math elsewhere.
+- **APFS Copy-on-Write Cloning (`clonefile(2)`)** — [`stlipseven/audio.py`](stlipseven/audio.py): Uses `libSystem` `clonefile` for instant zero-copy stem cloning on APFS volumes, falling back to `shutil.copy2`.
+- **TP-7 USB & CoreMIDI SysEx Switching** — [`stlipseven/mtp.py`](stlipseven/mtp.py): Uses `ioreg` for USB device detection and `CoreMIDI.framework` / `CoreFoundation.framework` via `ctypes` to query TE SysEx `greet` metadata and switch a TP-7 from USB Audio/MIDI mode to MTP mode. *(Note: macOS system frameworks live in the dyld shared cache, so load them directly with `ctypes.CDLL(...)` without `os.path.exists` checks.)*
+- **Single-Session MTP (`libmtp.dylib`)** — [`stlipseven/mtp.py`](stlipseven/mtp.py): Prefers Homebrew's `libmtp.dylib` (`brew install libmtp`) via `ctypes` for uncached folder traversal and partial WAV header/audio reads, with `mtp-files` / `mtp-getfile` CLI fallback.
+- **DAW Templates & `--open`** — [`stlipseven/ableton.py`](stlipseven/ableton.py), [`stlipseven/logic.py`](stlipseven/logic.py), [`stlipseven/cli.py`](stlipseven/cli.py): Searches `/Applications/Ableton Live*.app` (`DefaultLiveSet.als`) and `/Applications/Logic Pro*.app` (`05 Multi-Track Stereo Production.logicx`) when installed on macOS (falling back to built-in generators/XML), and launches projects via `/usr/bin/open` when `--open` is passed.
+
 ## Release Checklist (PyPI)
 
 1. Bump `__version__` in `stlipseven/__init__.py` (read dynamically by `pyproject.toml`).
