@@ -13,11 +13,18 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .backup import (
+    backup_wav_file,
+    check_existing_backup,
+    get_backup_target_path,
+)
 from .midi import (
     _build_te_sysex_request as _build_te_sysex_request,
     _pack_te_7bit as _pack_te_7bit,
@@ -29,7 +36,13 @@ from .midi import (
     parse_te_greet_info as parse_te_greet_info,
     query_tp7_midi_greet as query_tp7_midi_greet,
 )
-from .models import TP7DeviceFile, TP7UsbDevice, sanitize_path_component
+from .models import (
+    BackupFormat,
+    BackupResult,
+    TP7DeviceFile,
+    TP7UsbDevice,
+    sanitize_path_component,
+)
 
 # Teenage Engineering USB Vendor ID (0x2367 = 9063)
 TE_USB_VENDOR_ID = 0x2367
@@ -597,8 +610,14 @@ def _open_libmtp_device(lib: ctypes.CDLL) -> ctypes.c_void_p:
     dev = _open_uncached_raw_device(lib) or lib.LIBMTP_Get_First_Device()
     if not dev:
         te_devs = detect_te_usb_devices()
-        if te_devs and _is_mtp_usb_device(te_devs[0]) and _release_macos_ptpcamerad():
-            dev = _open_uncached_raw_device(lib) or lib.LIBMTP_Get_First_Device()
+        if any(_is_mtp_usb_device(d) for d in te_devs):
+            # Newly re-enumerated MTP interfaces or ptpcamerad locks may take a moment to settle.
+            for _ in range(6):
+                _release_macos_ptpcamerad()
+                time.sleep(0.3)
+                dev = _open_uncached_raw_device(lib) or lib.LIBMTP_Get_First_Device()
+                if dev:
+                    break
     if not dev:
         _raise_no_mtp_device_error()
     return dev
@@ -1036,6 +1055,8 @@ def _analyze_raw_pcm_peak(
 
 def list_tp7_wav_files_with_storage(
     include_headers: bool = False,
+    on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
 ) -> tuple[list[TP7DeviceFile], TP7StorageInfo | None]:
     """List all .wav recordings and device storage stats in a single MTP session."""
     global _LAST_STORAGE_INFO, _LAST_HEADER_MAP
@@ -1043,20 +1064,38 @@ def list_tp7_wav_files_with_storage(
     _LAST_HEADER_MAP = {}
     lib = _load_libmtp()
     if lib is not None:
+        if on_stage is not None:
+            on_stage("Connecting to TP-7 USB MTP interface...")
+        if on_progress is not None:
+            on_progress(0.08)
         dev = _open_libmtp_device(lib)
         try:
+            if on_stage is not None:
+                on_stage("Reading TP-7 recording index...")
+            if on_progress is not None:
+                on_progress(0.25)
             storage = _read_libmtp_storage_info(lib, dev)
             _LAST_STORAGE_INFO = storage
             files = _list_wav_files_via_lib(lib, dev)
-            if include_headers:
+            if include_headers and files:
+                if on_progress is not None:
+                    on_progress(0.40)
                 hdr_map: dict[int, TP7WavHeaderInfo] = {}
-                for f in files:
+                total_files = len(files)
+                for idx, f in enumerate(files, start=1):
+                    if on_stage is not None:
+                        on_stage(f"Reading TP-7 WAV headers ({idx}/{total_files})...")
                     hdr_bytes = _read_mtp_partial_bytes(lib, dev, f.file_id, 0, 512)
                     if hdr_bytes:
                         parsed = _parse_wav_header_bytes(hdr_bytes, f.size_bytes)
                         if parsed is not None:
                             hdr_map[f.file_id] = parsed
+                    if on_progress is not None:
+                        on_progress(0.40 + 0.60 * (idx / total_files))
                 _LAST_HEADER_MAP = hdr_map
+            else:
+                if on_progress is not None:
+                    on_progress(1.0)
             return files, storage
         finally:
             lib.LIBMTP_Release_Device(dev)
@@ -1082,7 +1121,15 @@ def list_tp7_wav_files_with_storage(
             raise TP7MtpError("Timed out while listing files on TP-7 via MTP.") from exc
         return proc, (proc.stdout or "") + "\n" + (proc.stderr or "")
 
+    if on_stage is not None:
+        on_stage("Connecting to TP-7 USB MTP interface...")
+    if on_progress is not None:
+        on_progress(0.10)
     _ensure_tp7_mtp_mode()
+    if on_stage is not None:
+        on_stage("Listing TP-7 recordings via mtp-files...")
+    if on_progress is not None:
+        on_progress(0.50)
     proc, combined_out = _run_mtp_files()
     if "Unable to open raw device" in combined_out:
         te_devs = detect_te_usb_devices()
@@ -1102,12 +1149,22 @@ def list_tp7_wav_files_with_storage(
             f.file_id,
         )
     )
+    if on_progress is not None:
+        on_progress(1.0)
     return wav_files, None
 
 
-def list_tp7_wav_files(include_headers: bool = False) -> list[TP7DeviceFile]:
+def list_tp7_wav_files(
+    include_headers: bool = False,
+    on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+) -> list[TP7DeviceFile]:
     """List all .wav recordings on a connected TP-7 device over MTP."""
-    files, _storage = list_tp7_wav_files_with_storage(include_headers=include_headers)
+    files, _storage = list_tp7_wav_files_with_storage(
+        include_headers=include_headers,
+        on_stage=on_stage,
+        on_progress=on_progress,
+    )
     return files
 
 
@@ -1117,6 +1174,8 @@ def inspect_tp7_wav_remote(
     peak: bool = False,
     peak_seconds: float = 1.0,
     threshold_db: float = -70.0,
+    on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
 ) -> dict[str, object]:
     """Inspect a TP-7 WAV recording's header (and optional audio peak check) without full download."""
     lib = _load_libmtp()
@@ -1124,10 +1183,18 @@ def inspect_tp7_wav_remote(
         raise TP7MtpError(
             "Remote partial inspection requires `libmtp` shared library (`brew install libmtp`)."
         )
+    if on_stage is not None:
+        on_stage("Connecting to TP-7 USB MTP...")
+    if on_progress is not None:
+        on_progress(0.10)
     dev = _open_libmtp_device(lib)
     try:
         files = _list_wav_files_via_lib(lib, dev)
         target = select_tp7_file(files, selector)
+        if on_stage is not None:
+            on_stage("Reading WAV header over MTP...")
+        if on_progress is not None:
+            on_progress(0.35)
         hdr_bytes = _read_mtp_partial_bytes(lib, dev, target.file_id, 0, 4096)
         if not hdr_bytes:
             raise TP7MtpError(f"Could not read WAV header from TP-7 for {target.display_path}.")
@@ -1154,6 +1221,10 @@ def inspect_tp7_wav_remote(
                 want_bytes = min(header.data_size, target_frames * block_align, max_bytes)
                 want_bytes = (want_bytes // block_align) * block_align
                 if want_bytes >= block_align:
+                    if on_stage is not None:
+                        on_stage("Sampling audio peaks over MTP...")
+                    if on_progress is not None:
+                        on_progress(0.65)
                     mid_offset = ((header.data_size - want_bytes) // 2 // block_align) * block_align
                     peak_offset = header.data_offset + mid_offset
                     raw_pcm = _read_mtp_partial_bytes(lib, dev, target.file_id, peak_offset, want_bytes)
@@ -1172,6 +1243,8 @@ def inspect_tp7_wav_remote(
                             ),
                         }
 
+        if on_progress is not None:
+            on_progress(1.0)
         return {
             "file": target.to_dict(),
             "header": header.to_dict(),
@@ -1225,6 +1298,63 @@ def select_tp7_file(
     )
 
 
+def select_tp7_files(
+    files: Sequence[TP7DeviceFile],
+    selector: str | None = "all",
+) -> list[TP7DeviceFile]:
+    """Select one or more TP-7 WAV files by 'all', 'latest', ID, comma-separated tokens, filename, or substring."""
+    if not files:
+        raise TP7MtpError("No WAV files were found on the connected TP-7.")
+
+    if not selector or selector.strip().lower() == "all":
+        return list(files)
+
+    query = selector.strip()
+    if query.lower() == "latest":
+        return [files[-1]]
+
+    if query.isdigit():
+        fid = int(query)
+        for f in files:
+            if f.file_id == fid:
+                return [f]
+
+    q_lower = query.lower()
+    exact = [
+        f
+        for f in files
+        if f.filename.lower() == q_lower or f.display_path.lower() == q_lower
+    ]
+    if exact:
+        return exact
+
+    if "," in query:
+        tokens = [part.strip() for part in query.split(",") if part.strip()]
+        if not tokens:
+            raise TP7MtpError(f"Invalid empty selector: {selector!r}")
+        combined: list[TP7DeviceFile] = []
+        seen_ids: set[int] = set()
+        for token in tokens:
+            for match in select_tp7_files(files, selector=token):
+                if match.file_id not in seen_ids:
+                    seen_ids.add(match.file_id)
+                    combined.append(match)
+        return combined
+
+    matches = [
+        f
+        for f in files
+        if q_lower in f.filename.lower() or q_lower in f.display_path.lower()
+    ]
+    if matches:
+        return matches
+
+    available = ", ".join(f"{f.filename} (id={f.file_id})" for f in files[-10:])
+    raise TP7MtpError(
+        f"No WAV file matching '{selector}' found on TP-7. Available: {available}"
+    )
+
+
 def _prepare_safe_dest_path(destination_dir: str | Path, target_file: TP7DeviceFile) -> Path:
     if target_file.file_id < 0:
         raise TP7MtpError(f"Invalid MTP file ID: {target_file.file_id}")
@@ -1242,161 +1372,139 @@ def _prepare_safe_dest_path(destination_dir: str | Path, target_file: TP7DeviceF
     return local_path
 
 
-def download_tp7_wav(
+def _download_tp7_file_in_session(
+    lib: ctypes.CDLL,
+    dev: ctypes.c_void_p,
+    target_file: TP7DeviceFile,
     destination_dir: str | Path,
-    selector: str | None = None,
-    device_file: TP7DeviceFile | None = None,
+    *,
     on_progress: Callable[[int, int], None] | None = None,
-) -> tuple[Path, TP7DeviceFile]:
-    """Download a multitrack WAV file from the TP-7 over MTP into destination_dir."""
-    lib = _load_libmtp()
-    if lib is not None:
-        dev = _open_libmtp_device(lib)
-        local_path: Path | None = None
-        cancelled = threading.Event()
-        released = threading.Event()
-        worker: threading.Thread | None = None
-        try:
-            target_file = device_file
-            if target_file is None:
-                all_files = _list_wav_files_via_lib(lib, dev)
-                target_file = select_tp7_file(all_files, selector=selector)
-            local_path = _prepare_safe_dest_path(destination_dir, target_file)
+    release_on_worker_exit: bool = True,
+) -> tuple[Path, bool]:
+    """Download ``target_file`` using an already-open ``(lib, dev)`` MTP session.
 
-            # Prefer chunked GetPartialObject so Ctrl-C cancels cleanly between completed MTP
-            # transactions, allowing LIBMTP_Release_Device(dev) to close the session cleanly.
-            used_partial = False
-            if target_file.size_bytes > 0 and hasattr(lib, "LIBMTP_GetPartialObject"):
-                chunk_size = 1024 * 1024  # 1 MiB (~25-35 ms per USB transaction on TP-7)
-                offset = 0
-                first_chunk = _read_mtp_partial_bytes(
-                    lib,
-                    dev,
-                    target_file.file_id,
-                    0,
-                    min(chunk_size, target_file.size_bytes),
-                )
-                if first_chunk is not None:
-                    used_partial = True
-                    with open(local_path, "wb") as out_f:
-                        out_f.write(first_chunk)
-                        offset = len(first_chunk)
+    Returns ``(local_path, device_released)``.
+    """
+    local_path = _prepare_safe_dest_path(destination_dir, target_file)
+    cancelled = threading.Event()
+    released = threading.Event()
+    worker: threading.Thread | None = None
+
+    try:
+        # Prefer chunked GetPartialObject so Ctrl-C cancels cleanly between completed MTP
+        # transactions, allowing LIBMTP_Release_Device(dev) to close the session cleanly.
+        if target_file.size_bytes > 0 and hasattr(lib, "LIBMTP_GetPartialObject"):
+            chunk_size = 1024 * 1024  # 1 MiB (~25-35 ms per USB transaction on TP-7)
+            offset = 0
+            first_chunk = _read_mtp_partial_bytes(
+                lib,
+                dev,
+                target_file.file_id,
+                0,
+                min(chunk_size, target_file.size_bytes),
+            )
+            if first_chunk is not None:
+                with open(local_path, "wb") as out_f:
+                    out_f.write(first_chunk)
+                    offset = len(first_chunk)
+                    if on_progress is not None:
+                        on_progress(offset, target_file.size_bytes)
+                    while offset < target_file.size_bytes:
+                        req_len = min(chunk_size, target_file.size_bytes - offset)
+                        chunk = _read_mtp_partial_bytes(lib, dev, target_file.file_id, offset, req_len)
+                        if chunk is None:
+                            raise TP7MtpError(
+                                f"Failed reading chunk at offset {offset} for '{target_file.display_path}' (ID {target_file.file_id})."
+                            )
+                        out_f.write(chunk)
+                        offset += len(chunk)
                         if on_progress is not None:
                             on_progress(offset, target_file.size_bytes)
-                        while offset < target_file.size_bytes:
-                            req_len = min(chunk_size, target_file.size_bytes - offset)
-                            chunk = _read_mtp_partial_bytes(lib, dev, target_file.file_id, offset, req_len)
-                            if chunk is None:
-                                raise TP7MtpError(
-                                    f"Failed reading chunk at offset {offset} for '{target_file.display_path}' (ID {target_file.file_id})."
-                                )
-                            out_f.write(chunk)
-                            offset += len(chunk)
-                            if on_progress is not None:
-                                on_progress(offset, target_file.size_bytes)
-                    return local_path, target_file
+                return local_path, False
 
-            if not used_partial:
-                cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
+        cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
 
-                def _progress_trampoline(sent: int, total: int, _data: int | None) -> int:
-                    # Always return 0: libmtp's ptp_read_cancel_func -> ptp_usb_event segfaults on non-zero.
-                    if cancelled.is_set():
-                        return 0
-                    if on_progress is not None:
-                        effective_total = int(total) if total else int(target_file.size_bytes)
-                        try:
-                            on_progress(int(sent), effective_total)
-                        except KeyboardInterrupt:
-                            cancelled.set()
-                    return 0
-
-                cb_ref = cb_type(_progress_trampoline)
-                cb_ptr = ctypes.cast(cb_ref, ctypes.c_void_p)
-                done = threading.Event()
-                rc_box: list[int] = []
-                err_box: list[BaseException] = []
-
-                def _transfer_worker() -> None:
-                    try:
-                        rc_val = lib.LIBMTP_Get_File_To_File(
-                            dev,
-                            ctypes.c_uint32(target_file.file_id),
-                            os.fsencode(str(local_path)),
-                            cb_ptr,
-                            None,
-                        )
-                        rc_box.append(int(rc_val))
-                    except BaseException as exc:  # noqa: BLE001
-                        err_box.append(exc)
-                    finally:
-                        if cancelled.is_set() and hasattr(lib, "LIBMTP_Reset_Device"):
-                            try:
-                                lib.LIBMTP_Reset_Device(dev)
-                            except Exception:
-                                pass
-                        else:
-                            try:
-                                lib.LIBMTP_Release_Device(dev)
-                            except Exception:
-                                pass
-                        released.set()
-                        done.set()
-
-                worker = threading.Thread(target=_transfer_worker, daemon=True)
-                worker.start()
-                while not done.wait(0.1):
-                    pass
-                worker.join(timeout=2.0)
-                if err_box:
-                    raise err_box[0]
-                if cancelled.is_set():
-                    local_path.unlink(missing_ok=True)
-                    raise KeyboardInterrupt
-                rc = rc_box[0] if rc_box else -1
-                if rc != 0 or not local_path.is_file():
-                    raise TP7MtpError(
-                        f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7 via libmtp (rc={rc})."
-                    )
-                if on_progress is not None and target_file.size_bytes > 0:
-                    on_progress(target_file.size_bytes, target_file.size_bytes)
-                return local_path, target_file
-        except KeyboardInterrupt:
-            cancelled.set()
+        def _progress_trampoline(sent: int, total: int, _data: int | None) -> int:
+            # Always return 0: libmtp's ptp_read_cancel_func -> ptp_usb_event segfaults on non-zero.
+            if cancelled.is_set():
+                return 0
             if on_progress is not None:
-                sys.stderr.write("\nCancelling transfer — closing TP-7 session, quitting ASAP...\n")
-                sys.stderr.flush()
-            if local_path is not None:
-                local_path.unlink(missing_ok=True)
-            if worker is not None and worker.is_alive():
-                _ACTIVE_CANCELLED_WORKER.set()
-            raise
-        finally:
-            if worker is None and not released.is_set():
-                # Only reachable if setup failed before _transfer_worker started.
+                effective_total = int(total) if total else int(target_file.size_bytes)
+                try:
+                    on_progress(int(sent), effective_total)
+                except KeyboardInterrupt:
+                    cancelled.set()
+            return 0
+
+        cb_ref = cb_type(_progress_trampoline)
+        cb_ptr = ctypes.cast(cb_ref, ctypes.c_void_p)
+        done = threading.Event()
+        rc_box: list[int] = []
+        err_box: list[BaseException] = []
+
+        def _transfer_worker() -> None:
+            try:
+                rc_val = lib.LIBMTP_Get_File_To_File(
+                    dev,
+                    ctypes.c_uint32(target_file.file_id),
+                    os.fsencode(str(local_path)),
+                    cb_ptr,
+                    None,
+                )
+                rc_box.append(int(rc_val))
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+            finally:
                 if cancelled.is_set() and hasattr(lib, "LIBMTP_Reset_Device"):
                     try:
                         lib.LIBMTP_Reset_Device(dev)
                     except Exception:
                         pass
-                try:
-                    lib.LIBMTP_Release_Device(dev)
-                except Exception:
-                    pass
+                    released.set()
+                elif release_on_worker_exit:
+                    try:
+                        lib.LIBMTP_Release_Device(dev)
+                    except Exception:
+                        pass
+                    released.set()
+                done.set()
 
-    mtp_getfile_bin = find_mtp_binary("mtp-getfile")
-    if not mtp_getfile_bin:
-        raise TP7MtpError(
-            "MTP file transfer utility (`mtp-getfile`) is not installed.\n"
-            "Install `libmtp` via Homebrew with:\n"
-            "  brew install libmtp"
-        )
+        worker = threading.Thread(target=_transfer_worker, daemon=True)
+        worker.start()
+        while not done.wait(0.1):
+            pass
+        worker.join(timeout=2.0)
+        if err_box:
+            raise err_box[0]
+        if cancelled.is_set():
+            local_path.unlink(missing_ok=True)
+            raise KeyboardInterrupt
+        rc = rc_box[0] if rc_box else -1
+        if rc != 0 or not local_path.is_file():
+            raise TP7MtpError(
+                f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7 via libmtp (rc={rc})."
+            )
+        if on_progress is not None and target_file.size_bytes > 0:
+            on_progress(target_file.size_bytes, target_file.size_bytes)
+        return local_path, released.is_set()
+    except KeyboardInterrupt:
+        cancelled.set()
+        if on_progress is not None:
+            sys.stderr.write("\nCancelling transfer — closing TP-7 session, quitting ASAP...\n")
+            sys.stderr.flush()
+        local_path.unlink(missing_ok=True)
+        if worker is not None and worker.is_alive():
+            _ACTIVE_CANCELLED_WORKER.set()
+        raise
 
-    target_file = device_file
-    if target_file is None:
-        all_files = list_tp7_wav_files()
-        target_file = select_tp7_file(all_files, selector=selector)
 
+def _download_tp7_file_cli(
+    mtp_getfile_bin: str,
+    target_file: TP7DeviceFile,
+    destination_dir: str | Path,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> Path:
     local_path = _prepare_safe_dest_path(destination_dir, target_file)
 
     def _run_getfile() -> subprocess.CompletedProcess[str]:
@@ -1442,7 +1550,7 @@ def download_tp7_wav(
 
     try:
         proc = _run_with_progress()
-        if (proc.returncode != 0 or not local_path.is_file()):
+        if proc.returncode != 0 or not local_path.is_file():
             err_msg = (proc.stderr or proc.stdout or "Unknown MTP transfer error").strip()
             if ("Unable to open raw device" in err_msg or "libusb_claim_interface" in err_msg) and _release_macos_ptpcamerad():
                 proc = _run_with_progress()
@@ -1457,4 +1565,209 @@ def download_tp7_wav(
 
     if on_progress is not None and target_file.size_bytes > 0:
         on_progress(target_file.size_bytes, target_file.size_bytes)
+    return local_path
+
+
+def download_tp7_wav(
+    destination_dir: str | Path,
+    selector: str | None = None,
+    device_file: TP7DeviceFile | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> tuple[Path, TP7DeviceFile]:
+    """Download a multitrack WAV file from the TP-7 over MTP into destination_dir."""
+    lib = _load_libmtp()
+    if lib is not None:
+        dev = _open_libmtp_device(lib)
+        released = False
+        try:
+            target_file = device_file
+            if target_file is None:
+                all_files = _list_wav_files_via_lib(lib, dev)
+                target_file = select_tp7_file(all_files, selector=selector)
+            local_path, released = _download_tp7_file_in_session(
+                lib,
+                dev,
+                target_file,
+                destination_dir,
+                on_progress=on_progress,
+                release_on_worker_exit=True,
+            )
+            return local_path, target_file
+        finally:
+            if not released:
+                try:
+                    lib.LIBMTP_Release_Device(dev)
+                except Exception:
+                    pass
+
+    mtp_getfile_bin = find_mtp_binary("mtp-getfile")
+    if not mtp_getfile_bin:
+        raise TP7MtpError(
+            "MTP file transfer utility (`mtp-getfile`) is not installed.\n"
+            "Install `libmtp` via Homebrew with:\n"
+            "  brew install libmtp"
+        )
+
+    target_file = device_file
+    if target_file is None:
+        all_files = list_tp7_wav_files()
+        target_file = select_tp7_file(all_files, selector=selector)
+
+    local_path = _download_tp7_file_cli(
+        mtp_getfile_bin,
+        target_file,
+        destination_dir,
+        on_progress=on_progress,
+    )
     return local_path, target_file
+
+
+def backup_tp7_recordings(
+    destination_dir: str | Path,
+    selector: str | None = "all",
+    *,
+    backup_format: BackupFormat = "flac",
+    threshold_db: float = -70.0,
+    include_silent: bool = False,
+    profile: str = "default",
+    track_names: dict[int, str] | None = None,
+    preserve_subfolders: bool = True,
+    force: bool = False,
+    on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+    on_file_progress: Callable[[int, int], None] | None = None,
+) -> list[BackupResult]:
+    """Back up one or all TP-7 recordings in a single MTP session using lossless compression."""
+    if backup_format not in ("flac", "wv"):
+        raise ValueError(f"Unsupported backup format: {backup_format!r}. Expected 'flac' or 'wv'.")
+
+    dest_dir = Path(destination_dir).expanduser().resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    results: list[BackupResult] = []
+
+    def _process_one(
+        idx: int,
+        total: int,
+        target_file: TP7DeviceFile,
+        fetch_fn: Callable[[Path], Path],
+    ) -> BackupResult:
+        bkp_target = get_backup_target_path(
+            dest_dir,
+            target_file.filename,
+            folder_path=target_file.folder_path,
+            backup_format=backup_format,
+            preserve_subfolders=preserve_subfolders,
+        )
+        if not force:
+            existing = check_existing_backup(
+                bkp_target,
+                backup_format=backup_format,
+                expected_original_size=target_file.size_bytes,
+                include_silent=include_silent,
+                source_label=target_file.display_path,
+                tp7_file=target_file,
+            )
+            if existing is not None:
+                if on_stage is not None:
+                    on_stage(f"[{idx + 1}/{total}] Skipping '{target_file.filename}' (already backed up)")
+                if on_progress is not None:
+                    on_progress(min(1.0, (idx + 1) / float(total)))
+                return existing
+
+        with tempfile.TemporaryDirectory(prefix="stlipseven_tp7_bkp_") as tmp_dl:
+            if on_stage is not None:
+                on_stage(f"[{idx + 1}/{total}] Downloading '{target_file.filename}' from TP-7...")
+            local_wav = fetch_fn(Path(tmp_dl))
+            if on_stage is not None:
+                on_stage(f"[{idx + 1}/{total}] Compressing '{target_file.filename}' ({backup_format.upper()})...")
+
+            def _compress_prog(frac: float) -> None:
+                if on_progress is not None:
+                    base = idx / float(total)
+                    span = 1.0 / float(total)
+                    on_progress(min(1.0, base + span * (0.55 + 0.45 * max(0.0, min(1.0, frac)))))
+
+            res = backup_wav_file(
+                wav_path=local_wav,
+                output_dir=dest_dir,
+                backup_format=backup_format,
+                threshold_db=threshold_db,
+                include_silent=include_silent,
+                profile=profile,
+                track_names=track_names,
+                tp7_file=target_file,
+                preserve_subfolders=preserve_subfolders,
+                force=force,
+                on_progress=_compress_prog,
+            )
+            return res
+
+    lib = _load_libmtp()
+    if lib is not None:
+        if on_stage is not None:
+            on_stage("Connecting to TP-7 over USB MTP...")
+        if on_progress is not None:
+            on_progress(0.04)
+        dev = _open_libmtp_device(lib)
+        session_released = False
+        try:
+            if on_stage is not None:
+                on_stage("Listing TP-7 recordings...")
+            all_files = _list_wav_files_via_lib(lib, dev)
+            targets = select_tp7_files(all_files, selector=selector)
+            total = len(targets)
+            for idx, target_file in enumerate(targets):
+                def _dl_in_sess(dl_dir: Path, tf: TP7DeviceFile = target_file, i: int = idx, n: int = total) -> Path:
+                    nonlocal session_released
+
+                    def _dl_prog(sent: int, tot: int) -> None:
+                        if on_file_progress is not None:
+                            on_file_progress(sent, tot)
+                        if on_progress is not None and tot > 0:
+                            frac = min(1.0, max(0.0, sent / float(tot)))
+                            on_progress(min(1.0, (i / float(n)) + (0.55 * frac) / float(n)))
+
+                    local_p, rel = _download_tp7_file_in_session(
+                        lib,
+                        dev,
+                        tf,
+                        dl_dir,
+                        on_progress=_dl_prog,
+                        release_on_worker_exit=False,
+                    )
+                    if rel:
+                        session_released = True
+                    return local_p
+
+                results.append(_process_one(idx, total, target_file, _dl_in_sess))
+            return results
+        finally:
+            if not session_released:
+                try:
+                    lib.LIBMTP_Release_Device(dev)
+                except Exception:
+                    pass
+
+    mtp_getfile_bin = find_mtp_binary("mtp-getfile")
+    if not mtp_getfile_bin:
+        raise TP7MtpError(
+            "MTP file transfer utility (`mtp-getfile`) is not installed.\n"
+            "Install `libmtp` via Homebrew with:\n"
+            "  brew install libmtp"
+        )
+    all_files = list_tp7_wav_files()
+    targets = select_tp7_files(all_files, selector=selector)
+    total = len(targets)
+    for idx, target_file in enumerate(targets):
+        def _dl_cli(dl_dir: Path, tf: TP7DeviceFile = target_file, i: int = idx, n: int = total) -> Path:
+            def _dl_prog(sent: int, tot: int) -> None:
+                if on_file_progress is not None:
+                    on_file_progress(sent, tot)
+                if on_progress is not None and tot > 0:
+                    frac = min(1.0, max(0.0, sent / float(tot)))
+                    on_progress(min(1.0, (i / float(n)) + (0.55 * frac) / float(n)))
+
+            return _download_tp7_file_cli(mtp_getfile_bin, tf, dl_dir, on_progress=_dl_prog)
+
+        results.append(_process_one(idx, total, target_file, _dl_cli))
+    return results

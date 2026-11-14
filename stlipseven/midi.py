@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import os
 import platform
 import queue
+import subprocess
 import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 _TE_MIDI_ID = b"\x00\x20\x76"
 _TE_SYSEX_MARKER = 0x40
@@ -136,6 +140,17 @@ def _find_tp7_midi_endpoints(cm: ctypes.CDLL, cf: ctypes.CDLL) -> tuple[int, int
     cf.CFRelease.argtypes = [ctypes.c_void_p]
     cf.CFRelease.restype = None
 
+    # Pump the thread's CFRunLoop briefly so pending CoreMIDI hotplug notifications are drained.
+    try:
+        if hasattr(cf, "CFRunLoopRunInMode"):
+            k_default_mode = ctypes.c_void_p.in_dll(cf, "kCFRunLoopDefaultMode")
+            if k_default_mode.value:
+                cf.CFRunLoopRunInMode.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_bool]
+                cf.CFRunLoopRunInMode.restype = ctypes.c_int32
+                cf.CFRunLoopRunInMode(k_default_mode, 0.01, False)
+    except (AttributeError, ValueError, OSError, ctypes.ArgumentError):
+        pass
+
     cm.MIDIGetNumberOfSources.argtypes = []
     cm.MIDIGetNumberOfSources.restype = ctypes.c_ulong
     cm.MIDIGetSource.argtypes = [ctypes.c_ulong]
@@ -182,7 +197,7 @@ def _find_tp7_midi_endpoints(cm: ctypes.CDLL, cf: ctypes.CDLL) -> tuple[int, int
     return src_ep, dst_ep
 
 
-def has_tp7_midi_endpoint() -> bool:
+def _has_tp7_midi_endpoint_in_process() -> bool:
     """Return True if macOS CoreMIDI currently exposes both TP-7 source and destination endpoints."""
     if sys.platform != "darwin":
         return False
@@ -195,13 +210,12 @@ def has_tp7_midi_endpoint() -> bool:
     return bool(src_ep and dst_ep)
 
 
-def _run_te_midi_handshake(
+def _run_te_midi_handshake_core_in_process(
     *,
     switch_to_mtp: bool,
-    timeout_seconds: float = 12.0,
-    is_mtp_ready: Callable[[], bool] | None = None,
+    probe_timeout_seconds: float = 2.0,
 ) -> tuple[bool, dict[str, str] | None]:
-    """Run CoreMIDI Identity + TE SysEx greet (and optional MTP mode switch)."""
+    """Run CoreMIDI Identity + TE SysEx greet (and optional MTP mode switch, Steps 1-3)."""
     if sys.platform != "darwin":
         return False, None
 
@@ -281,6 +295,12 @@ def _run_te_midi_handshake(
     cm.MIDISend.restype = ctypes.c_int32
 
     src_ep, dst_ep = _find_tp7_midi_endpoints(cm, cf)
+    if switch_to_mtp and (not src_ep or not dst_ep):
+        # Poll briefly if the TP-7 was just powered on and CoreMIDI endpoints are still registering.
+        probe_deadline = time.monotonic() + min(max(0.0, float(probe_timeout_seconds)), 3.0)
+        while (not src_ep or not dst_ep) and time.monotonic() < probe_deadline:
+            time.sleep(0.25)
+            src_ep, dst_ep = _find_tp7_midi_endpoints(cm, cf)
 
     if not src_ep or not dst_ep:
         return False, None
@@ -349,14 +369,19 @@ def _run_te_midi_handshake(
             return False, None
 
         # 1. Universal MIDI Identity Request -> device_id (0x19 for TP-7)
-        if not _send_sysex(b"\xF0\x7E\x7F\x06\x01\xF7"):
-            return False, None
+        # Retry every 0.4s in case early packets are dropped while the TP-7 MCU is booting.
         device_id: int | None = None
-        id_deadline = time.monotonic() + 2.0
+        id_deadline = time.monotonic() + (2.5 if switch_to_mtp else 1.2)
+        next_send = 0.0
         while time.monotonic() < id_deadline:
-            msg = _recv_until(id_deadline)
+            now = time.monotonic()
+            if now >= next_send:
+                if not _send_sysex(b"\xF0\x7E\x7F\x06\x01\xF7"):
+                    return False, None
+                next_send = now + 0.4
+            msg = _recv_until(min(id_deadline, next_send))
             if msg is None:
-                break
+                continue
             parsed_id = _parse_midi_identity_response(msg)
             if parsed_id is not None:
                 device_id = parsed_id
@@ -420,6 +445,116 @@ def _run_te_midi_handshake(
         for ref in (cf_client, cf_in, cf_out):
             if ref:
                 cf.CFRelease(ref)
+
+    return True, greet_info
+
+
+def _should_use_coremidi_subprocess() -> bool:
+    """Return True when macOS CoreMIDI probes should run in a clean helper subprocess."""
+    return (
+        sys.platform == "darwin"
+        and os.environ.get("_STLIPSEVEN_COREMIDI_SUBPROC") != "1"
+        and getattr(ctypes.CDLL, "__module__", "") == "ctypes"
+    )
+
+
+def _run_coremidi_subprocess(body: str, *, timeout_seconds: float) -> dict[str, object] | None:
+    """Execute a CoreMIDI probe snippet in a fresh subprocess and parse its JSON stdout."""
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    script = (
+        "import json, sys\n"
+        "root = sys.argv[1]\n"
+        "if root not in sys.path:\n"
+        "    sys.path.append(root)\n"
+        "import stlipseven.midi as m\n"
+        f"{body}\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, pkg_root],
+            env={**os.environ, "_STLIPSEVEN_COREMIDI_SUBPROC": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(1.0, float(timeout_seconds)),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        parsed = json.loads(lines[-1])
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _has_tp7_midi_endpoint_subprocess(timeout_seconds: float = 5.0) -> bool:
+    """Query TP-7 CoreMIDI endpoint presence in an isolated macOS subprocess."""
+    payload = _run_coremidi_subprocess(
+        'print(json.dumps({"ok": m._has_tp7_midi_endpoint_in_process()}))',
+        timeout_seconds=timeout_seconds,
+    )
+    return bool(payload.get("ok")) if payload is not None else False
+
+
+def _run_te_midi_handshake_subprocess(
+    *,
+    switch_to_mtp: bool,
+    probe_timeout_seconds: float = 3.0,
+) -> tuple[bool, dict[str, str] | None]:
+    """Run Steps 1-3 of the TP-7 CoreMIDI handshake in an isolated macOS subprocess."""
+    probe_timeout = max(0.0, float(probe_timeout_seconds))
+    exec_timeout = max(8.0, min(probe_timeout, 3.0) + 10.0) if switch_to_mtp else 5.0
+    body = (
+        f"ok, info = m._run_te_midi_handshake_core_in_process("
+        f"switch_to_mtp={bool(switch_to_mtp)!r}, probe_timeout_seconds={probe_timeout!r})\n"
+        'print(json.dumps({"ok": ok, "info": info}))'
+    )
+    payload = _run_coremidi_subprocess(body, timeout_seconds=exec_timeout)
+    if payload is None:
+        return False, None
+    raw_info = payload.get("info")
+    info = {str(k): str(v) for k, v in raw_info.items()} if isinstance(raw_info, dict) else None
+    return bool(payload.get("ok")), info
+
+
+def has_tp7_midi_endpoint() -> bool:
+    """Return True if macOS CoreMIDI currently exposes both TP-7 source and destination endpoints."""
+    if sys.platform != "darwin":
+        return False
+    if _should_use_coremidi_subprocess():
+        return _has_tp7_midi_endpoint_subprocess()
+    return _has_tp7_midi_endpoint_in_process()
+
+
+def _run_te_midi_handshake(
+    *,
+    switch_to_mtp: bool,
+    timeout_seconds: float = 12.0,
+    is_mtp_ready: Callable[[], bool] | None = None,
+) -> tuple[bool, dict[str, str] | None]:
+    """Run CoreMIDI Identity + TE SysEx greet (and optional MTP mode switch)."""
+    if sys.platform != "darwin":
+        return False, None
+
+    probe_timeout = min(max(0.0, float(timeout_seconds)), 3.0) if switch_to_mtp else 2.0
+    if _should_use_coremidi_subprocess():
+        ok, greet_info = _run_te_midi_handshake_subprocess(
+            switch_to_mtp=switch_to_mtp,
+            probe_timeout_seconds=probe_timeout,
+        )
+    else:
+        ok, greet_info = _run_te_midi_handshake_core_in_process(
+            switch_to_mtp=switch_to_mtp,
+            probe_timeout_seconds=probe_timeout,
+        )
+
+    if not ok or not switch_to_mtp:
+        return ok, greet_info
 
     if is_mtp_ready is None:
         return True, greet_info
