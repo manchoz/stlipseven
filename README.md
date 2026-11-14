@@ -51,7 +51,34 @@ brew install wavpack
 
 ## Quick Start
 
-### 1. Convert a Local TP-7 WAV
+### 1. Field Desktop UI & macOS App (`StlipSeven.app`)
+*(Requires `stlipseven[ui]` — installed via `uv tool install -e ".[ui]"` or `uv sync --extra ui`.)*
+
+On macOS, install **StlipSeven.app** into `~/Applications` so it has its own Field icon, native menu bar (`Cmd+O` / `Cmd+W` / `Cmd+Q`), `.wav`/`.tp7/`/`.wv` Dock drag-and-drop, and **Keep in Dock** support:
+```bash
+# Build, sign, and launch ~/Applications/StlipSeven.app
+stlipseven install-app --launch
+
+# Optional: install into /Applications instead, or remove later
+stlipseven install-app --system
+stlipseven install-app --uninstall
+```
+Once open, right-click the **StlipSeven** icon in the macOS Dock → **Options → Keep in Dock** to pin it permanently.
+
+You can also launch the UI directly from the terminal:
+```bash
+# Open the Field White console UI (or run via subcommand)
+stlipseven-ui
+stlipseven ui
+
+# Open in Field Black Compact Strip mode connected directly to TP-7 USB with OP-XY names
+stlipseven ui --theme black --compact --from-tp7 --profile opxy
+
+# Pre-load a local WAV with custom threshold, DAW target, and output directory
+stlipseven-ui recording.wav -t -65 --daw ableton -o ./Projects
+```
+
+### 2. Convert a Local TP-7 WAV
 ```bash
 # Generate both Ableton Live & Logic Pro projects (shorthand)
 stlipseven recording.wav -o ./Projects
@@ -64,7 +91,7 @@ stlipseven convert recording.wav --daw ableton --bpm 124 -k "F minor" \
   --track-name "1=OP-XY" --track-name "2=TX-6 Synth"
 ```
 
-### 2. Work Directly with a Connected TP-7 (USB MTP)
+### 3. Work Directly with a Connected TP-7 (USB MTP)
 ```bash
 # Check USB/MTP status & SysEx device info
 stlipseven tp7 status
@@ -84,7 +111,7 @@ stlipseven tp7 backup -o ./Backups
 stlipseven tp7 backup latest -o ./Backups
 ```
 
-### 3. Inspect, Back Up, Restore, or Generate a Demo File
+### 4. Inspect, Back Up, Restore, or Generate a Demo File
 ```bash
 # Inspect channel activity & metadata on a WAV, .tp7/ backup, or .wv archive
 stlipseven inspect recording.wav
@@ -101,26 +128,6 @@ stlipseven convert ./Backups/recording.tp7 -o ./Projects
 # Generate a synthetic TP-7 multitrack demo WAV
 stlipseven demo-wav TP7_Demo.wav --duration 4.0 --active-pairs 1,3,5
 ```
-
-### 4. Launch the Field Desktop UI
-*(Requires `stlipseven[ui]` or `uv sync --extra ui`.)*
-```bash
-# Open the Field White console UI (or run via subcommand)
-stlipseven-ui
-stlipseven ui
-
-# Open in Field Black Compact Strip mode connected directly to TP-7 USB with OP-XY names
-stlipseven ui --theme black --compact --from-tp7 --profile opxy
-
-# Pre-load a local WAV with custom threshold, DAW target, and output directory
-stlipseven-ui recording.wav -t -65 --daw ableton -o ./Projects
-
-# Install StlipSeven.app in ~/Applications for macOS Dock ("Keep in Dock") & drag-and-drop
-# (use --system for /Applications, or --uninstall to remove)
-stlipseven install-app --launch
-```
-
-> On macOS, `stlipseven install-app` creates a signed `StlipSeven.app` bundle with the custom Field icon, native menu bar, and `.wav` / `.tp7/` / `.wv` Dock drag-and-drop support so **Options → Keep in Dock** relaunches the UI cleanly.
 
 ---
 
