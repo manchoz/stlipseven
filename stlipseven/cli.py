@@ -667,6 +667,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_ui_arguments(p_ui)
 
+    # 5b. `install-app` subcommand (macOS .app bundle)
+    p_install_app = subparsers.add_parser(
+        "install-app",
+        help="Install (or remove) StlipSeven.app in ~/Applications for macOS Dock & Finder.",
+        description=(
+            "Build and install a signed StlipSeven.app macOS application bundle with the custom "
+            "Field icon, document-drop support (.wav/.tp7/.wv), and Keep-in-Dock support."
+        ),
+    )
+    p_install_app.add_argument(
+        "--dest",
+        default=None,
+        help="Target Applications directory (default: ~/Applications).",
+    )
+    p_install_app.add_argument(
+        "--system",
+        action="store_true",
+        help="Install into /Applications instead of ~/Applications.",
+    )
+    p_install_app.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove StlipSeven.app from the target directory.",
+    )
+    p_install_app.add_argument(
+        "--launch",
+        "--open",
+        dest="launch",
+        action="store_true",
+        help="Open StlipSeven.app immediately after installing.",
+    )
+
     # 6. `completions` subcommand
     p_completions = subparsers.add_parser(
         "completions",
@@ -1397,6 +1429,38 @@ def _handle_ui(args: argparse.Namespace) -> int:
     return launch_from_namespace(args)
 
 
+def _handle_install_app(args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        print("Error: `stlipseven install-app` is only supported on macOS.", file=sys.stderr)
+        return 2
+
+    from .macos_app import default_applications_dir, install_macos_app, uninstall_macos_app
+
+    dest = Path("/Applications") if getattr(args, "system", False) else (
+        Path(args.dest).expanduser() if getattr(args, "dest", None) else default_applications_dir()
+    )
+    if getattr(args, "uninstall", False):
+        removed = uninstall_macos_app(dest)
+        if removed:
+            print(f"Removed {dest / 'StlipSeven.app'}")
+        else:
+            print(f"Not found: {dest / 'StlipSeven.app'}")
+        return 0
+
+    try:
+        bundle_path = install_macos_app(dest)
+    except (OSError, FileNotFoundError) as exc:
+        print(f"Error installing StlipSeven.app: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Installed macOS app: {bundle_path}")
+    print("Tip: Launch it once and choose Dock -> Options -> Keep in Dock.")
+    if getattr(args, "launch", False):
+        open_bin = shutil.which("open") or "/usr/bin/open"
+        subprocess.run([open_bin, str(bundle_path)], check=False)
+    return 0
+
+
 def _handle_examples(args: argparse.Namespace) -> int:
     print(_format_examples(args.topic), end="")
     return 0
@@ -1452,7 +1516,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Convenience shorthand: if the first argument is not a known subcommand
     # and isn't -h/--help/-V/--version, treat it as `stlipseven convert ...`
-    known_subcommands = {"convert", "inspect", "tp7", "backup", "restore", "demo-wav", "ui", "completions", "help", "examples"}
+    known_subcommands = {
+        "convert",
+        "inspect",
+        "tp7",
+        "backup",
+        "restore",
+        "demo-wav",
+        "ui",
+        "install-app",
+        "completions",
+        "help",
+        "examples",
+    }
     if (
         raw_args
         and raw_args[0] not in known_subcommands
@@ -1481,6 +1557,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_demo_wav(args)
         if args.command == "ui":
             return _handle_ui(args)
+        if args.command == "install-app":
+            return _handle_install_app(args)
         if args.command == "completions":
             return _handle_completions(args)
         if args.command == "help":

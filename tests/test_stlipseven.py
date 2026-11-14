@@ -3093,6 +3093,39 @@ File ID: 105
             self.assertTrue(win.restore_btn.isEnabled())
             self.assertTrue(win.open_in_converter_btn.isEnabled())
 
+            # macOS native menu bar & QFileOpenEvent filter wiring
+            from PyQt6.QtCore import QEvent
+
+            from stlipseven.ui.app import _MacOSAppEventFilter
+
+            win._setup_macos_menubar(force=True)
+            mb = win.menuBar()
+            assert mb is not None
+            menu_titles = [act.text() for act in mb.actions()]
+            self.assertIn("File", menu_titles)
+            self.assertIn("View", menu_titles)
+            self.assertIn("Window", menu_titles)
+
+            ev_filter = _MacOSAppEventFilter(win)
+            drop_wav = self.tmp_dir / "dock_drop.wav"
+
+            class _FakeFileOpenEvent:
+                def type(self) -> QEvent.Type:
+                    return QEvent.Type.FileOpen
+
+                def file(self) -> str:
+                    return str(drop_wav)
+
+                def url(self) -> QUrl:
+                    return QUrl.fromLocalFile(str(drop_wav))
+
+            with mock.patch("stlipseven.ui.app.QFileOpenEvent", _FakeFileOpenEvent), mock.patch.object(
+                win, "load_wav"
+            ) as mock_load_wav, mock.patch.object(win, "_bring_to_front") as mock_front:
+                self.assertTrue(ev_filter.eventFilter(app, _FakeFileOpenEvent()))  # type: ignore[arg-type]
+                mock_front.assert_called_once()
+                mock_load_wav.assert_called_once_with(str(drop_wav))
+
             self.assertEqual(
                 app_mod.TP7ReelWidget._extract_wav_path_from_drop([QUrl.fromLocalFile(str(manifest_p))]),
                 str(fake_tp7),
@@ -3542,6 +3575,64 @@ File ID: 105
         self.assertEqual(tp7_bkp_ev["event"], "result")
         self.assertEqual(tp7_bkp_ev["data"]["backed_up"], 1)
         self.assertEqual(tp7_bkp_ev["data"]["savings_percent"], 60.0)
+
+    def test_macos_app_bundle_and_install_cli(self) -> None:
+        import os
+        import plistlib
+        import sys
+
+        from stlipseven.cli import build_parser, main as cli_main
+        from stlipseven.macos_app import (
+            APP_BUNDLE_NAME,
+            APP_NAME,
+            build_info_plist,
+            install_macos_app,
+            uninstall_macos_app,
+        )
+
+        plist_bytes = build_info_plist(version="1.2.3")
+        plist = plistlib.loads(plist_bytes)
+        self.assertEqual(plist["CFBundleExecutable"], APP_NAME)
+        self.assertEqual(plist["CFBundleIconFile"], "stlipseven.icns")
+        self.assertEqual(plist["CFBundleIdentifier"], "com.stlipseven.field")
+        self.assertEqual(plist["CFBundleShortVersionString"], "1.2.3")
+        doc_exts = {
+            ext
+            for doc in plist["CFBundleDocumentTypes"]
+            for ext in doc.get("CFBundleTypeExtensions", [])
+        }
+        self.assertTrue({"wav", "tp7", "wv"}.issubset(doc_exts))
+
+        apps_dir = self.tmp_dir / "Applications"
+        bundle = install_macos_app(apps_dir, sign=False)
+        self.assertEqual(bundle, apps_dir.resolve() / APP_BUNDLE_NAME)
+        self.assertTrue((bundle / "Contents" / "Info.plist").is_file())
+        self.assertTrue((bundle / "Contents" / "PkgInfo").is_file())
+        self.assertTrue((bundle / "Contents" / "Resources" / "stlipseven.icns").is_file())
+        launcher = bundle / "Contents" / "MacOS" / APP_NAME
+        self.assertTrue(launcher.is_file())
+        self.assertTrue(os.access(launcher, os.X_OK))
+
+        # Idempotent reinstall & uninstall
+        bundle2 = install_macos_app(apps_dir, sign=False)
+        self.assertEqual(bundle2, bundle)
+        self.assertTrue(uninstall_macos_app(apps_dir))
+        self.assertFalse(bundle.exists())
+        self.assertFalse(uninstall_macos_app(apps_dir))
+
+        # CLI `install-app` parser & handler
+        parser = build_parser()
+        parsed = parser.parse_args(["install-app", "--dest", str(apps_dir)])
+        self.assertEqual(parsed.command, "install-app")
+        self.assertEqual(parsed.dest, str(apps_dir))
+
+        if sys.platform == "darwin":
+            rc = cli_main(["install-app", "--dest", str(apps_dir)])
+            self.assertEqual(rc, 0)
+            self.assertTrue((apps_dir / APP_BUNDLE_NAME).is_dir())
+            rc_rm = cli_main(["install-app", "--dest", str(apps_dir), "--uninstall"])
+            self.assertEqual(rc_rm, 0)
+            self.assertFalse((apps_dir / APP_BUNDLE_NAME).exists())
 
 
 if __name__ == "__main__":

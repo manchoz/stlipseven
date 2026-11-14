@@ -62,6 +62,7 @@ uv run stlipseven examples
 uv run stlipseven demo-wav /tmp/demo.wav
 uv run stlipseven-ui --help
 uv run stlipseven ui
+uv run stlipseven install-app --help
 ```
 
 ### Shell Completions (bash, zsh, fish)

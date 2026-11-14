@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QEvent, QItemSelectionModel, QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtGui import QAction, QDesktopServices, QFileOpenEvent, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QLayout,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QScrollArea,
     QSlider,
     QStackedWidget,
@@ -37,6 +38,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..backup import (
     _dir_size_bytes,
     _load_manifest,
@@ -251,6 +253,8 @@ class StlipSevenFieldWindow(QMainWindow):
 
         self.setWindowTitle("StlipSeven // Field")
         self._build_ui()
+        if sys.platform == "darwin":
+            self._setup_macos_menubar()
         self.apply_theme(self._palette.name)
         self.set_compact(self._compact)
         self._set_source_mode(self._source_mode, trigger_scan=False)
@@ -2610,9 +2614,111 @@ class StlipSevenFieldWindow(QMainWindow):
             if self._is_fullscreen_or_maximized() or bool(old_state & full_or_max):
                 QTimer.singleShot(0, self._sync_window_size)
 
+    def _setup_macos_menubar(self, *, force: bool = False) -> None:
+        """Install a native macOS menu bar with File, View, and Window shortcuts."""
+        qapp = QApplication.instance()
+        if not force and isinstance(qapp, QApplication) and qapp.platformName() != "cocoa":
+            return
+        menu_bar = self.menuBar()
+        if menu_bar is None:
+            return
+        menu_bar.setNativeMenuBar(True)
+
+        file_menu = menu_bar.addMenu("File")
+        open_act = QAction("Open Recording...", self)
+        open_act.setShortcut(QKeySequence("Ctrl+O"))
+        open_act.triggered.connect(self._browse_wav_file)
+        file_menu.addAction(open_act)
+
+        scan_act = QAction("Scan TP-7 USB", self)
+        scan_act.setShortcut(QKeySequence("Ctrl+R"))
+        scan_act.triggered.connect(lambda: self.scan_tp7())
+        file_menu.addAction(scan_act)
+
+        file_menu.addSeparator()
+        close_act = QAction("Close Window", self)
+        close_act.setShortcut(QKeySequence("Ctrl+W"))
+        close_act.triggered.connect(self.close)
+        file_menu.addAction(close_act)
+
+        about_act = QAction("About StlipSeven Field", self)
+        about_act.setMenuRole(QAction.MenuRole.AboutRole)
+        about_act.triggered.connect(
+            lambda: QMessageBox.about(
+                self,
+                "About StlipSeven Field",
+                f"StlipSeven Field v{__version__}\n\n"
+                "Teenage Engineering TP-7 multitrack WAV converter for Ableton Live and Logic Pro.",
+            )
+        )
+        file_menu.addAction(about_act)
+
+        quit_act = QAction("Quit StlipSeven Field", self)
+        quit_act.setMenuRole(QAction.MenuRole.QuitRole)
+        quit_act.setShortcut(QKeySequence("Ctrl+Q"))
+        quit_act.triggered.connect(lambda: QApplication.quit())
+        file_menu.addAction(quit_act)
+
+        view_menu = menu_bar.addMenu("View")
+        compact_act = QAction("Toggle Compact / Console Layout", self)
+        compact_act.setShortcut(QKeySequence("Ctrl+1"))
+        compact_act.triggered.connect(self.toggle_compact)
+        view_menu.addAction(compact_act)
+
+        theme_act = QAction("Toggle White / Black Theme", self)
+        theme_act.setShortcut(QKeySequence("Ctrl+T"))
+        theme_act.triggered.connect(self.toggle_theme)
+        view_menu.addAction(theme_act)
+
+        ext_act = QAction("Toggle Extended TP-7 Columns", self)
+        ext_act.setShortcut(QKeySequence("Ctrl+E"))
+        ext_act.triggered.connect(lambda: self.toggle_tp7_extended_view())
+        view_menu.addAction(ext_act)
+
+        window_menu = menu_bar.addMenu("Window")
+        min_act = QAction("Minimize", self)
+        min_act.setShortcut(QKeySequence("Ctrl+M"))
+        min_act.triggered.connect(self.showMinimized)
+        window_menu.addAction(min_act)
+
+        front_act = QAction("Bring to Front", self)
+        front_act.triggered.connect(self._bring_to_front)
+        window_menu.addAction(front_act)
+
+    def _bring_to_front(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
     def closeEvent(self, event: Any) -> None:
         self._shutdown_worker()
         super().closeEvent(event)
+
+
+class _MacOSAppEventFilter(QObject):
+    """Handle macOS Dock `FileOpen` and `ApplicationActivate` events."""
+
+    def __init__(self, window: StlipSevenFieldWindow) -> None:
+        super().__init__(window)
+        self._window = window
+
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
+        if event is None:
+            return False
+        etype = event.type()
+        if etype == QEvent.Type.FileOpen and isinstance(event, QFileOpenEvent):
+            local_file = event.file() or event.url().toLocalFile()
+            if local_file:
+                self._window._bring_to_front()
+                self._window.load_wav(local_file)
+                return True
+        elif etype == QEvent.Type.ApplicationActivate:
+            if not self._window.isVisible():
+                self._window._bring_to_front()
+        return super().eventFilter(watched, event)
 
 
 def run_ui_app(
@@ -2629,6 +2735,9 @@ def run_ui_app(
     existing = QApplication.instance()
     app = existing if isinstance(existing, QApplication) else QApplication(sys.argv[:1])
     app.setApplicationName("StlipSeven Field")
+    app.setApplicationDisplayName("StlipSeven Field")
+    app.setOrganizationName("StlipSeven")
+    app.setOrganizationDomain("stlipseven.com")
     app.setStyle("Fusion")
     app.setWindowIcon(build_app_qicon(theme))
 
@@ -2642,6 +2751,8 @@ def run_ui_app(
         output_dir=output_dir,
         wav_path=wav_path,
     )
+    app_event_filter = _MacOSAppEventFilter(window)
+    app.installEventFilter(app_event_filter)
 
     interrupted = False
     prev_sigint_handler: Any = None
@@ -2679,6 +2790,7 @@ def run_ui_app(
         window.close()
     finally:
         sigint_timer.stop()
+        app.removeEventFilter(app_event_filter)
         window._shutdown_worker()
         try:
             app.aboutToQuit.disconnect(window._shutdown_worker)

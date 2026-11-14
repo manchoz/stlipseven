@@ -114,7 +114,13 @@ stlipseven ui --theme black --compact --from-tp7 --profile opxy
 
 # Pre-load a local WAV with custom threshold, DAW target, and output directory
 stlipseven-ui recording.wav -t -65 --daw ableton -o ./Projects
+
+# Install StlipSeven.app in ~/Applications for macOS Dock ("Keep in Dock") & drag-and-drop
+# (use --system for /Applications, or --uninstall to remove)
+stlipseven install-app --launch
 ```
+
+> On macOS, `stlipseven install-app` creates a signed `StlipSeven.app` bundle with the custom Field icon, native menu bar, and `.wav` / `.tp7/` / `.wv` Dock drag-and-drop support so **Options → Keep in Dock** relaunches the UI cleanly.
 
 ---
 
