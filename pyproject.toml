@@ -25,12 +25,14 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "ruff>=0.4"]
+ui = ["PyQt6>=6.6"]
 
 [dependency-groups]
 dev = ["pytest>=7.0", "ruff>=0.4"]
 
 [project.scripts]
 stlipseven = "stlipseven.cli:main"
+stlipseven-ui = "stlipseven.ui:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "stlipseven.__version__" }
@@ -38,6 +40,9 @@ version = { attr = "stlipseven.__version__" }
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["stlipseven*"]
+
+[tool.setuptools.package-data]
+"stlipseven.ui" = ["fonts/*.ttf", "fonts/*.otf", "assets/*.svg", "assets/*.icns"]
 
 [tool.ruff]
 target-version = "py310"

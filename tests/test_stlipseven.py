@@ -22,13 +22,20 @@ from stlipseven.audio import (
     extract_stereo_stems,
     generate_demo_tp7_wav,
 )
+from stlipseven.backup import (
+    BackupError,
+    backup_wav_file,
+    restore_backup,
+)
 from stlipseven.cli import main as cli_main
 from stlipseven.core import (
     NoActiveAudioTracksError,
+    analyze_tp7_wav,
     create_projects_from_tp7,
     create_projects_from_wav,
 )
 from stlipseven.models import (
+    BackupResult,
     ProjectConfig,
     TP7DeviceFile,
     sanitize_path_component,
@@ -36,11 +43,13 @@ from stlipseven.models import (
 )
 from stlipseven.mtp import (
     TP7MtpError,
+    backup_tp7_recordings,
     download_tp7_wav,
     list_tp7_wav_files,
     parse_mtp_files_output,
     parse_mtp_folders_output,
     select_tp7_file,
+    select_tp7_files,
 )
 
 
@@ -864,6 +873,45 @@ File ID: 105
         self.assertIn("SynthLead", eff_names)
         self.assertIn('TrackName="SynthLead"', ctrl_res.logic_opentl_path.read_text(encoding="utf-8"))
 
+        # .tp7/ manifest.json path traversal is blocked for flac_filename and sanitized for source_filename
+        from stlipseven.backup import BackupError
+
+        trav_bkp = self.tmp_dir / "bkp_parent" / "trav.tp7"
+        trav_bkp.mkdir(parents=True)
+        outside_stem = self.tmp_dir / "secret.flac"
+        outside_stem.write_bytes(b"fLaC")
+        bad_manifest = {
+            "format_version": 1,
+            "backup_format": "flac",
+            "source_filename": "../../evil_out.wav",
+            "sample_rate": 48000,
+            "bit_depth": 24,
+            "sample_format": "pcm",
+            "num_channels": 2,
+            "num_frames": 480,
+            "stereo_pairs": [
+                {
+                    "pair_index": 1,
+                    "left_channel": 1,
+                    "right_channel": 2,
+                    "name": "Track 1",
+                    "has_audio": True,
+                    "is_digital_zero": False,
+                    "flac_filename": "../../secret.flac",
+                }
+            ],
+        }
+        (trav_bkp / "manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+        with self.assertRaises(BackupError):
+            restore_backup(trav_bkp)
+
+        bad_manifest["stereo_pairs"][0]["flac_filename"] = None  # type: ignore[index]
+        bad_manifest["stereo_pairs"][0]["has_audio"] = False  # type: ignore[index]
+        (trav_bkp / "manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+        safe_restored = restore_backup(trav_bkp)
+        self.assertEqual(safe_restored.restored_wav_path.parent, trav_bkp.parent.resolve())
+        self.assertEqual(safe_restored.restored_wav_path.name, "evil_out.wav")
+
         # list_tp7_wav_files must retry once if macOS ptpcamerad was holding the USB lock
         from stlipseven.models import TP7UsbDevice
         mtp_list_calls = 0
@@ -1365,6 +1413,2133 @@ File ID: 105
             with self.assertRaises(SystemExit) as cm:
                 cli_main(["examples", "unknown-topic"])
         self.assertEqual(cm.exception.code, 2)
+
+    def test_create_projects_from_wav_on_progress_monotonic(self) -> None:
+        """create_projects_from_wav emits monotonic [0.0..1.0] progress reaching 1.0 for all DAW targets."""
+        wav_path = generate_demo_tp7_wav(
+            self.tmp_dir / "progress_demo.wav",
+            duration_seconds=1.0,
+            sample_rate=48000,
+            bit_depth=24,
+            active_pairs=(1, 3),
+        )
+        for daw in ("both", "ableton", "logic"):
+            stages: list[str] = []
+            progress: list[float] = []
+            cfg = ProjectConfig(
+                source_wav=wav_path,
+                output_dir=self.tmp_dir / f"progress_{daw}",
+                daw=daw,
+            )
+            create_projects_from_wav(cfg, on_stage=stages.append, on_progress=progress.append)
+
+            self.assertGreaterEqual(len(progress), 3)
+            self.assertTrue(all(0.0 <= p <= 1.0 for p in progress))
+            for prev, curr in zip(progress, progress[1:]):
+                self.assertGreaterEqual(curr, prev)
+            self.assertEqual(progress[-1], 1.0)
+            self.assertTrue(any(0.0 < p <= 0.45 for p in progress))
+            self.assertTrue(any(0.45 <= p <= 0.85 for p in progress))
+            if daw == "both":
+                self.assertIn(0.92, progress)
+            self.assertTrue(any("Analyzing" in s for s in stages))
+            self.assertTrue(any("Extracting" in s for s in stages))
+
+    def test_ui_contract_roundtrips_and_validation(self) -> None:
+        """All stlipseven.ui.contract dataclasses serialize to JSON and round-trip via from_dict."""
+        from stlipseven.ui.contract import (
+            UICommand,
+            UIErrorEvent,
+            UIProgressEvent,
+            UIResultEvent,
+            UIStageEvent,
+            UIStateSnapshot,
+        )
+
+        cmd = UICommand(
+            operation="convert_wav",
+            params={"wav_path": "/tmp/jam.wav", "daw": "both", "threshold_db": -68.0},
+            request_id="req-1",
+        )
+        self.assertEqual(UICommand.from_dict(json.loads(cmd.to_json())), cmd)
+
+        stage_ev = UIStageEvent(
+            operation="convert_wav",
+            stage="extract",
+            message="Extracting stems",
+            request_id="req-2",
+        )
+        stage_dict = json.loads(stage_ev.to_json())
+        self.assertEqual(stage_dict["event"], "stage")
+        self.assertEqual(UIStageEvent.from_dict(stage_dict), stage_ev)
+
+        prog_ev = UIProgressEvent(
+            operation="tp7_pull",
+            stage="download",
+            fraction=0.5,
+            overall_fraction=0.2,
+            bytes_done=512,
+            bytes_total=1024,
+            request_id="req-3",
+        )
+        prog_dict = json.loads(prog_ev.to_json())
+        self.assertEqual(prog_dict["event"], "progress")
+        self.assertEqual(UIProgressEvent.from_dict(prog_dict), prog_ev)
+
+        res_ev = UIResultEvent(
+            operation="inspect_wav",
+            data={"active_pair_count": 2, "resolved_bpm": 120.0},
+            request_id="req-4",
+        )
+        res_dict = json.loads(res_ev.to_json())
+        self.assertEqual(res_dict["event"], "result")
+        self.assertEqual(UIResultEvent.from_dict(res_dict), res_ev)
+
+        err_ev = UIErrorEvent(
+            operation="convert_wav",
+            code="FILE_NOT_FOUND",
+            message="Missing WAV",
+            request_id="req-5",
+        )
+        err_dict = json.loads(err_ev.to_json())
+        self.assertEqual(err_dict["event"], "error")
+        self.assertEqual(UIErrorEvent.from_dict(err_dict), err_ev)
+
+        default_snap = UIStateSnapshot()
+        self.assertTrue(default_snap.align_grid)
+        self.assertEqual(UIStateSnapshot.from_dict(json.loads(default_snap.to_json())), default_snap)
+
+        populated_snap = UIStateSnapshot(
+            source_mode="tp7",
+            theme_mode="black",
+            layout_mode="compact",
+            wav_path="/tmp/session.wav",
+            threshold_db=-64.5,
+            profile="opxy",
+            tempo_track=3,
+            track_names={1: "OP-XY", 3: "Drums"},
+            bpm_override=126.0,
+            key_override="C#m",
+            daw="logic",
+            align_grid=True,
+            warp_clips=True,
+            include_silent=True,
+            open_after=False,
+            output_dir="/tmp/out",
+            project_name="Session",
+            analysis={"sample_rate": 48000},
+            last_result={"project_name": "Session"},
+            tp7_status={"connected": True},
+            tp7_files=[{"file_id": 10, "filename": "take.wav"}],
+        )
+        round_tripped_snap = UIStateSnapshot.from_dict(json.loads(populated_snap.to_json()))
+        self.assertEqual(round_tripped_snap, populated_snap)
+        self.assertEqual(round_tripped_snap.track_names, {1: "OP-XY", 3: "Drums"})
+
+        backup_snap = UIStateSnapshot(source_mode="backup")
+        self.assertEqual(UIStateSnapshot.from_dict(json.loads(backup_snap.to_json())), backup_snap)
+
+        with self.assertRaises(ValueError):
+            UICommand.from_dict({"operation": "unknown_op"})
+        with self.assertRaises(ValueError):
+            UIStageEvent.from_dict({"event": "progress", "operation": "inspect_wav", "stage": "analyze", "message": "x"})
+        with self.assertRaises(ValueError):
+            UIProgressEvent.from_dict(
+                {"operation": "inspect_wav", "stage": "analyze", "fraction": float("nan"), "overall_fraction": 0.5}
+            )
+        with self.assertRaises(ValueError):
+            UIStateSnapshot.from_dict({"theme_mode": "neon"})
+
+    def test_ui_controller_inspect_reapply_convert_errors_and_tp7_status(self) -> None:
+        """UIController handles inspect_wav, zero-I/O reapply_analysis, convert_wav, error codes, and passive tp7_status."""
+        from stlipseven.models import TP7UsbDevice
+        from stlipseven.ui.controller import UIController
+
+        wav_path = generate_demo_tp7_wav(
+            self.tmp_dir / "ctrl_demo.wav",
+            duration_seconds=1.5,
+            sample_rate=48000,
+            bit_depth=24,
+            active_pairs=(1, 3),
+            noise_floor_pairs=(2,),
+        )
+        ctrl = UIController()
+
+        # 1. inspect_wav returns WavAnalysis dict + emits stage/progress/result events
+        inspect_events: list[dict[str, object]] = []
+        insp_res = ctrl.dispatch(
+            {
+                "operation": "inspect_wav",
+                "params": {"wav_path": str(wav_path), "threshold_db": -70.0},
+                "request_id": "insp-1",
+            },
+            on_event=inspect_events.append,
+        )
+        self.assertEqual(insp_res["event"], "result")
+        self.assertEqual(insp_res["request_id"], "insp-1")
+        insp_data = insp_res["data"]
+        self.assertEqual(insp_data["sample_rate"], 48000)
+        self.assertEqual(insp_data["num_channels"], 12)
+        self.assertEqual(insp_data["active_pair_count"], 2)
+        self.assertEqual(insp_data["total_pair_count"], 6)
+        self.assertIn("resolved_bpm", insp_data)
+        self.assertIn("resolved_key", insp_data)
+        self.assertEqual([e["event"] for e in inspect_events].count("result"), 1)
+        self.assertIn("stage", [e["event"] for e in inspect_events])
+        self.assertIn("progress", [e["event"] for e in inspect_events])
+        self.assertEqual(inspect_events[-1]["event"], "result")
+
+        # 2. Zero-disk-I/O reapply_analysis (threshold, opxy profile, custom track_names, bpm/key overrides)
+        assert ctrl.cached_analysis is not None
+        unchanged_tempo_track = ctrl.cached_analysis.tempo_pair_index
+        with (
+            mock.patch("stlipseven.ui.controller.analyze_tp7_wav") as mock_ctrl_analyze,
+            mock.patch("stlipseven.core.analyze_tp7_wav") as mock_core_analyze,
+        ):
+            reapplied = ctrl.reapply_analysis(
+                threshold_db=-95.0,
+                profile="opxy",
+                track_names={3: "TX-6 Drums"},
+                bpm=132.0,
+                key="C#m",
+                tempo_track=unchanged_tempo_track,
+            )
+            mock_ctrl_analyze.assert_not_called()
+            mock_core_analyze.assert_not_called()
+
+        self.assertEqual(reapplied["active_pair_count"], 3)
+        self.assertEqual(reapplied["stereo_pairs"][0]["name"], "OP-XY Submix (Drums/Bass/Keys)")
+        self.assertEqual(reapplied["stereo_pairs"][2]["name"], "TX-6 Drums")
+        self.assertEqual(reapplied["resolved_bpm"], 132.0)
+        self.assertEqual(reapplied["resolved_key"], "C# minor")
+
+        with (
+            mock.patch("stlipseven.ui.controller.analyze_tp7_wav") as mock_ctrl_analyze,
+            mock.patch("stlipseven.core.analyze_tp7_wav") as mock_core_analyze,
+        ):
+            reapplied_cmd = ctrl.dispatch(
+                {
+                    "operation": "reapply_analysis",
+                    "params": {
+                        "threshold_db": -5.0,
+                        "profile": "opxy",
+                        "track_names": {1: "Custom OP-XY", 3: "Drums"},
+                    },
+                    "request_id": "re-1",
+                }
+            )
+            mock_ctrl_analyze.assert_not_called()
+            mock_core_analyze.assert_not_called()
+
+        self.assertEqual(reapplied_cmd["event"], "result")
+        self.assertEqual(reapplied_cmd["data"]["active_pair_count"], 0)
+        self.assertEqual(reapplied_cmd["data"]["stereo_pairs"][0]["name"], "Custom OP-XY")
+
+        # 3. convert_wav stage/progress events and result schema
+        conv_events: list[dict[str, object]] = []
+        conv_res = ctrl.dispatch(
+            {
+                "operation": "convert_wav",
+                "params": {
+                    "wav_path": str(wav_path),
+                    "output_dir": str(self.tmp_dir / "ctrl_out"),
+                    "daw": "both",
+                    "threshold_db": -70.0,
+                    "bpm": 124.0,
+                    "key": "Am",
+                },
+                "request_id": "conv-1",
+            },
+            on_event=conv_events.append,
+        )
+        self.assertEqual(conv_res["event"], "result")
+        conv_data = conv_res["data"]
+        self.assertEqual(conv_data["project_name"], "ctrl_demo")
+        self.assertEqual(conv_data["resolved_bpm"], 124.0)
+        self.assertEqual(conv_data["resolved_key"], "A minor")
+        self.assertEqual(len(conv_data["extracted_stems"]), 2)
+        self.assertTrue(Path(conv_data["ableton_als_path"]).is_file())
+        self.assertTrue(Path(conv_data["logic_bundle_path"]).is_dir())
+
+        stage_keys = [e["stage"] for e in conv_events if e["event"] == "stage"]
+        for expected_stage in ("analyze", "extract", "ableton", "logic", "done"):
+            self.assertIn(expected_stage, stage_keys)
+        overall_fracs = [float(e["overall_fraction"]) for e in conv_events if e["event"] == "progress"]  # type: ignore[arg-type]
+        self.assertTrue(overall_fracs)
+        for prev, curr in zip(overall_fracs, overall_fracs[1:]):
+            self.assertGreaterEqual(curr, prev)
+        self.assertEqual(overall_fracs[-1], 1.0)
+
+        # 4. Error event codes: NO_ACTIVE_AUDIO_TRACKS, FILE_NOT_FOUND, INVALID_ARGUMENT, MTP_ERROR
+        silent_wav = generate_demo_tp7_wav(
+            self.tmp_dir / "ctrl_silent.wav",
+            duration_seconds=0.5,
+            active_pairs=(),
+            noise_floor_pairs=(1,),
+        )
+        err_no_audio = ctrl.dispatch(
+            {
+                "operation": "convert_wav",
+                "params": {
+                    "wav_path": str(silent_wav),
+                    "output_dir": str(self.tmp_dir / "ctrl_silent_out"),
+                    "threshold_db": -70.0,
+                },
+            }
+        )
+        self.assertEqual(err_no_audio["event"], "error")
+        self.assertEqual(err_no_audio["code"], "NO_ACTIVE_AUDIO_TRACKS")
+
+        err_missing = ctrl.dispatch(
+            {
+                "operation": "inspect_wav",
+                "params": {"wav_path": str(self.tmp_dir / "does_not_exist.wav")},
+            }
+        )
+        self.assertEqual(err_missing["event"], "error")
+        self.assertEqual(err_missing["code"], "FILE_NOT_FOUND")
+
+        fresh_ctrl = UIController()
+        for bad_cmd in (
+            {"operation": "nonexistent_op"},
+            {"operation": "inspect_wav", "params": {}},
+            {"operation": "reapply_analysis", "params": {}},
+            {"operation": "convert_wav", "params": {"wav_path": str(wav_path), "bpm": -10}},
+            {"operation": "convert_wav", "params": {"wav_path": str(wav_path), "daw": "cubase"}},
+        ):
+            err_bad = fresh_ctrl.dispatch(bad_cmd)
+            self.assertEqual(err_bad["event"], "error")
+            self.assertEqual(err_bad["code"], "INVALID_ARGUMENT")
+
+        with mock.patch("stlipseven.ui.controller.list_tp7_wav_files", side_effect=TP7MtpError("USB locked")):
+            err_mtp = ctrl.dispatch({"operation": "tp7_list"})
+        self.assertEqual(err_mtp["event"], "error")
+        self.assertEqual(err_mtp["code"], "MTP_ERROR")
+
+        # 5. Passive tp7_status distinguishes active Audio/MIDI, powered-off/standby, MTP, and disconnected
+        midi_events: list[dict[str, object]] = []
+        with (
+            mock.patch(
+                "stlipseven.ui.controller.detect_te_usb_devices",
+                return_value=[TP7UsbDevice(0x2367, 0x8019, "TP-7")],
+            ),
+            mock.patch("stlipseven.ui.controller.is_libmtp_available", return_value=True),
+            mock.patch(
+                "stlipseven.ui.controller.query_tp7_midi_greet",
+                return_value={"product": "TP-7", "sw_version": "1.2.3"},
+            ) as greet_mock,
+            mock.patch("stlipseven.ui.controller.switch_tp7_to_mtp_via_midi") as switch_mock,
+        ):
+            status_midi = ctrl.dispatch({"operation": "tp7_status"}, on_event=midi_events.append)
+        self.assertEqual(status_midi["event"], "result")
+        self.assertTrue(status_midi["data"]["connected"])
+        self.assertFalse(status_midi["data"]["mtp_ready"])
+        self.assertFalse(status_midi["data"]["powered_off"])
+        self.assertTrue(status_midi["data"]["libmtp_installed"])
+        self.assertEqual(status_midi["data"]["midi_greet"]["sw_version"], "1.2.3")
+        greet_mock.assert_called_once()
+        switch_mock.assert_not_called()
+
+        off_events: list[dict[str, object]] = []
+        with (
+            mock.patch(
+                "stlipseven.ui.controller.detect_te_usb_devices",
+                return_value=[TP7UsbDevice(0x2367, 0x0019, "TP-7")],
+            ),
+            mock.patch("stlipseven.ui.controller.is_libmtp_available", return_value=True),
+            mock.patch("stlipseven.ui.controller.query_tp7_midi_greet", return_value=None) as greet_off_mock,
+            mock.patch("stlipseven.ui.controller.switch_tp7_to_mtp_via_midi") as switch_off_mock,
+        ):
+            status_off = ctrl.dispatch({"operation": "tp7_status"}, on_event=off_events.append)
+        self.assertEqual(status_off["event"], "result")
+        self.assertTrue(status_off["data"]["connected"])
+        self.assertFalse(status_off["data"]["mtp_ready"])
+        self.assertTrue(status_off["data"]["powered_off"])
+        greet_off_mock.assert_called_once()
+        switch_off_mock.assert_not_called()
+        off_done_msgs = [
+            str(e["message"]).lower()
+            for e in off_events
+            if e["event"] == "stage" and e["stage"] == "done"
+        ]
+        self.assertTrue(any("powered off" in m and "standby" in m for m in off_done_msgs))
+
+        with (
+            mock.patch(
+                "stlipseven.ui.controller.detect_te_usb_devices",
+                return_value=[TP7UsbDevice(0x2367, 0x0019, "TP-7 MTP Device")],
+            ),
+            mock.patch("stlipseven.ui.controller.is_libmtp_available", return_value=True),
+            mock.patch("stlipseven.ui.controller.query_tp7_midi_greet") as greet_mtp_mock,
+            mock.patch("stlipseven.ui.controller.switch_tp7_to_mtp_via_midi") as switch_mtp_mock,
+        ):
+            status_mtp = ctrl.dispatch({"operation": "tp7_status"})
+        self.assertEqual(status_mtp["event"], "result")
+        self.assertTrue(status_mtp["data"]["connected"])
+        self.assertTrue(status_mtp["data"]["mtp_ready"])
+        self.assertFalse(status_mtp["data"]["powered_off"])
+        greet_mtp_mock.assert_not_called()
+        switch_mtp_mock.assert_not_called()
+
+        with (
+            mock.patch("stlipseven.ui.controller.detect_te_usb_devices", return_value=[]),
+            mock.patch("stlipseven.ui.controller.is_libmtp_available", return_value=True),
+        ):
+            status_disc = ctrl.dispatch({"operation": "tp7_status"})
+        self.assertEqual(status_disc["event"], "result")
+        self.assertFalse(status_disc["data"]["connected"])
+        self.assertFalse(status_disc["data"]["mtp_ready"])
+        self.assertFalse(status_disc["data"]["powered_off"])
+
+    def test_ui_theme_pure_python_without_pyqt6(self) -> None:
+        """stlipseven.ui.theme and icons import cleanly without PyQt6 and expose valid palettes, SVG, and QSS."""
+        import builtins
+        import importlib
+        import sys
+        import xml.etree.ElementTree as ET
+        from dataclasses import FrozenInstanceError
+
+        orig_import = builtins.__import__
+
+        def _block_pyqt6(name: str, globals=None, locals=None, fromlist=(), level=0):  # type: ignore[no-untyped-def]
+            if name == "PyQt6" or name.startswith("PyQt6."):
+                raise ImportError("PyQt6 intentionally blocked in test")
+            return orig_import(name, globals, locals, fromlist, level)
+
+        saved_theme_mod = sys.modules.pop("stlipseven.ui.theme", None)
+        saved_icons_mod = sys.modules.pop("stlipseven.ui.icons", None)
+        saved_pyqt_mods = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "PyQt6" or k.startswith("PyQt6.")}
+        try:
+            with mock.patch("builtins.__import__", side_effect=_block_pyqt6):
+                theme = importlib.import_module("stlipseven.ui.theme")
+                icons = importlib.import_module("stlipseven.ui.icons")
+            self.assertNotIn("PyQt6", sys.modules)
+
+            self.assertEqual(theme.CONSOLE_WINDOW_SIZE, (1120, 650))
+            self.assertEqual(theme.COMPACT_WINDOW_SIZE, (500, 780))
+            self.assertEqual(theme.FIELD_WHITE.name, "white")
+            self.assertEqual(theme.FIELD_WHITE.chassis, "#E6E6E3")
+            self.assertEqual(theme.FIELD_WHITE.orange, "#FF3B00")
+            self.assertEqual(theme.FIELD_BLACK.name, "black")
+            self.assertEqual(theme.FIELD_BLACK.chassis, "#121214")
+            self.assertEqual(theme.FIELD_BLACK.orange, "#FF4500")
+
+            with self.assertRaises(FrozenInstanceError):
+                theme.FIELD_WHITE.chassis = "#000000"  # type: ignore[misc]
+
+            self.assertEqual(theme.get_palette("white"), theme.FIELD_WHITE)
+            self.assertEqual(theme.get_palette("FIELD_WHITE"), theme.FIELD_WHITE)
+            self.assertEqual(theme.get_palette("black"), theme.FIELD_BLACK)
+            self.assertEqual(theme.get_palette("field-black"), theme.FIELD_BLACK)
+            with self.assertRaises(ValueError):
+                theme.get_palette("neon")
+
+            self.assertEqual(theme.db_to_meter_fraction(None), 0.0)
+            self.assertEqual(theme.db_to_meter_fraction(float("-inf")), 0.0)
+            self.assertEqual(theme.db_to_meter_fraction(float("nan")), 0.0)
+            self.assertEqual(theme.db_to_meter_fraction(-90.0), 0.0)
+            self.assertEqual(theme.db_to_meter_fraction(-120.0), 0.0)
+            self.assertAlmostEqual(theme.db_to_meter_fraction(-45.0), 0.5)
+            self.assertEqual(theme.db_to_meter_fraction(0.0), 1.0)
+            self.assertEqual(theme.db_to_meter_fraction(3.0), 1.0)
+            self.assertAlmostEqual(theme.db_to_meter_fraction(-30.0, floor_db=-60.0), 0.5)
+
+            self.assertNotIn("SF Mono", theme.MONO_FONT_STACK)
+            self.assertIn("Menlo", theme.MONO_FONT_STACK)
+            self.assertIn(("SF Mono", "SF"), theme.FIELD_FONT_CANDIDATES)
+            self.assertIn(("Source Code Pro", "SCP"), theme.FIELD_FONT_CANDIDATES)
+            self.assertIn(("Menlo", "MENLO"), theme.FIELD_FONT_CANDIDATES)
+            self.assertNotIn(("Andale Mono", "ANDALE"), theme.FIELD_FONT_CANDIDATES)
+            self.assertNotIn(("Courier New", "COUR"), theme.FIELD_FONT_CANDIDATES)
+            self.assertEqual(theme.build_font_stack(), theme.MONO_FONT_STACK)
+            scp_stack = theme.build_font_stack("Source Code Pro")
+            self.assertLess(scp_stack.index("Source Code Pro"), scp_stack.index("Menlo"))
+            self.assertEqual(theme.build_font_stack("Menlo").lower().count('"menlo"'), 1)
+
+            for pal in (theme.FIELD_WHITE, theme.FIELD_BLACK):
+                qss = theme.build_stylesheet(pal)
+                self.assertIn(pal.chassis, qss)
+                self.assertIn(pal.orange, qss)
+                self.assertIn(pal.blue, qss)
+                self.assertIn("Menlo", qss)
+                self.assertNotIn("SF Mono", qss)
+
+                qss_scp = theme.build_stylesheet(pal, font_family="Source Code Pro")
+                font_lines = [line for line in qss_scp.splitlines() if "font-family:" in line]
+                self.assertGreater(len(font_lines), 0)
+                for font_line in font_lines:
+                    self.assertIn("Source Code Pro", font_line)
+                    self.assertIn("Menlo", font_line)
+                    self.assertLess(font_line.index("Source Code Pro"), font_line.index("Menlo"))
+
+            self.assertEqual(icons.DEFAULT_ICON_CONCEPT, "reel_rocker_split")
+            self.assertEqual(
+                icons.ICON_CONCEPTS,
+                ("reel_rocker_split", "tp7_chassis", "reel_s7_hybrid", "tp7_blueprint"),
+            )
+            for concept in icons.ICON_CONCEPTS:
+                for theme_name in ("white", "black"):
+                    icon_svg = icons.build_app_icon_svg(theme=theme_name, concept=concept)
+                    logo_svg = icons.build_logo_svg(theme=theme_name, concept=concept)
+                    icon_root = ET.fromstring(icon_svg)
+                    logo_root = ET.fromstring(logo_svg)
+                    self.assertTrue(icon_root.tag.endswith("svg"))
+                    self.assertTrue(logo_root.tag.endswith("svg"))
+                    self.assertIn("stlipseven", logo_svg.lower())
+            with self.assertRaises(ValueError):
+                icons.build_app_icon_svg(concept="unknown")
+        finally:
+            if saved_icons_mod is not None:
+                sys.modules["stlipseven.ui.icons"] = saved_icons_mod
+            if saved_theme_mod is not None:
+                sys.modules["stlipseven.ui.theme"] = saved_theme_mod
+            sys.modules.update(saved_pyqt_mods)
+
+    def test_ui_cli_packaging_completions_and_frontend_ast(self) -> None:
+        """Verify UI CLI entry points, completions, missing-PyQt6 exit code 2, pyproject metadata, and UI AST."""
+        import ast
+        import builtins
+        import contextlib
+        import io
+        import sys
+        import types
+
+        import stlipseven.ui as ui_pkg
+
+        # 1. `stlipseven ui --help` and `stlipseven.ui.main(["--help"])`
+        ui_help_buf = io.StringIO()
+        with contextlib.redirect_stdout(ui_help_buf), self.assertRaises(SystemExit) as cm_cli:
+            cli_main(["ui", "--help"])
+        self.assertEqual(cm_cli.exception.code, 0)
+        self.assertIn("usage: stlipseven ui", ui_help_buf.getvalue())
+        for flag in ("--theme", "--compact", "--from-tp7", "--profile", "--threshold-db", "--daw", "--output-dir"):
+            self.assertIn(flag, ui_help_buf.getvalue())
+
+        pkg_help_buf = io.StringIO()
+        with contextlib.redirect_stdout(pkg_help_buf), self.assertRaises(SystemExit) as cm_pkg:
+            ui_pkg.main(["--help"])
+        self.assertEqual(cm_pkg.exception.code, 0)
+        self.assertIn("usage: stlipseven-ui", pkg_help_buf.getvalue())
+        for flag in ("--theme", "--compact", "--from-tp7", "--profile", "--threshold-db", "--daw", "--output-dir"):
+            self.assertIn(flag, pkg_help_buf.getvalue())
+
+        # 2. `stlipseven examples ui` & `stlipseven help ui`
+        ex_buf = io.StringIO()
+        with contextlib.redirect_stdout(ex_buf):
+            self.assertEqual(cli_main(["examples", "ui"]), 0)
+        self.assertIn("stlipseven ui", ex_buf.getvalue())
+        self.assertIn("stlipseven-ui", ex_buf.getvalue())
+
+        help_buf = io.StringIO()
+        with contextlib.redirect_stdout(help_buf):
+            self.assertEqual(cli_main(["help", "ui"]), 0)
+        self.assertIn("usage: stlipseven ui", help_buf.getvalue())
+
+        # 3. `stlipseven completions bash|zsh|fish` include `ui` and its flags
+        for shell in ("bash", "zsh", "fish"):
+            comp_buf = io.StringIO()
+            with contextlib.redirect_stdout(comp_buf):
+                self.assertEqual(cli_main(["completions", shell]), 0)
+            script = comp_buf.getvalue()
+            self.assertIn("ui", script)
+            if shell == "fish":
+                for fish_flag in ("-l theme", "-l compact", "-l from-tp7", "-l profile", "-l threshold-db", "-l daw", "-l output-dir"):
+                    self.assertIn(fish_flag, script)
+            else:
+                for flag in ("--theme", "--compact", "--from-tp7", "--profile", "--threshold-db", "--daw", "--output-dir"):
+                    self.assertIn(flag, script)
+
+        # 4. Missing PyQt6 / .app ImportError returns exit code 2 with `stlipseven[ui]` install hint on stderr
+        orig_import = builtins.__import__
+
+        def _fail_pyqt6_import(name: str, globals=None, locals=None, fromlist=(), level=0):  # type: ignore[no-untyped-def]
+            if name == "PyQt6" or name.startswith("PyQt6."):
+                raise ImportError("No module named 'PyQt6'", name="PyQt6")
+            return orig_import(name, globals, locals, fromlist, level)
+
+        saved_app_mod = sys.modules.pop("stlipseven.ui.app", None)
+        saved_pyqt_mods = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "PyQt6" or k.startswith("PyQt6.")}
+        try:
+            for argv, caller in ((["ui"], cli_main), ([], ui_pkg.main)):
+                err_buf = io.StringIO()
+                with (
+                    mock.patch("builtins.__import__", side_effect=_fail_pyqt6_import),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = caller(argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("stlipseven[ui]", err_buf.getvalue())
+                self.assertIn("PyQt6", err_buf.getvalue())
+        finally:
+            if saved_app_mod is not None:
+                sys.modules["stlipseven.ui.app"] = saved_app_mod
+            sys.modules.update(saved_pyqt_mods)
+
+        # 5. Argument forwarding to run_ui_app when stlipseven.ui.app is available
+        captured_calls: list[dict[str, object]] = []
+        fake_app_mod = types.ModuleType("stlipseven.ui.app")
+
+        def _fake_run_ui_app(**kwargs: object) -> int:
+            captured_calls.append(kwargs)
+            return 0
+
+        fake_app_mod.run_ui_app = _fake_run_ui_app  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"stlipseven.ui.app": fake_app_mod}):
+            rc_fwd = cli_main(
+                [
+                    "ui",
+                    "session.wav",
+                    "--theme",
+                    "black",
+                    "--compact",
+                    "--from-tp7",
+                    "--profile",
+                    "opxy",
+                    "-t",
+                    "-65.0",
+                    "-d",
+                    "logic",
+                    "-o",
+                    "/tmp/ui_out",
+                ]
+            )
+        self.assertEqual(rc_fwd, 0)
+        self.assertEqual(
+            captured_calls,
+            [
+                {
+                    "wav_path": "session.wav",
+                    "theme": "black",
+                    "compact": True,
+                    "from_tp7": True,
+                    "profile": "opxy",
+                    "threshold_db": -65.0,
+                    "daw": "logic",
+                    "output_dir": "/tmp/ui_out",
+                }
+            ],
+        )
+
+        # 6. Verify pyproject.toml optional UI extras, package-data, bundled fonts, and UI module ASTs
+        import stlipseven.ui.theme as theme_mod
+
+        self.assertNotIn("SF Mono", theme_mod.MONO_FONT_STACK)
+        self.assertIn("Menlo", theme_mod.MONO_FONT_STACK)
+
+        repo_root = Path(__file__).resolve().parent.parent
+        pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("dependencies = []", pyproject_text)
+        self.assertIn('ui = ["PyQt6>=6.6"]', pyproject_text)
+        self.assertIn('stlipseven-ui = "stlipseven.ui:main"', pyproject_text)
+        self.assertIn("[tool.setuptools.package-data]", pyproject_text)
+        self.assertIn('"fonts/*.ttf"', pyproject_text)
+        self.assertIn('"assets/*.svg"', pyproject_text)
+        self.assertIn('"assets/*.icns"', pyproject_text)
+
+        assets_dir = repo_root / "stlipseven" / "ui" / "assets"
+        import xml.etree.ElementTree as ET
+
+        for svg_name in ("icon-white.svg", "icon-black.svg", "logo-white.svg", "logo-black.svg"):
+            svg_path = assets_dir / svg_name
+            self.assertTrue(svg_path.is_file(), f"Missing bundled SVG asset: {svg_path}")
+            svg_text = svg_path.read_text(encoding="utf-8")
+            self.assertTrue(ET.fromstring(svg_text).tag.endswith("svg"))
+        icns_path = assets_dir / "stlipseven.icns"
+        self.assertTrue(icns_path.is_file(), f"Missing macOS .icns asset: {icns_path}")
+        icns_bytes = icns_path.read_bytes()
+        self.assertGreater(len(icns_bytes), 1024)
+        self.assertEqual(icns_bytes[:4], b"icns")
+
+        fonts_dir = repo_root / "stlipseven" / "ui" / "fonts"
+        for ttf_name in ("SourceCodePro-Regular.ttf", "SourceCodePro-Bold.ttf"):
+            ttf_path = fonts_dir / ttf_name
+            self.assertTrue(ttf_path.is_file(), f"Missing bundled font: {ttf_path}")
+            ttf_bytes = ttf_path.read_bytes()
+            self.assertGreater(len(ttf_bytes), 0)
+            self.assertEqual(ttf_bytes[:4], b"\x00\x01\x00\x00")
+
+        for ui_file in sorted((repo_root / "stlipseven" / "ui").glob("*.py")):
+            source_text = ui_file.read_text(encoding="utf-8")
+            tree = ast.parse(source_text, filename=str(ui_file))
+            if ui_file.name == "widgets.py":
+                active_font_node = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.AnnAssign)
+                        and isinstance(node.target, ast.Name)
+                        and node.target.id == "_ACTIVE_MONO_FAMILY"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(active_font_node)
+                assert active_font_node is not None
+                self.assertEqual(ast.literal_eval(active_font_node.value), "Menlo")
+
+                ensure_fonts_fn = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "ensure_field_fonts_loaded"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(ensure_fonts_fn)
+
+                oled_cls = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.ClassDef) and node.name == "OLEDStatusWidget"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(oled_cls)
+                assert oled_cls is not None
+                self.assertTrue(
+                    any(isinstance(n, ast.FunctionDef) and n.name == "set_indeterminate" for n in oled_cls.body)
+                )
+
+                strip_cls = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.ClassDef) and node.name == "TX6StereoMeterStrip"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(strip_cls)
+                assert strip_cls is not None
+                self.assertTrue(
+                    any(isinstance(n, ast.FunctionDef) and n.name == "refresh_fonts" for n in strip_cls.body)
+                )
+
+                collapse_fn = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "_collapse_single_line"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(collapse_fn)
+                assert collapse_fn is not None
+                ns_w: dict[str, object] = {}
+                exec(compile(ast.Module(body=[collapse_fn], type_ignores=[]), str(ui_file), "exec"), ns_w)
+                collapse_impl = ns_w["_collapse_single_line"]
+                self.assertEqual(collapse_impl("Line 1\n  Line 2\tLine 3"), "Line 1 Line 2 Line 3")  # type: ignore[operator]
+                self.assertIn("setCursorPosition(0)", source_text)
+            elif ui_file.name == "app.py":
+                run_fn = next(
+                    (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_ui_app"),
+                    None,
+                )
+                self.assertIsNotNone(run_fn)
+                assert run_fn is not None
+                arg_names = [a.arg for a in run_fn.args.args]
+                self.assertEqual(
+                    arg_names,
+                    ["wav_path", "theme", "compact", "from_tp7", "profile", "threshold_db", "daw", "output_dir"],
+                )
+
+                stem_fn = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "_format_tp7_recording_stem"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(stem_fn)
+                assert stem_fn is not None
+                ns_stem: dict[str, object] = {}
+                exec(compile(ast.Module(body=[stem_fn], type_ignores=[]), str(ui_file), "exec"), ns_stem)
+                stem_impl = ns_stem["_format_tp7_recording_stem"]
+                self.assertEqual(
+                    stem_impl("recordings/2026-01-29_232837_TP7.wav"),  # type: ignore[operator]
+                    ("recordings", "2026-01-29_232837_TP7"),
+                )
+                self.assertEqual(
+                    stem_impl("/memo/2026-01-29_232837_001.WAV"),  # type: ignore[operator]
+                    ("memo", "2026-01-29_232837_001"),
+                )
+                self.assertEqual(
+                    stem_impl("clip.wav", folder_path="/memo/"),  # type: ignore[operator]
+                    ("memo", "clip"),
+                )
+
+                fmt_fn = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "_format_friendly_error"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(fmt_fn)
+                assert fmt_fn is not None
+                ns_a: dict[str, object] = {}
+                exec(compile(ast.Module(body=[fmt_fn], type_ignores=[]), str(ui_file), "exec"), ns_a)
+                fmt_impl = ns_a["_format_friendly_error"]
+                oled_off, banner_off = fmt_impl("MTP_ERROR", "TP-7 powered off or in standby.")  # type: ignore[operator]
+                self.assertIn("POWERED OFF", oled_off)
+                self.assertIn("STANDBY", banner_off)
+                oled_gen, banner_gen = fmt_impl("MTP_ERROR", "Line one\nLine two")  # type: ignore[operator]
+                self.assertEqual(oled_gen, "MTP_ERROR: Line one — Line two")
+                self.assertEqual(banner_gen, "Line one\nLine two")
+                self.assertIn("PULL && CONVERT", source_text)
+                self.assertIn("tp7_notice_label", source_text)
+                self.assertIn("_usb_poll_timer", source_text)
+                self.assertIn("font_cycle_btn", source_text)
+                self.assertIn("tp7_view_btn", source_text)
+
+                win_ast = next(
+                    (
+                        node
+                        for node in tree.body
+                        if isinstance(node, ast.ClassDef) and node.name == "StlipSevenFieldWindow"
+                    ),
+                    None,
+                )
+                self.assertIsNotNone(win_ast)
+                assert win_ast is not None
+                self.assertTrue(
+                    any(
+                        isinstance(n, ast.FunctionDef) and n.name == "toggle_tp7_extended_view"
+                        for n in win_ast.body
+                    )
+                )
+
+        # 7. Verify StlipSevenFieldWindow command queuing behind in-flight tp7_status and quiet poll guards
+        app_path = repo_root / "stlipseven" / "ui" / "app.py"
+        app_tree = ast.parse(app_path.read_text(encoding="utf-8"), filename=str(app_path))
+        app_fmt_fn = next(
+            (
+                node
+                for node in app_tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_format_friendly_error"
+            ),
+            None,
+        )
+        assert app_fmt_fn is not None
+        ns_fmt: dict[str, object] = {}
+        exec(compile(ast.Module(body=[app_fmt_fn], type_ignores=[]), str(app_path), "exec"), ns_fmt)
+        app_fmt_impl = ns_fmt["_format_friendly_error"]
+
+        win_cls = next(
+            (
+                node
+                for node in app_tree.body
+                if isinstance(node, ast.ClassDef) and node.name == "StlipSevenFieldWindow"
+            ),
+            None,
+        )
+        self.assertIsNotNone(win_cls)
+        assert win_cls is not None
+        target_methods = (
+            "_set_busy",
+            "_poll_tp7_status_if_idle",
+            "_dispatch_async",
+            "_on_worker_finished",
+            "_on_worker_event",
+        )
+        method_nodes = [
+            node
+            for node in win_cls.body
+            if isinstance(node, ast.FunctionDef) and node.name in target_methods
+        ]
+        self.assertEqual(len(method_nodes), len(target_methods))
+
+        import uuid
+
+        started_workers: list[object] = []
+
+        class _DummySignal:
+            def __init__(self) -> None:
+                self.callbacks: list[object] = []
+
+            def connect(self, fn: object) -> None:
+                self.callbacks.append(fn)
+
+        class _DummyWorker:
+            def __init__(self, controller: object, cmd: dict[str, object], parent: object = None) -> None:
+                self.controller = controller
+                self.command = cmd
+                self.parent = parent
+                self.event_emitted = _DummySignal()
+                self.finished = _DummySignal()
+                self.deleted = False
+
+            def start(self) -> None:
+                started_workers.append(self)
+
+            def deleteLater(self) -> None:
+                self.deleted = True
+
+        future_ann = ast.parse("from __future__ import annotations").body[0]
+        ns_win: dict[str, object] = {"uuid": uuid, "ControllerWorker": _DummyWorker}
+        exec(
+            compile(ast.Module(body=[future_ann, *method_nodes], type_ignores=[]), str(app_path), "exec"),
+            ns_win,
+        )
+
+        class _DummyToggle:
+            def __init__(self) -> None:
+                self.enabled: list[bool] = []
+
+            def setEnabled(self, val: bool) -> None:
+                self.enabled.append(val)
+
+        class _DummyWin:
+            def __init__(self) -> None:
+                self._controller = object()
+                self._busy = False
+                self._active_operation: str | None = None
+                self._queued_command: tuple[str, dict[str, object]] | None = None
+                self._quiet_status_poll = False
+                self._worker: _DummyWorker | None = None
+                self._source_mode = "tp7"
+                self._current_wav_path = None
+                self._tp7_files: list[object] = []
+                self._visible = True
+                self._usb_text = "TP-7 OFF / STANDBY"
+                self.oled_stages: list[tuple[str, float | None, str | None]] = []
+                self.oled_progress: list[float] = []
+                self.reel_progress: list[float] = []
+                self.reel_spinning: list[bool] = []
+                self.handled_results: list[tuple[str, dict[str, object]]] = []
+                self.notices: list[tuple[str, str]] = []
+                self.reel = types.SimpleNamespace(
+                    set_spinning=lambda val: self.reel_spinning.append(val),
+                    set_progress=lambda val: self.reel_progress.append(val),
+                )
+                self.oled = types.SimpleNamespace(
+                    set_stage=lambda msg, progress=None, accent=None: self.oled_stages.append(
+                        (msg, progress, accent)
+                    ),
+                    set_progress=lambda val: self.oled_progress.append(val),
+                )
+                self.browse_wav_btn = _DummyToggle()
+                self.scan_tp7_btn = _DummyToggle()
+                self.convert_btn = _DummyToggle()
+                self.tp7_inspect_btn = _DummyToggle()
+                self.tp7_pull_convert_btn = _DummyToggle()
+                self.usb_status_label = types.SimpleNamespace(
+                    text=lambda: self._usb_text,
+                    setText=lambda t: setattr(self, "_usb_text", t),
+                )
+                self.tp7_device_label = types.SimpleNamespace(setText=lambda _t: None)
+
+            def isVisible(self) -> bool:
+                return self._visible
+
+            def _selected_tp7_file_id(self) -> int | None:
+                return None
+
+            def _format_friendly_error(self, code: str, message: str) -> tuple[str, str]:
+                return app_fmt_impl(code, message)  # type: ignore[operator]
+
+            def _refresh_usb_led_color(self) -> None:
+                return None
+
+            def _show_tp7_notice(self, text: str, kind: str = "amber") -> None:
+                self.notices.append((text, kind))
+
+            def _handle_operation_result(self, op: str, data: dict[str, object]) -> None:
+                self.handled_results.append((op, data))
+
+        for m_name in target_methods:
+            setattr(_DummyWin, m_name, ns_win[m_name])
+
+        win = _DummyWin()
+        win._visible = False
+        win._poll_tp7_status_if_idle()  # type: ignore[attr-defined]
+        self.assertEqual(len(started_workers), 0)
+
+        win._visible = True
+        win._poll_tp7_status_if_idle()  # type: ignore[attr-defined]
+        self.assertEqual(len(started_workers), 1)
+        self.assertTrue(win._busy)
+        self.assertEqual(win._active_operation, "tp7_status")
+        self.assertTrue(win._quiet_status_poll)
+
+        # Quiet poll drops stage, progress, and error events without touching OLED or notices
+        win._on_worker_event({"event": "stage", "operation": "tp7_status", "message": "Checking..."})  # type: ignore[attr-defined]
+        win._on_worker_event({"event": "progress", "operation": "tp7_status", "overall_fraction": 0.5})  # type: ignore[attr-defined]
+        win._on_worker_event({"event": "error", "operation": "tp7_status", "code": "MTP_ERROR", "message": "boom"})  # type: ignore[attr-defined]
+        self.assertEqual(win.oled_stages, [])
+        self.assertEqual(win.oled_progress, [])
+        self.assertEqual(win.notices, [])
+
+        # Result events from quiet status poll ARE still forwarded
+        win._on_worker_event({"event": "result", "operation": "tp7_status", "data": {"connected": True}})  # type: ignore[attr-defined]
+        self.assertEqual(win.handled_results, [("tp7_status", {"connected": True})])
+
+        # Queuing non-status command behind in-flight tp7_status, while ignoring duplicate poll
+        win._poll_tp7_status_if_idle()  # type: ignore[attr-defined]
+        self.assertIsNone(win._queued_command)
+        win._dispatch_async("tp7_list", {"include_headers": True})  # type: ignore[attr-defined]
+        self.assertEqual(win._queued_command, ("tp7_list", {"include_headers": True}))
+        self.assertEqual(len(started_workers), 1)
+
+        # Finishing tp7_status drains and launches the queued tp7_list command
+        first_worker = started_workers[0]
+        win._on_worker_finished()  # type: ignore[attr-defined]
+        self.assertTrue(first_worker.deleted)  # type: ignore[attr-defined]
+        self.assertIsNone(win._queued_command)
+        self.assertEqual(len(started_workers), 2)
+        self.assertEqual(win._active_operation, "tp7_list")
+        self.assertFalse(win._quiet_status_poll)
+        self.assertEqual(started_workers[1].command["operation"], "tp7_list")  # type: ignore[attr-defined]
+
+    def test_coremidi_subprocess_helpers_and_mtp_open_retries(self) -> None:
+        """Verify CoreMIDI subprocess probing/handshake wrappers and _open_libmtp_device MTP retry logic."""
+        import os
+
+        from stlipseven.midi import (
+            _has_tp7_midi_endpoint_subprocess,
+            _run_te_midi_handshake,
+            _should_use_coremidi_subprocess,
+        )
+        from stlipseven.models import TP7UsbDevice
+        from stlipseven.mtp import _open_libmtp_device
+
+        # 1. _should_use_coremidi_subprocess checks platform, re-entrancy env var, and unmocked ctypes.CDLL
+        with (
+            mock.patch("stlipseven.midi.sys.platform", "darwin"),
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            self.assertTrue(_should_use_coremidi_subprocess())
+        with (
+            mock.patch("stlipseven.midi.sys.platform", "darwin"),
+            mock.patch.dict(os.environ, {"_STLIPSEVEN_COREMIDI_SUBPROC": "1"}, clear=True),
+        ):
+            self.assertFalse(_should_use_coremidi_subprocess())
+        with (
+            mock.patch("stlipseven.midi.sys.platform", "darwin"),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("stlipseven.midi.ctypes.CDLL"),
+        ):
+            self.assertFalse(_should_use_coremidi_subprocess())
+
+        # 2. _has_tp7_midi_endpoint_subprocess JSON parsing & failure fallbacks
+        seen_envs: list[dict[str, str]] = []
+
+        def _fake_subproc_ok(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_envs.append(dict(kwargs["env"]))  # type: ignore[arg-type]
+            return subprocess.CompletedProcess(cmd, 0, '{"ok": true}\n', "")
+
+        with mock.patch("stlipseven.midi.subprocess.run", side_effect=_fake_subproc_ok):
+            self.assertTrue(_has_tp7_midi_endpoint_subprocess())
+        self.assertEqual(seen_envs[0].get("_STLIPSEVEN_COREMIDI_SUBPROC"), "1")
+
+        for proc_result in (
+            subprocess.CompletedProcess(["python"], 0, '{"ok": false}\n', ""),
+            subprocess.CompletedProcess(["python"], 1, "", "CoreMIDI error"),
+            subprocess.CompletedProcess(["python"], 0, "not-json\n", ""),
+        ):
+            with mock.patch("stlipseven.midi.subprocess.run", return_value=proc_result):
+                self.assertFalse(_has_tp7_midi_endpoint_subprocess())
+
+        with mock.patch(
+            "stlipseven.midi.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["python"], timeout=5.0),
+        ):
+            self.assertFalse(_has_tp7_midi_endpoint_subprocess())
+
+        # 3. _run_te_midi_handshake delegates Steps 1-3 to subprocess and polls is_mtp_ready in parent
+        ready_checks = [False, False, True]
+        ready_mock = mock.Mock(side_effect=ready_checks)
+        with (
+            mock.patch("stlipseven.midi.sys.platform", "darwin"),
+            mock.patch("stlipseven.midi._should_use_coremidi_subprocess", return_value=True),
+            mock.patch(
+                "stlipseven.midi.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    ["python"],
+                    0,
+                    '{"ok": true, "info": {"sw_version": "1.2.3"}}\n',
+                    "",
+                ),
+            ),
+            mock.patch("stlipseven.midi.time.sleep") as midi_sleep_mock,
+        ):
+            ok, info = _run_te_midi_handshake(
+                switch_to_mtp=True,
+                timeout_seconds=5.0,
+                is_mtp_ready=ready_mock,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(info, {"sw_version": "1.2.3"})
+        self.assertEqual(ready_mock.call_count, 3)
+        self.assertEqual(midi_sleep_mock.call_count, 2)
+
+        # 4. _open_libmtp_device retries opening after ptpcamerad release when MTP device is present
+        fake_lib = mock.MagicMock()
+        fake_lib.LIBMTP_Get_First_Device.return_value = None
+        mtp_usb_dev = [TP7UsbDevice(0x2367, 0x0019, "TP-7 MTP Device")]
+        with (
+            mock.patch("stlipseven.mtp._ensure_tp7_mtp_mode", return_value=True),
+            mock.patch("stlipseven.mtp.detect_te_usb_devices", return_value=mtp_usb_dev),
+            mock.patch("stlipseven.mtp._open_uncached_raw_device", side_effect=[None, None, 98765]) as open_mock,
+            mock.patch("stlipseven.mtp._release_macos_ptpcamerad", return_value=True) as rel_mock,
+            mock.patch("stlipseven.mtp.time.sleep") as mtp_sleep_mock,
+        ):
+            dev = _open_libmtp_device(fake_lib)
+        self.assertEqual(dev, 98765)
+        self.assertEqual(open_mock.call_count, 3)
+        self.assertEqual(rel_mock.call_count, 2)
+        self.assertEqual(mtp_sleep_mock.call_count, 2)
+
+    def test_mtp_and_controller_granular_progress_and_datetime(self) -> None:
+        """Verify granular on_stage/on_progress callbacks in MTP helpers and UIController tp7_list date_time."""
+        import stlipseven.mtp as mtp_mod
+        from stlipseven.mtp import (
+            TP7StorageInfo,
+            get_last_tp7_header_map,
+            inspect_tp7_wav_remote,
+            list_tp7_wav_files,
+            list_tp7_wav_files_with_storage,
+        )
+        from stlipseven.ui.controller import UIController
+
+        channels = 12
+        sample_rate = 48000
+        bit_depth = 24
+        block_align = channels * (bit_depth // 8)
+        byte_rate = sample_rate * block_align
+        data_bytes = byte_rate * 2
+        wav_hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_bytes,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bit_depth,
+            b"data",
+            data_bytes,
+        )
+        total_size = 44 + data_bytes
+
+        fake_files = [
+            TP7DeviceFile(
+                file_id=101,
+                filename="2026-01-29_232837_TP7.wav",
+                folder_path="/recordings",
+                size_bytes=total_size,
+                modified_timestamp=1769729317,
+            ),
+            TP7DeviceFile(
+                file_id=102,
+                filename="2026-01-30_081500_002.wav",
+                folder_path="/recordings",
+                size_bytes=total_size,
+                modified_timestamp=1769760900,
+            ),
+        ]
+        fake_storage = TP7StorageInfo(total_bytes=128 * 1024**3, free_bytes=64 * 1024**3)
+        fake_lib = mock.MagicMock()
+
+        def _fake_partial(_lib: object, _dev: object, _fid: int, offset: int, size: int) -> bytes:
+            if offset == 0:
+                return wav_hdr
+            return b"\x00" * min(size, block_align * 480)
+
+        # 1. list_tp7_wav_files_with_storage with include_headers=True emits granular stages & monotonic progress
+        mtp_stages: list[str] = []
+        mtp_fracs: list[float] = []
+        with (
+            mock.patch.object(mtp_mod, "_load_libmtp", return_value=fake_lib),
+            mock.patch.object(mtp_mod, "_open_libmtp_device", return_value=1111) as open_mock,
+            mock.patch.object(mtp_mod, "_read_libmtp_storage_info", return_value=fake_storage),
+            mock.patch.object(mtp_mod, "_list_wav_files_via_lib", return_value=list(fake_files)),
+            mock.patch.object(mtp_mod, "_read_mtp_partial_bytes", side_effect=_fake_partial) as partial_mock,
+        ):
+            got_files, got_storage = list_tp7_wav_files_with_storage(
+                include_headers=True,
+                on_stage=mtp_stages.append,
+                on_progress=mtp_fracs.append,
+            )
+
+        self.assertEqual([f.file_id for f in got_files], [101, 102])
+        self.assertEqual(got_storage, fake_storage)
+        open_mock.assert_called_once()
+        fake_lib.LIBMTP_Release_Device.assert_called_once_with(1111)
+        self.assertEqual(partial_mock.call_count, 2)
+        self.assertIn("Connecting to TP-7 USB MTP interface...", mtp_stages)
+        self.assertIn("Reading TP-7 recording index...", mtp_stages)
+        self.assertIn("Reading TP-7 WAV headers (1/2)...", mtp_stages)
+        self.assertIn("Reading TP-7 WAV headers (2/2)...", mtp_stages)
+        self.assertEqual(mtp_fracs, [0.08, 0.25, 0.4, 0.7, 1.0])
+        self.assertEqual(len(get_last_tp7_header_map()), 2)
+
+        # 2. list_tp7_wav_files forwards on_stage and on_progress
+        fwd_stages: list[str] = []
+        fwd_fracs: list[float] = []
+        fake_lib.reset_mock()
+        with (
+            mock.patch.object(mtp_mod, "_load_libmtp", return_value=fake_lib),
+            mock.patch.object(mtp_mod, "_open_libmtp_device", return_value=2222),
+            mock.patch.object(mtp_mod, "_read_libmtp_storage_info", return_value=fake_storage),
+            mock.patch.object(mtp_mod, "_list_wav_files_via_lib", return_value=list(fake_files)),
+        ):
+            fwd_files = list_tp7_wav_files(
+                include_headers=False,
+                on_stage=fwd_stages.append,
+                on_progress=fwd_fracs.append,
+            )
+        self.assertEqual([f.file_id for f in fwd_files], [101, 102])
+        self.assertEqual(fwd_fracs, [0.08, 0.25, 1.0])
+
+        # 3. inspect_tp7_wav_remote emits stage/progress including peak sampling
+        insp_stages: list[str] = []
+        insp_fracs: list[float] = []
+        fake_lib.reset_mock()
+        with (
+            mock.patch.object(mtp_mod, "_load_libmtp", return_value=fake_lib),
+            mock.patch.object(mtp_mod, "_open_libmtp_device", return_value=3333),
+            mock.patch.object(mtp_mod, "_list_wav_files_via_lib", return_value=list(fake_files)),
+            mock.patch.object(mtp_mod, "_read_mtp_partial_bytes", side_effect=_fake_partial),
+        ):
+            remote_info = inspect_tp7_wav_remote(
+                "101",
+                peak=True,
+                on_stage=insp_stages.append,
+                on_progress=insp_fracs.append,
+            )
+        self.assertEqual(remote_info["file"]["file_id"], 101)  # type: ignore[index]
+        self.assertIsNotNone(remote_info["peak"])
+        self.assertEqual(
+            insp_stages,
+            [
+                "Connecting to TP-7 USB MTP...",
+                "Reading WAV header over MTP...",
+                "Sampling audio peaks over MTP...",
+            ],
+        )
+        self.assertEqual(insp_fracs, [0.1, 0.35, 0.65, 1.0])
+
+        # 4. UIController tp7_list emits monotonic UIProgressEvent 0.0..1.0 and exposes date_time
+        ctrl = UIController()
+        ctrl_events: list[dict[str, object]] = []
+        fake_lib.reset_mock()
+        with (
+            mock.patch.object(mtp_mod, "_load_libmtp", return_value=fake_lib),
+            mock.patch.object(mtp_mod, "_open_libmtp_device", return_value=4444),
+            mock.patch.object(mtp_mod, "_read_libmtp_storage_info", return_value=fake_storage),
+            mock.patch.object(mtp_mod, "_list_wav_files_via_lib", return_value=list(fake_files)),
+            mock.patch.object(mtp_mod, "_read_mtp_partial_bytes", side_effect=_fake_partial),
+        ):
+            list_res = ctrl.dispatch(
+                {"operation": "tp7_list", "params": {"include_headers": True}},
+                on_event=ctrl_events.append,
+            )
+
+        self.assertEqual(list_res["event"], "result")
+        list_progress = [
+            float(ev["overall_fraction"])  # type: ignore[arg-type]
+            for ev in ctrl_events
+            if ev["event"] == "progress"
+        ]
+        self.assertGreaterEqual(len(list_progress), 4)
+        self.assertTrue(all(0.0 <= f <= 1.0 for f in list_progress))
+        self.assertTrue(all(a <= b for a, b in zip(list_progress, list_progress[1:])))
+        self.assertEqual(list_progress[-1], 1.0)
+
+        stage_msgs = [str(ev["message"]) for ev in ctrl_events if ev["event"] == "stage"]
+        self.assertIn("Reading TP-7 WAV headers (1/2)...", stage_msgs)
+        self.assertIn("Reading TP-7 WAV headers (2/2)...", stage_msgs)
+
+        returned_files = list_res["data"]["files"]
+        self.assertEqual(len(returned_files), 2)
+        by_id = {item["file_id"]: item for item in returned_files}
+        self.assertEqual(by_id[101]["date_time"], "2026-01-29 23:28:37")
+        self.assertEqual(by_id[102]["date_time"], "2026-01-30 08:15:00")
+        self.assertIn("header", by_id[101])
+
+        # 5. UIController tp7_inspect also emits monotonic UIProgressEvent reaching 1.0
+        insp_events: list[dict[str, object]] = []
+        fake_lib.reset_mock()
+        with (
+            mock.patch.object(mtp_mod, "_load_libmtp", return_value=fake_lib),
+            mock.patch.object(mtp_mod, "_open_libmtp_device", return_value=5555),
+            mock.patch.object(mtp_mod, "_list_wav_files_via_lib", return_value=list(fake_files)),
+            mock.patch.object(mtp_mod, "_read_mtp_partial_bytes", side_effect=_fake_partial),
+        ):
+            insp_res = ctrl.dispatch(
+                {"operation": "tp7_inspect", "params": {"selector": "101", "peak": True}},
+                on_event=insp_events.append,
+            )
+        self.assertEqual(insp_res["event"], "result")
+        insp_ctrl_progress = [
+            float(ev["overall_fraction"])  # type: ignore[arg-type]
+            for ev in insp_events
+            if ev["event"] == "progress"
+        ]
+        self.assertGreaterEqual(len(insp_ctrl_progress), 3)
+        self.assertTrue(all(0.0 <= f <= 1.0 for f in insp_ctrl_progress))
+        self.assertTrue(all(a <= b for a, b in zip(insp_ctrl_progress, insp_ctrl_progress[1:])))
+        self.assertEqual(insp_ctrl_progress[-1], 1.0)
+
+    def test_ui_live_pyqt6_offscreen_widgets_fonts_and_tp7_table(self) -> None:
+        """Exercise live PyQt6 widgets, bundled/system font loading, OLED pulse, and TP-7 table offscreen."""
+        import importlib.util
+        import os
+
+        if importlib.util.find_spec("PyQt6") is None:
+            self.skipTest("PyQt6 not installed in this Python interpreter")
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QFontDatabase
+        from PyQt6.QtWidgets import QApplication, QHeaderView
+
+        import stlipseven.ui.app as app_mod
+        from stlipseven.ui.icons import ICON_CONCEPTS, render_app_icon_qimage, render_logo_qimage
+        from stlipseven.ui.widgets import ensure_field_fonts_loaded, get_active_mono_font_family
+
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication([])
+
+        choices = ensure_field_fonts_loaded()
+        families = set(QFontDatabase.families())
+        self.assertIn("Source Code Pro", families)
+        choice_families = [fam for fam, _badge in choices]
+        self.assertIn("Source Code Pro", choice_families)
+        self.assertNotIn("Andale Mono", choice_families)
+        self.assertNotIn("Courier New", choice_families)
+        sf_mono_otf = Path("/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SF-Mono-Regular.otf")
+        if sf_mono_otf.is_file():
+            self.assertIn("SF Mono", choice_families)
+
+        win = None
+        startup_patch = mock.patch.object(
+            app_mod.StlipSevenFieldWindow, "_run_startup_tasks", lambda _self: None
+        )
+        poll_patch = mock.patch.object(
+            app_mod.StlipSevenFieldWindow, "_poll_tp7_status_if_idle", lambda _self: None
+        )
+        startup_patch.start()
+        poll_patch.start()
+        try:
+            win = app_mod.StlipSevenFieldWindow(theme="white", compact=False)
+            win._usb_poll_timer.stop()
+            win.show()
+            app.processEvents()
+
+            self.assertEqual(win.local_mode_btn.text(), "CONVERT")
+            self.assertEqual(win.browse_wav_btn.text(), "BROWSE TRACK")
+            self.assertTrue(win.align_grid_btn.isChecked())
+            self.assertFalse(win.windowIcon().isNull())
+            brand_pm_white = win.brand_icon_label.pixmap()
+            self.assertIsNotNone(brand_pm_white)
+            self.assertFalse(brand_pm_white.isNull())
+
+            # 1. Font selector cycles fonts and survives theme switching
+            self.assertGreaterEqual(len(win._font_choices), 2)
+            prev_font = get_active_mono_font_family()
+            win.cycle_font()
+            app.processEvents()
+            new_font = get_active_mono_font_family()
+            self.assertNotEqual(new_font, prev_font)
+            self.assertTrue(win.font_cycle_btn.text().startswith("Aa "))
+            win.apply_theme("black")
+            app.processEvents()
+            self.assertIn(new_font, win.styleSheet())
+            self.assertFalse(win.windowIcon().isNull())
+            brand_pm_black = win.brand_icon_label.pixmap()
+            self.assertIsNotNone(brand_pm_black)
+            self.assertFalse(brand_pm_black.isNull())
+
+            for concept in ICON_CONCEPTS:
+                for theme_name in ("white", "black"):
+                    icon_img = render_app_icon_qimage(theme=theme_name, concept=concept, size=64)
+                    logo_img = render_logo_qimage(theme=theme_name, concept=concept, width=460, height=110)
+                    self.assertFalse(icon_img.isNull())
+                    self.assertFalse(logo_img.isNull())
+
+            # 2. OLED indeterminate scan pulse starts/renders and stops once real progress arrives
+            win.oled.set_indeterminate(True)
+            self.assertTrue(win.oled._indeterminate)
+            self.assertTrue(win.oled._pulse_timer.isActive())
+            pixmap = win.oled.grab()
+            self.assertFalse(pixmap.isNull())
+            win.oled.set_progress(0.5)
+            self.assertFalse(win.oled._indeterminate)
+            self.assertFalse(win.oled._pulse_timer.isActive())
+
+            # 3. TP-7 table strips paths/extensions, sizes RECORDING >= 21 chars, and toggles EXT view
+            win._set_source_mode("tp7", trigger_scan=False)
+            win._apply_tp7_list(
+                {
+                    "files": [
+                        {
+                            "file_id": 101,
+                            "filename": "2026-01-29_232837_TP7.wav",
+                            "folder_path": "/recordings",
+                            "display_path": "recordings/2026-01-29_232837_TP7.wav",
+                            "date_time": "2026-01-29 23:28:37",
+                            "size_bytes": 12582912,
+                        },
+                        {
+                            "file_id": 102,
+                            "filename": "2026-01-30_081500_002.WAV",
+                            "folder_path": "/memo",
+                            "display_path": "/memo/2026-01-30_081500_002.WAV",
+                            "date_time": "2026-01-30 08:15:00",
+                            "size_bytes": 6291456,
+                        },
+                    ],
+                    "headers": {},
+                }
+            )
+            app.processEvents()
+
+            self.assertEqual(win.tp7_table.columnCount(), 4)
+            std_headers = [
+                hdr_item.text()
+                for c in range(4)
+                if (hdr_item := win.tp7_table.horizontalHeaderItem(c)) is not None
+            ]
+            self.assertEqual(std_headers, ["ID", "RECORDING", "SIZE", "FORMAT"])
+            item_std_0 = win.tp7_table.item(0, 1)
+            item_std_1 = win.tp7_table.item(1, 1)
+            assert item_std_0 is not None and item_std_1 is not None
+            self.assertEqual(item_std_0.text(), "2026-01-29_232837_TP7")
+            self.assertEqual(item_std_1.text(), "2026-01-30_081500_002")
+            self.assertEqual(win._source_deck.width(), 440)
+            self.assertEqual(win.width(), 1120)
+            min_stem_w = win.tp7_table.fontMetrics().horizontalAdvance("2026-01-29_232837_XXX") + 22
+            self.assertGreaterEqual(win.tp7_table.columnWidth(1), min_stem_w)
+            usb_hdr = win.tp7_table.horizontalHeader()
+            assert usb_hdr is not None
+            self.assertEqual(usb_hdr.sectionResizeMode(1), QHeaderView.ResizeMode.Stretch)
+            self.assertEqual(usb_hdr.length(), win.tp7_table.viewport().width())
+
+            win.tp7_table.selectRow(0)
+            self.assertEqual(win._selected_tp7_file_id(), 101)
+            win.toggle_tp7_extended_view()
+            app.processEvents()
+
+            self.assertTrue(win._tp7_extended_view)
+            self.assertEqual(win.tp7_table.columnCount(), 7)
+            self.assertEqual(win.bkp_tp7_table.columnCount(), 7)
+            self.assertTrue(win.bkp_view_btn.isChecked())
+            ext_headers = [
+                hdr_item.text()
+                for c in range(7)
+                if (hdr_item := win.tp7_table.horizontalHeaderItem(c)) is not None
+            ]
+            self.assertEqual(ext_headers, ["ID", "FOLDER", "RECORDING", "DATE", "DUR", "FORMAT", "SIZE"])
+            item_fld_0 = win.tp7_table.item(0, 1)
+            item_fld_1 = win.tp7_table.item(1, 1)
+            item_ext_rec = win.tp7_table.item(0, 2)
+            item_ext_date = win.tp7_table.item(0, 3)
+            assert (
+                item_fld_0 is not None
+                and item_fld_1 is not None
+                and item_ext_rec is not None
+                and item_ext_date is not None
+            )
+            self.assertEqual(item_fld_0.text(), "recordings")
+            self.assertEqual(item_fld_1.text(), "memo")
+            self.assertEqual(item_ext_rec.text(), "2026-01-29_232837_TP7")
+            self.assertEqual(item_ext_date.text(), "2026-01-29 23:28:37")
+            self.assertEqual(win._source_deck.width(), 720)
+            self.assertEqual(win.width(), 1400)
+            self.assertGreaterEqual(win.tp7_table.columnWidth(2), min_stem_w)
+            self.assertEqual(usb_hdr.sectionResizeMode(2), QHeaderView.ResizeMode.Stretch)
+            self.assertEqual(usb_hdr.length(), win.tp7_table.viewport().width())
+            self.assertEqual(win._selected_tp7_file_id(), 101)
+
+            # 4. Dedicated BACKUP view split, mirrored TP-7 table, & drag/drop archive support
+            self.assertEqual(win.backup_mode_btn.text(), "BACKUP")
+            self.assertTrue(win._backup_deck.isHidden())
+            self.assertTrue(win._restore_deck.isHidden())
+            self.assertFalse(win._source_deck.isHidden())
+            self.assertFalse(win._mixer_deck.isHidden())
+
+            win._set_source_mode("backup", trigger_scan=False)
+            app.processEvents()
+            self.assertTrue(win.backup_mode_btn.isChecked())
+            self.assertFalse(win.local_mode_btn.isChecked())
+            self.assertFalse(win.tp7_mode_btn.isChecked())
+            self.assertFalse(win._backup_deck.isHidden())
+            self.assertFalse(win._restore_deck.isHidden())
+            self.assertTrue(win._source_deck.isHidden())
+            self.assertTrue(win._mixer_deck.isHidden())
+
+            self.assertEqual(win.bkp_tp7_table.rowCount(), 2)
+            self.assertEqual(win._selected_tp7_file_id(), 101)
+            win.bkp_tp7_table.selectRow(1)
+            app.processEvents()
+            self.assertEqual(win.tp7_table.currentRow(), 1)
+            self.assertEqual(win._selected_tp7_file_id(), 102)
+
+            # Extended toggle button in BACKUP deck stays synced with TP-7 USB table & window widths
+            bkp_hdr = win.bkp_tp7_table.horizontalHeader()
+            assert bkp_hdr is not None
+            self.assertEqual(bkp_hdr.sectionResizeMode(2), QHeaderView.ResizeMode.Stretch)
+            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+            win.bkp_view_btn.click()
+            app.processEvents()
+            self.assertFalse(win._tp7_extended_view)
+            self.assertEqual(win.bkp_tp7_table.columnCount(), 4)
+            self.assertEqual(win.tp7_table.columnCount(), 4)
+            self.assertEqual(win.width(), 1120)
+            self.assertEqual(bkp_hdr.sectionResizeMode(1), QHeaderView.ResizeMode.Stretch)
+            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+            win.bkp_view_btn.click()
+            app.processEvents()
+            self.assertTrue(win._tp7_extended_view)
+            self.assertEqual(win.bkp_tp7_table.columnCount(), 7)
+            self.assertEqual(win.width(), 1400)
+            self.assertEqual(bkp_hdr.sectionResizeMode(2), QHeaderView.ResizeMode.Stretch)
+            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+
+            # Fullscreen / maximized window preserves size across mode switches & fills layouts
+            win.setWindowState(Qt.WindowState.WindowFullScreen)
+            app.processEvents()
+            fs_size = win.size()
+            cw = win.centralWidget()
+            assert cw is not None
+            self.assertTrue(win.isFullScreen())
+            self.assertGreater(fs_size.width(), 0)
+            self.assertEqual(cw.size(), fs_size)
+            for mode in ("local", "tp7", "backup"):
+                win._set_source_mode(mode, trigger_scan=False)
+                app.processEvents()
+                self.assertEqual(win.size(), fs_size)
+                self.assertEqual(cw.size(), fs_size)
+            win.bkp_view_btn.click()
+            app.processEvents()
+            self.assertEqual(win.size(), fs_size)
+            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+            win.set_compact(True)
+            app.processEvents()
+            self.assertEqual(win.size(), fs_size)
+            self.assertEqual(cw.size(), fs_size)
+            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+            win.set_compact(False)
+            app.processEvents()
+            self.assertEqual(win.size(), fs_size)
+            self.assertEqual(cw.size(), fs_size)
+            win.bkp_view_btn.click()
+            app.processEvents()
+            self.assertTrue(win._tp7_extended_view)
+            self.assertEqual(win.size(), fs_size)
+            self.assertGreaterEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+            win.setWindowState(Qt.WindowState.WindowNoState)
+            app.processEvents()
+            self.assertEqual(win.width(), 1400)
+
+            with mock.patch.object(win, "_is_fullscreen_or_maximized", return_value=True):
+                win.resize(1920, 1080)
+                app.processEvents()
+                for mode in ("local", "tp7", "backup"):
+                    win._set_source_mode(mode, trigger_scan=False)
+                    app.processEvents()
+                    self.assertEqual(win.width(), 1920)
+                    self.assertEqual(cw.width(), 1920)
+                self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+                win.bkp_view_btn.click()
+                app.processEvents()
+                self.assertEqual(win.width(), 1920)
+                self.assertEqual(cw.width(), 1920)
+                self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+                win.bkp_view_btn.click()
+                app.processEvents()
+                self.assertTrue(win._tp7_extended_view)
+                self.assertEqual(win.width(), 1920)
+                self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
+
+            win._sync_window_size()
+            app.processEvents()
+            self.assertEqual(win.width(), 1400)
+
+            win.set_compact(True)
+            app.processEvents()
+            self.assertEqual(win.width(), 740)
+            win.bkp_view_btn.click()
+            app.processEvents()
+            self.assertEqual(win.width(), 500)
+            win.set_compact(False)
+            app.processEvents()
+            self.assertEqual(win.width(), 1120)
+            win.bkp_view_btn.click()
+            app.processEvents()
+            self.assertEqual(win.width(), 1400)
+
+            # Numeric column sorting in Backup table preserves UserRole file_id resolution
+            win.bkp_tp7_table.sortItems(0, Qt.SortOrder.DescendingOrder)
+            app.processEvents()
+            bkp_top_item = win.bkp_tp7_table.item(0, 0)
+            bkp_second_item = win.bkp_tp7_table.item(1, 0)
+            assert bkp_top_item is not None and bkp_second_item is not None
+            self.assertEqual(bkp_top_item.text(), "102")
+            self.assertEqual(bkp_second_item.text(), "101")
+            win.bkp_tp7_table.selectRow(0)
+            self.assertEqual(win._selected_tp7_file_id(), 102)
+
+            # Numeric SIZE sorting (6.0 MB < 12.0 MB -> 102 before 101)
+            win.bkp_tp7_table.sortItems(6, Qt.SortOrder.AscendingOrder)
+            app.processEvents()
+            size_first_item = win.bkp_tp7_table.item(0, 0)
+            assert size_first_item is not None
+            self.assertEqual(size_first_item.text(), "102")
+
+            # Multi-select in Backup view updates button counter & dispatches comma-separated selector
+            win.bkp_tp7_table.selectAll()
+            app.processEvents()
+            self.assertEqual(win.tp7_backup_btn.text(), "BACKUP SELECTED (2)")
+            self.assertEqual(win._selected_tp7_file_ids(), [102, 101])
+            win._track_names = {1: "CustomLead"}
+            dispatched: list[tuple[str, dict[str, object]]] = []
+            with mock.patch.object(
+                win,
+                "_dispatch_async",
+                side_effect=lambda op, params, quiet=False: dispatched.append((op, params)),
+            ):
+                win.backup_selected_tp7()
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0][0], "tp7_backup")
+            self.assertEqual(dispatched[0][1]["selector"], "102,101")
+            self.assertEqual(dispatched[0][1]["track_names"], {1: "CustomLead"})
+
+            # Mini spinning reels, header LED blink timer, & live MB OLED readout during busy transfer
+            win._active_operation = "tp7_backup"
+            win._set_busy(True)
+            self.assertTrue(win.tp7_mini_reel.is_spinning())
+            self.assertTrue(win.bkp_mini_reel.is_spinning())
+            self.assertTrue(win._led_blink_timer.isActive())
+            self.assertTrue(win.oled._busy)
+            win._on_worker_event({"event": "stage", "operation": "tp7_backup", "message": "Downloading jam.wav..."})
+            win._on_worker_event(
+                {
+                    "event": "progress",
+                    "operation": "tp7_backup",
+                    "overall_fraction": 0.5,
+                    "bytes_done": 50 * 1024 * 1024,
+                    "bytes_total": 100 * 1024 * 1024,
+                }
+            )
+            self.assertIn("50.0 / 100.0 MB", win.oled._stage_text)
+            self.assertAlmostEqual(win.bkp_mini_reel._progress, 0.5)
+            win._active_operation = None
+            win._set_busy(False)
+            self.assertFalse(win.tp7_mini_reel.is_spinning())
+            self.assertFalse(win.bkp_mini_reel.is_spinning())
+            self.assertFalse(win._led_blink_timer.isActive())
+            self.assertFalse(win.oled._busy)
+
+            win.bkp_tp7_table.selectRow(0)
+            app.processEvents()
+
+            self.assertEqual(win.bkp_reveal_finder_btn.text(), "SHOW IN FINDER")
+            bkp_archive_dir = self.tmp_dir / "bkp_finder_out"
+            bkp_archive_dir.mkdir(exist_ok=True)
+            win.bkp_output_dir_edit.setText(str(bkp_archive_dir))
+            self.assertTrue(win.bkp_reveal_finder_btn.isEnabled())
+            revealed: list[tuple[Path, bool]] = []
+            with mock.patch.object(
+                win,
+                "_reveal_path_in_finder",
+                side_effect=lambda target, reveal_item=True: revealed.append((Path(target), reveal_item)),
+            ):
+                win.bkp_reveal_finder_btn.click()
+                bkp_bundle = bkp_archive_dir / "take.tp7"
+                bkp_bundle.mkdir(exist_ok=True)
+                win._last_backup_path = bkp_bundle
+                win._sync_backup_buttons()
+                win.bkp_reveal_finder_btn.click()
+            self.assertEqual(revealed, [(bkp_archive_dir, False), (bkp_bundle, True)])
+
+            self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
+            self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
+            win.toggle_backup_format()
+            self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
+            self.assertEqual(win.backup_format_btn._custom_accent, win._palette.orange)
+            win.toggle_backup_format()
+            self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
+            self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
+            win.toggle_backup_format()
+            self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
+            self.assertEqual(win.backup_local_btn.text(), "BACKUP LOCAL")
+            self.assertEqual(win.tp7_backup_btn.text(), "BACKUP SELECTED")
+            self.assertTrue(win.tp7_backup_btn.isEnabled())
+            self.assertEqual(win.tp7_backup_all_btn.text(), "BACKUP ALL TP-7")
+            self.assertTrue(win.tp7_backup_all_btn.isEnabled())
+            self.assertEqual(win.restore_btn.text(), "RESTORE .WAV")
+            self.assertFalse(win.restore_btn.isEnabled())
+            self.assertEqual(win.open_in_converter_btn.text(), "OPEN IN CONVERTER")
+            self.assertFalse(win.open_in_converter_btn.isEnabled())
+
+            from PyQt6.QtCore import QUrl
+
+            fake_tp7 = self.tmp_dir / "DropTest.tp7"
+            fake_tp7.mkdir()
+            manifest_p = fake_tp7 / "manifest.json"
+            manifest_p.write_text("{}", encoding="utf-8")
+            win.load_backup_target(fake_tp7)
+            self.assertEqual(win.restore_path_edit.text(), str(fake_tp7.resolve()))
+            self.assertTrue(win.restore_btn.isEnabled())
+            self.assertTrue(win.open_in_converter_btn.isEnabled())
+
+            self.assertEqual(
+                app_mod.TP7ReelWidget._extract_wav_path_from_drop([QUrl.fromLocalFile(str(manifest_p))]),
+                str(fake_tp7),
+            )
+            self.assertEqual(
+                app_mod.TP7ReelWidget._extract_wav_path_from_drop([QUrl.fromLocalFile(str(self.tmp_dir / "rec.wv"))]),
+                str(self.tmp_dir / "rec.wv"),
+            )
+        finally:
+            try:
+                if win is not None:
+                    win.close()
+                    app.processEvents()
+                    self.assertIsNone(win._worker)
+            finally:
+                poll_patch.stop()
+                startup_patch.stop()
+
+        import signal
+
+        from PyQt6.QtCore import QTimer
+
+        with (
+            mock.patch.object(app_mod.StlipSevenFieldWindow, "_run_startup_tasks", lambda _self: None),
+            mock.patch.object(app_mod.StlipSevenFieldWindow, "_poll_tp7_status_if_idle", lambda _self: None),
+        ):
+            QTimer.singleShot(20, lambda: signal.raise_signal(signal.SIGINT))
+            sigint_rc = app_mod.run_ui_app(theme="white", compact=False)
+        self.assertEqual(sigint_rc, 130)
+
+        reconv_wav = self.tmp_dir / "reconv_song.wav"
+        reconv_out = self.tmp_dir / "reconv_out"
+        generate_demo_tp7_wav(reconv_wav, duration_seconds=1.5, active_pairs=(1, 2, 3))
+        res_first = create_projects_from_wav(
+            ProjectConfig(
+                source_wav=reconv_wav,
+                output_dir=reconv_out,
+                project_name="ReconvSong",
+                daw="both",
+            )
+        )
+        self.assertEqual(len(res_first.extracted_stems), 3)
+        stems_dir = reconv_out / "ReconvSong Project" / "Samples" / "Imported"
+        self.assertEqual(len(list(stems_dir.glob("*.wav"))), 3)
+
+        generate_demo_tp7_wav(reconv_wav, duration_seconds=1.5, active_pairs=(1, 3))
+        res_second = create_projects_from_wav(
+            ProjectConfig(
+                source_wav=reconv_wav,
+                output_dir=reconv_out,
+                project_name="ReconvSong",
+                daw="both",
+            )
+        )
+        self.assertEqual(len(res_second.extracted_stems), 2)
+        self.assertEqual(len(list(stems_dir.glob("*.wav"))), 2)
+        self.assertTrue(res_second.ableton_als_path and res_second.ableton_als_path.is_file())
+        self.assertTrue(res_second.logic_bundle_path and res_second.logic_bundle_path.is_dir())
+
+    def test_backup_tp7_flac_and_bit_exact_restore_pcm_and_float(self) -> None:
+        """Backup 16/24/32-bit PCM & 32-bit IEEE float WAVs to .tp7/ and restore bit-identically."""
+        bkp_root = self.tmp_dir / "backups"
+
+        # 1. 24-bit / 48 kHz 12-ch WAV with 3 active pairs & 3 pure digital-zero pairs
+        wav_24 = generate_demo_tp7_wav(
+            self.tmp_dir / "Session_24bit.wav",
+            duration_seconds=1.0,
+            sample_rate=48000,
+            bit_depth=24,
+            active_pairs=(1, 3, 5),
+            noise_floor_pairs=(),
+            use_extensible_header=True,
+            include_cues=True,
+        )
+        res_24 = backup_wav_file(
+            wav_24,
+            bkp_root,
+            backup_format="flac",
+            profile="opxy",
+            track_names={3: "TX-6 Synths"},
+        )
+        self.assertEqual(res_24.backup_format, "flac")
+        self.assertFalse(res_24.skipped)
+        self.assertEqual(res_24.active_pair_count, 3)
+        self.assertGreater(res_24.savings_percent, 40.0)
+        self.assertTrue((res_24.backup_path / "manifest.json").is_file())
+        manifest_24 = json.loads((res_24.backup_path / "manifest.json").read_text(encoding="utf-8"))
+        encoded_files_24 = [p["flac_filename"] for p in manifest_24["stereo_pairs"] if p["flac_filename"]]
+        self.assertEqual(len(encoded_files_24), 3)
+
+        # Incremental skip without force, overwrite with force=True
+        res_24_skip = backup_wav_file(wav_24, bkp_root, backup_format="flac")
+        self.assertTrue(res_24_skip.skipped)
+        res_24_force = backup_wav_file(wav_24, bkp_root, backup_format="flac", force=True)
+        self.assertFalse(res_24_force.skipped)
+
+        restored_24_res = restore_backup(res_24.backup_path, output_path=self.tmp_dir / "restored_24.wav")
+        self.assertEqual(restored_24_res.restored_wav_path.read_bytes(), wav_24.read_bytes())
+
+        # 2. 16-bit / 48 kHz 12-ch WAV with noise-floor pair backed up using include_silent=True
+        wav_16 = generate_demo_tp7_wav(
+            self.tmp_dir / "Session_16bit.wav",
+            duration_seconds=0.8,
+            sample_rate=48000,
+            bit_depth=16,
+            active_pairs=(1, 4),
+            noise_floor_pairs=(2,),
+            include_cues=True,
+        )
+        res_16 = backup_wav_file(wav_16, bkp_root, backup_format="flac", include_silent=True)
+        manifest_16 = json.loads((res_16.backup_path / "manifest.json").read_text(encoding="utf-8"))
+        encoded_16 = [p["flac_filename"] for p in manifest_16["stereo_pairs"] if p["flac_filename"]]
+        self.assertEqual(len(encoded_16), 6)
+        restored_16_res = restore_backup(res_16.backup_path, output_path=self.tmp_dir / "restored_16.wav")
+        self.assertEqual(restored_16_res.restored_wav_path.read_bytes(), wav_16.read_bytes())
+
+        # 3. 32-bit PCM 12-ch WAV
+        wav_32 = generate_demo_tp7_wav(
+            self.tmp_dir / "Session_32pcm.wav",
+            duration_seconds=0.5,
+            sample_rate=48000,
+            bit_depth=32,
+            active_pairs=(1, 6),
+            noise_floor_pairs=(),
+        )
+        res_32 = backup_wav_file(wav_32, bkp_root, backup_format="flac")
+        restored_32_res = restore_backup(res_32.backup_path, output_path=self.tmp_dir / "restored_32.wav")
+        self.assertEqual(restored_32_res.restored_wav_path.read_bytes(), wav_32.read_bytes())
+
+        # 4. 32-bit IEEE Float 6-ch WAV (uses .wav.xz lossless fallback)
+        sr_f = 48000
+        n_frames_f = sr_f // 2
+        n_ch_f = 6
+        wav_f32 = self.tmp_dir / "Session_float32.wav"
+        data_bytes_f = n_frames_f * n_ch_f * 4
+        riff_size_f = 36 + data_bytes_f
+        hdr_f = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            riff_size_f,
+            b"WAVE",
+            b"fmt ",
+            16,
+            3,  # IEEE_FLOAT
+            n_ch_f,
+            sr_f,
+            sr_f * n_ch_f * 4,
+            n_ch_f * 4,
+            32,
+            b"data",
+            data_bytes_f,
+        )
+        buf_f = bytearray(data_bytes_f)
+        for i in range(n_frames_f):
+            val = 0.25 * math.sin(2.0 * math.pi * 220.0 * (i / sr_f))
+            # Pair 1 (ch 0, 1) active; Pair 2 & 3 digital zero
+            struct.pack_into("<ff", buf_f, i * n_ch_f * 4, val, -val)
+        wav_f32.write_bytes(hdr_f + bytes(buf_f))
+
+        res_f32 = backup_wav_file(wav_f32, bkp_root, backup_format="flac")
+        manifest_f32 = json.loads((res_f32.backup_path / "manifest.json").read_text(encoding="utf-8"))
+        stem_f32 = next(p["flac_filename"] for p in manifest_f32["stereo_pairs"] if p["flac_filename"])
+        self.assertTrue(str(stem_f32).endswith(".wav.xz"))
+        restored_f32_res = restore_backup(res_f32.backup_path, output_path=self.tmp_dir / "restored_f32.wav")
+        self.assertEqual(restored_f32_res.restored_wav_path.read_bytes(), wav_f32.read_bytes())
+
+    def test_backup_direct_inspect_convert_and_cli_roundtrip(self) -> None:
+        """Verify CLI `backup`/`restore`/`inspect`/`convert` & directory skip from .tp7/."""
+        import contextlib
+        import io
+
+        rec_dir = self.tmp_dir / "recordings"
+        rec_dir.mkdir()
+        wav_a = generate_demo_tp7_wav(
+            rec_dir / "Jam_Alpha.wav",
+            duration_seconds=1.5,
+            sample_rate=48000,
+            bit_depth=24,
+            active_pairs=(1, 3),
+            noise_floor_pairs=(),
+            include_cues=True,
+        )
+        wav_b = generate_demo_tp7_wav(
+            rec_dir / "sub" / "Jam_Beta.wav",
+            duration_seconds=1.0,
+            sample_rate=48000,
+            bit_depth=24,
+            active_pairs=(2,),
+            noise_floor_pairs=(),
+        )
+
+        # CLI `backup` on directory skips any .tp7/ subfolders and outputs valid JSON
+        out_dir = self.tmp_dir / "cli_backups"
+        buf_bkp = io.StringIO()
+        with contextlib.redirect_stdout(buf_bkp):
+            rc = cli_main(["backup", str(rec_dir), "-o", str(out_dir), "--profile", "opxy", "--json"])
+        self.assertEqual(rc, 0)
+        bkp_json = json.loads(buf_bkp.getvalue())
+        self.assertEqual(bkp_json["backed_up"], 2)
+        self.assertEqual(bkp_json["skipped"], 0)
+        alpha_tp7 = out_dir / "Jam_Alpha.tp7"
+        beta_tp7 = out_dir / "sub" / "Jam_Beta.tp7"
+        self.assertTrue((alpha_tp7 / "manifest.json").is_file())
+        self.assertTrue((beta_tp7 / "manifest.json").is_file())
+
+        # Direct analyze_tp7_wav and create_projects_from_wav via manifest.json resolve project_name cleanly
+        analysis_tp7 = analyze_tp7_wav(alpha_tp7, profile="opxy")
+        self.assertEqual([p.pair_index for p in analysis_tp7.active_pairs], [1, 3])
+        self.assertEqual(len(analysis_tp7.cue_markers), 2)
+
+        daw_out = self.tmp_dir / "daw_from_tp7"
+        proj_res = create_projects_from_wav(
+            ProjectConfig(
+                source_wav=alpha_tp7 / "manifest.json",
+                output_dir=daw_out,
+                daw="both",
+                align_grid=True,
+            )
+        )
+        self.assertEqual(proj_res.project_name, "Jam_Alpha")
+        self.assertIsNotNone(proj_res.ableton_als_path)
+        assert proj_res.ableton_als_path is not None
+        self.assertTrue(proj_res.ableton_als_path.is_file())
+        self.assertIsNotNone(proj_res.logic_bundle_path)
+        assert proj_res.logic_bundle_path is not None
+        self.assertTrue(proj_res.logic_bundle_path.is_dir())
+
+        # CLI `inspect` and `convert` on .tp7/ directory + `restore` back to bit-identical WAV
+        buf_insp = io.StringIO()
+        with contextlib.redirect_stdout(buf_insp):
+            self.assertEqual(cli_main(["inspect", str(alpha_tp7), "--json"]), 0)
+        insp_data = json.loads(buf_insp.getvalue())
+        self.assertEqual(insp_data["active_pair_count"], 2)
+
+        buf_conv = io.StringIO()
+        with contextlib.redirect_stdout(buf_conv):
+            self.assertEqual(
+                cli_main(["convert", str(alpha_tp7), "-d", "ableton", "-o", str(self.tmp_dir / "cli_als"), "--json"]),
+                0,
+            )
+        conv_data = json.loads(buf_conv.getvalue())
+        self.assertTrue(Path(conv_data["ableton_als_path"]).is_file())
+
+        restored_wav = self.tmp_dir / "restored_alpha.wav"
+        buf_rest = io.StringIO()
+        with contextlib.redirect_stdout(buf_rest):
+            self.assertEqual(cli_main(["restore", str(alpha_tp7), "-o", str(restored_wav), "--json"]), 0)
+        rest_data = json.loads(buf_rest.getvalue())
+        self.assertEqual(Path(rest_data["restored_wav_path"]).read_bytes(), wav_a.read_bytes())
+        self.assertTrue(wav_b.is_file())
+
+        # Completions include backup & restore subcommands
+        for shell in ("bash", "zsh", "fish"):
+            buf_c = io.StringIO()
+            with contextlib.redirect_stdout(buf_c):
+                self.assertEqual(cli_main(["completions", shell]), 0)
+            script = buf_c.getvalue()
+            self.assertIn("backup", script)
+            self.assertIn("restore", script)
+
+    def test_tp7_mtp_single_session_backup_and_wavpack_errors(self) -> None:
+        """Verify single-session TP-7 MTP batch backup, incremental skip, --flat, and WavPack behavior."""
+        src_1 = generate_demo_tp7_wav(
+            self.tmp_dir / "src_1.wav",
+            duration_seconds=0.6,
+            sample_rate=48000,
+            bit_depth=16,
+            active_pairs=(1,),
+            noise_floor_pairs=(),
+        )
+        src_2 = generate_demo_tp7_wav(
+            self.tmp_dir / "src_2.wav",
+            duration_seconds=0.6,
+            sample_rate=48000,
+            bit_depth=16,
+            active_pairs=(2,),
+            noise_floor_pairs=(),
+        )
+        f1 = TP7DeviceFile(
+            file_id=10,
+            filename="2026-01-29_100000_jam1.wav",
+            size_bytes=src_1.stat().st_size,
+            folder_path="recordings",
+        )
+        f2 = TP7DeviceFile(
+            file_id=11,
+            filename="2026-01-29_110000_jam2.wav",
+            size_bytes=src_2.stat().st_size,
+            folder_path="recordings/live",
+        )
+        payloads = {10: src_1.read_bytes(), 11: src_2.read_bytes()}
+
+        state = {"opens": 0, "releases": 0, "downloads": 0}
+
+        class _FakeLib:
+            def LIBMTP_Release_Device(self, _dev: object) -> None:
+                state["releases"] += 1
+
+        fake_lib = _FakeLib()
+
+        def _fake_open(_lib: object) -> object:
+            state["opens"] += 1
+            return object()
+
+        def _fake_dl(_lib: object, _dev: object, tp7_file: TP7DeviceFile, dl_dir: Path, **_kw: object) -> tuple[Path, bool]:
+            state["downloads"] += 1
+            dst = dl_dir / tp7_file.filename
+            dst.write_bytes(payloads[tp7_file.file_id])
+            return dst, False
+
+        dest = self.tmp_dir / "tp7_archives"
+        with (
+            mock.patch("stlipseven.mtp._load_libmtp", return_value=fake_lib),
+            mock.patch("stlipseven.mtp._open_libmtp_device", side_effect=_fake_open),
+            mock.patch("stlipseven.mtp._list_wav_files_via_lib", return_value=[f1, f2]),
+            mock.patch("stlipseven.mtp._download_tp7_file_in_session", side_effect=_fake_dl),
+        ):
+            results_1 = backup_tp7_recordings(dest, selector="all")
+            self.assertEqual(len(results_1), 2)
+            self.assertEqual(state["opens"], 1)
+            self.assertEqual(state["releases"], 1)
+            self.assertEqual(state["downloads"], 2)
+            self.assertTrue((dest / "2026-01-29_100000_jam1.tp7" / "manifest.json").is_file())
+            self.assertTrue((dest / "live" / "2026-01-29_110000_jam2.tp7" / "manifest.json").is_file())
+
+            # Second pass increments opens=2, releases=2, but downloads stays 2 (both skipped!)
+            results_2 = backup_tp7_recordings(dest, selector="all")
+            self.assertTrue(all(r.skipped for r in results_2))
+            self.assertEqual(state["opens"], 2)
+            self.assertEqual(state["releases"], 2)
+            self.assertEqual(state["downloads"], 2)
+
+            # Force + flat mode writes directly in `dest/` and re-downloads both
+            results_3 = backup_tp7_recordings(dest, selector="all", preserve_subfolders=False, force=True)
+            self.assertFalse(any(r.skipped for r in results_3))
+            self.assertEqual(state["downloads"], 4)
+            self.assertTrue((dest / "2026-01-29_110000_jam2.tp7" / "manifest.json").is_file())
+
+            # Comma-separated multi-ID selection runs in a single MTP session preserving order
+            self.assertEqual([f.file_id for f in select_tp7_files([f1, f2], "11,10")], [11, 10])
+            results_multi = backup_tp7_recordings(dest, selector="10,11", force=True)
+            self.assertEqual(len(results_multi), 2)
+            self.assertEqual(state["opens"], 4)
+            self.assertEqual(state["releases"], 4)
+            self.assertEqual(state["downloads"], 6)
+
+        # WavPack missing binary raises actionable BackupError; mocked binary roundtrips
+        with mock.patch("stlipseven.backup.find_audio_binary", return_value=None):
+            with self.assertRaises(BackupError) as ctx:
+                backup_wav_file(src_1, self.tmp_dir / "wv_out", backup_format="wv")
+            self.assertIn("brew install wavpack", str(ctx.exception))
+
+        def _fake_wv_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            bin_name = Path(cmd[0]).name
+            if bin_name == "wavpack":
+                out_p = Path(cmd[cmd.index("-o") + 1])
+                in_p = Path(cmd[cmd.index("-o") - 1])
+                out_p.write_bytes(b"wvpkFAKE" + in_p.read_bytes())
+            elif bin_name == "wvunpack":
+                out_p = Path(cmd[cmd.index("-o") + 1])
+                in_p = Path(cmd[cmd.index("-o") - 1])
+                out_p.write_bytes(in_p.read_bytes()[8:])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch("stlipseven.backup.find_audio_binary", side_effect=lambda name: f"/opt/homebrew/bin/{name}"),
+            mock.patch("stlipseven.backup.subprocess.run", side_effect=_fake_wv_run),
+        ):
+            wv_res = backup_wav_file(src_1, self.tmp_dir / "wv_out", backup_format="wv")
+            self.assertEqual(wv_res.backup_format, "wv")
+            self.assertTrue(wv_res.backup_path.is_file())
+            wv_analysis = analyze_tp7_wav(wv_res.backup_path)
+            self.assertEqual(wv_analysis.source_path, wv_res.backup_path)
+            wv_rest = restore_backup(wv_res.backup_path, output_path=self.tmp_dir / "wv_restored.wav")
+            self.assertEqual(wv_rest.restored_wav_path.read_bytes(), src_1.read_bytes())
+
+    def test_ui_controller_and_widgets_backup_restore(self) -> None:
+        """Exercise UIController backup_wav/restore_backup/tp7_backup + BackupError + UI buttons."""
+        from stlipseven.ui.controller import UIController
+
+        wav = generate_demo_tp7_wav(
+            self.tmp_dir / "UI_Backup_Test.wav",
+            duration_seconds=1.0,
+            sample_rate=48000,
+            bit_depth=16,
+            active_pairs=(1, 3),
+            noise_floor_pairs=(),
+        )
+        ctrl = UIController()
+        bkp_dir = self.tmp_dir / "ui_backups"
+
+        events_bkp: list[dict[str, object]] = []
+        res_ev = ctrl.dispatch(
+            {"operation": "backup_wav", "params": {"wav_path": str(wav), "output_dir": str(bkp_dir)}, "request_id": "b1"},
+            on_event=events_bkp.append,
+        )
+        self.assertEqual(res_ev["event"], "result")
+        tp7_bkp_path = Path(str(res_ev["data"]["backup_path"]))
+        self.assertTrue((tp7_bkp_path / "manifest.json").is_file())
+        self.assertTrue(any(ev.get("stage") == "backup" for ev in events_bkp if ev.get("event") == "stage"))
+
+        # Inspect & reapply_analysis on .tp7/ directory (tests .exists() instead of .is_file())
+        insp_ev = ctrl.dispatch({"operation": "inspect_wav", "params": {"wav_path": str(tp7_bkp_path)}, "request_id": "i1"})
+        self.assertEqual(insp_ev["event"], "result")
+        reapply_ev = ctrl.dispatch(
+            {"operation": "reapply_analysis", "params": {"profile": "opxy", "tempo_track": 3}, "request_id": "r1"}
+        )
+        self.assertEqual(reapply_ev["event"], "result")
+        self.assertEqual(reapply_ev["data"]["tempo_pair_index"], 3)
+
+        # Restore via UIController
+        restored_out = self.tmp_dir / "ui_restored.wav"
+        rest_ev = ctrl.dispatch(
+            {
+                "operation": "restore_backup",
+                "params": {"backup_path": str(tp7_bkp_path), "output_path": str(restored_out)},
+                "request_id": "rs1",
+            }
+        )
+        self.assertEqual(rest_ev["event"], "result")
+        self.assertEqual(restored_out.read_bytes(), wav.read_bytes())
+
+        # BackupError maps cleanly to BACKUP_ERROR
+        err_ev = ctrl.dispatch(
+            {"operation": "restore_backup", "params": {"backup_path": str(self.tmp_dir / "not_a_backup.bin")}, "request_id": "e1"}
+        )
+        self.assertEqual(err_ev["event"], "error")
+        self.assertEqual(err_ev["code"], "BACKUP_ERROR")
+
+        # tp7_backup aggregates BackupResult items cleanly
+        fake_res = BackupResult(
+            source_label="2026-01-29_jam.wav",
+            backup_path=tp7_bkp_path,
+            backup_format="flac",
+            original_size_bytes=1000,
+            compressed_size_bytes=400,
+            active_pair_count=2,
+            total_pair_count=6,
+            skipped=False,
+        )
+        with mock.patch("stlipseven.mtp.backup_tp7_recordings", return_value=[fake_res]):
+            tp7_bkp_ev = ctrl.dispatch(
+                {"operation": "tp7_backup", "params": {"output_dir": str(bkp_dir), "selector": "all"}, "request_id": "t1"}
+            )
+        self.assertEqual(tp7_bkp_ev["event"], "result")
+        self.assertEqual(tp7_bkp_ev["data"]["backed_up"], 1)
+        self.assertEqual(tp7_bkp_ev["data"]["savings_percent"], 60.0)
 
 
 if __name__ == "__main__":

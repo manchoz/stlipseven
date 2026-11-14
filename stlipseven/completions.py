@@ -68,7 +68,7 @@ def _collect_parser_spec(
                         dest=action.dest,
                         choices=choices,
                         help_text=_clean_help(action.help),
-                        is_wav=action.dest in ("wav_file", "output_wav"),
+                        is_wav=action.dest in ("wav_file", "output_wav", "source", "backup_path"),
                     )
                 )
         subcommands.append(
@@ -99,7 +99,7 @@ def _action_to_option_spec(action: argparse.Action) -> _OptionSpec:
         choices=choices,
         help_text=_clean_help(action.help),
         is_dir=(action.dest == "output_dir"),
-        is_file=(action.dest in ("wav_file", "output_wav")),
+        is_file=(action.dest in ("wav_file", "output_wav", "output", "source", "backup_path")),
     )
 
 
@@ -136,8 +136,10 @@ def generate_bash_completion(parser: argparse.ArgumentParser) -> str:
                 body = f'COMPREPLY=( $(compgen -W "{words}" -- "$cur") ); return 0'
             elif opt.is_dir:
                 body = 'COMPREPLY=( $(compgen -d -- "$cur") ); return 0'
-            else:
+            elif opt.is_file:
                 body = 'COMPREPLY=( $(compgen -f -- "$cur") ); return 0'
+            else:
+                body = 'COMPREPLY=(); return 0'
             prev_cases.append(f"                {pat}) {body} ;;")
 
         pos_lines: list[str] = []
@@ -151,8 +153,7 @@ def generate_bash_completion(parser: argparse.ArgumentParser) -> str:
             )
         elif any(p.is_wav for p in sc.positionals):
             pos_lines.append(
-                '            COMPREPLY=( $(compgen -f -X \'!*.[wW][aA][vV]\' -- "$cur") $(compgen -d -- "$cur") )\n'
-                '            return 0'
+                '            COMPREPLY=( $(compgen -f -X \'!*.[wW][aA][vV]\' -- "$cur") $(compgen -f -X \'!*.[wW][vV]\' -- "$cur") $(compgen -d -- "$cur") )'
             )
 
         prev_block = ""
@@ -258,7 +259,7 @@ def generate_zsh_completion(parser: argparse.ArgumentParser) -> str:
             if pos.choices:
                 arg_specs.append(f"'{idx}:{desc}:({' '.join(pos.choices)})'")
             elif pos.is_wav:
-                arg_specs.append(f"'{idx}:{desc}:_files -g \"*.wav *.WAV\"'")
+                arg_specs.append(f"'{idx}:{desc}:_files -g \"*.wav *.WAV *.wv *.WV\"'")
             else:
                 arg_specs.append(f"'{idx}:{desc}: '")
 
@@ -356,8 +357,10 @@ def generate_fish_completion(parser: argparse.ArgumentParser) -> str:
                     parts.append(f"-x -a '{' '.join(opt.choices)}'")
                 elif opt.is_dir:
                     parts.append("-x -a '(__fish_complete_directories)'")
-                else:
+                elif opt.is_file:
                     parts.append("-r")
+                else:
+                    parts.append("-x")
             if opt.help_text:
                 parts.append(f"-d '{_escape_fish(opt.help_text)}'")
             lines.append(" ".join(parts))

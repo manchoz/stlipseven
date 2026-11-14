@@ -22,15 +22,19 @@ from . import __version__
 from .audio import WavFormatError, generate_demo_tp7_wav
 from .completions import generate_completion
 from .core import (
+    BackupError,
     NoActiveAudioTracksError,
     analyze_tp7_wav,
+    backup_wav_file,
     create_projects_from_tp7,
     create_projects_from_wav,
+    restore_backup,
 )
-from .models import ProjectConfig, ProjectResult, WavAnalysis
+from .models import BackupResult, ProjectConfig, ProjectResult, RestoreResult, WavAnalysis
 from .mtp import (
     _ACTIVE_CANCELLED_WORKER,
     TP7MtpError,
+    backup_tp7_recordings,
     detect_te_usb_devices,
     download_tp7_wav,
     get_last_tp7_header_map,
@@ -40,6 +44,7 @@ from .mtp import (
     list_tp7_wav_files,
     query_tp7_midi_greet,
 )
+from .ui import add_ui_arguments, launch_from_namespace
 
 
 def _parse_tp7_filename_datetime(filename: str) -> str | None:
@@ -409,16 +414,16 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. `convert` subcommand
     p_convert = subparsers.add_parser(
         "convert",
-        help="Convert a TP-7 multitrack WAV (local file or via MTP from TP-7) into Ableton/Logic project(s).",
+        help="Convert a TP-7 multitrack WAV, .tp7/ backup, or .wv archive into Ableton/Logic project(s).",
     )
     _add_convert_arguments(p_convert)
 
     # 2. `inspect` subcommand
     p_inspect = subparsers.add_parser(
         "inspect",
-        help="Inspect a TP-7 multitrack WAV file and show peak/RMS dBFS levels for all 6 stereo pairs.",
+        help="Inspect a TP-7 multitrack WAV, .tp7/ backup, or .wv archive and show levels for all stereo pairs.",
     )
-    p_inspect.add_argument("wav_file", help="Path to the TP-7 WAV file to inspect.")
+    p_inspect.add_argument("wav_file", help="Path to the TP-7 WAV file, .tp7/ backup bundle, or .wv archive to inspect.")
     p_inspect.add_argument(
         "-t",
         "--threshold-db",
@@ -461,26 +466,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp7.add_argument(
         "tp7_action",
         nargs="?",
-        choices=["list", "inspect", "pull", "status"],
+        choices=["list", "inspect", "pull", "backup", "status"],
         default="list",
-        help="Action: 'list' WAV recordings, 'inspect' a remote WAV header (--peak for audio), 'pull' to disk, or 'status'.",
+        help="Action: 'list' WAV recordings, 'inspect' a remote WAV header (--peak for audio), 'pull' to disk, 'backup' losslessly, or 'status'.",
     )
     p_tp7.add_argument(
         "tp7_target",
         nargs="?",
         default=None,
-        help="Optional target for 'inspect'/'pull' ('latest', File ID, or filename substring).",
+        help="Optional target for 'inspect'/'pull'/'backup' ('latest', 'all', File ID, or filename substring).",
     )
     p_tp7.add_argument(
         "--file",
-        default="latest",
-        help="For 'inspect'/'pull': 'latest' (default), MTP File ID, or filename substring.",
+        default=None,
+        help="For 'inspect'/'pull'/'backup': 'latest' (default for inspect/pull), 'all' (default for backup), MTP File ID, or filename substring.",
     )
     p_tp7.add_argument(
         "-o",
         "--output-dir",
         default=".",
-        help="For 'pull': destination directory (default: current directory).",
+        help="For 'pull'/'backup': destination directory (default: current directory).",
+    )
+    p_tp7.add_argument(
+        "--format",
+        choices=["flac", "wv"],
+        default="flac",
+        help="For 'backup': lossless format: 'flac' (.tp7/ FLAC bundle, default) or 'wv' (WavPack single file).",
+    )
+    p_tp7.add_argument(
+        "--include-silent",
+        action="store_true",
+        help="For 'backup': also compress silent/digital-zero tracks instead of omitting them.",
+    )
+    p_tp7.add_argument(
+        "--profile",
+        choices=["default", "opxy"],
+        default="default",
+        help="For 'backup': preset track naming profile saved into manifest.json ('default' or 'opxy').",
+    )
+    p_tp7.add_argument(
+        "--force",
+        action="store_true",
+        help="For 'backup': re-compress even if an up-to-date backup already exists on disk.",
+    )
+    p_tp7.add_argument(
+        "--flat",
+        action="store_true",
+        help="For 'backup': save all backups directly into --output-dir without preserving TP-7 subfolders.",
     )
     p_tp7.add_argument(
         "--sort",
@@ -514,9 +546,78 @@ def build_parser() -> argparse.ArgumentParser:
         "--threshold-db",
         type=float,
         default=-70.0,
-        help="For 'inspect --peak': silence threshold in dBFS (default: -70.0).",
+        help="For 'inspect --peak'/'backup': silence threshold in dBFS (default: -70.0).",
     )
     p_tp7.add_argument("--json", action="store_true", help="Output as JSON.")
+
+    # 3b. `backup` subcommand (local WAV -> lossless .tp7/ or .wv)
+    p_backup = subparsers.add_parser(
+        "backup",
+        help="Losslessly compress local TP-7 multitrack WAV file(s) into .tp7/ (FLAC) or .wv (WavPack).",
+    )
+    p_backup.add_argument(
+        "source",
+        help="Path to a TP-7 multitrack WAV file or a directory containing WAV recordings.",
+    )
+    p_backup.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="Destination directory for backups (default: next to the source WAV).",
+    )
+    p_backup.add_argument(
+        "--format",
+        choices=["flac", "wv"],
+        default="flac",
+        help="Lossless backup format: 'flac' (<stem>.tp7/ bundle, default) or 'wv' (WavPack single file).",
+    )
+    p_backup.add_argument(
+        "-t",
+        "--threshold-db",
+        type=float,
+        default=-70.0,
+        help="Silence detection threshold in dBFS for omitting silent pairs in .tp7/ bundles (default: -70.0).",
+    )
+    p_backup.add_argument(
+        "--include-silent",
+        action="store_true",
+        help="Also compress silent/digital-zero stereo pairs instead of omitting them.",
+    )
+    p_backup.add_argument(
+        "--profile",
+        choices=["default", "opxy"],
+        default="default",
+        help="Preset track naming profile saved into manifest.json ('default' or 'opxy').",
+    )
+    p_backup.add_argument(
+        "--track-name",
+        action="append",
+        metavar="PAIR=NAME",
+        help="Custom name for a stereo pair (1..6) saved into manifest.json.",
+    )
+    p_backup.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-compress even if an up-to-date backup already exists.",
+    )
+    p_backup.add_argument("--json", action="store_true", help="Output backup result(s) as JSON.")
+
+    # 3c. `restore` subcommand (.tp7/ or .wv -> bit-exact multitrack WAV)
+    p_restore = subparsers.add_parser(
+        "restore",
+        help="Restore a .tp7/ FLAC bundle or .wv WavPack archive back into a multitrack WAV.",
+    )
+    p_restore.add_argument(
+        "backup_path",
+        help="Path to a .tp7/ backup directory, its manifest.json, or a .wv WavPack archive.",
+    )
+    p_restore.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Output WAV path or directory (default: next to the backup with the original filename).",
+    )
+    p_restore.add_argument("--json", action="store_true", help="Output restore result as JSON.")
 
     # 4. `demo-wav` subcommand
     p_demo = subparsers.add_parser(
@@ -555,7 +656,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated list of active stereo pairs 1..6 (default: '1,3,5').",
     )
 
-    # 5. `completions` subcommand
+    # 5. `ui` subcommand
+    p_ui = subparsers.add_parser(
+        "ui",
+        help="Launch the optional PyQt6 Teenage Engineering Field desktop UI.",
+        description=(
+            "Launch the StlipSeven desktop UI (requires optional PyQt6 dependency: "
+            'uv tool install "stlipseven[ui]" or pip install "stlipseven[ui]").'
+        ),
+    )
+    add_ui_arguments(p_ui)
+
+    # 6. `completions` subcommand
     p_completions = subparsers.add_parser(
         "completions",
         help="Generate shell completion script for bash, zsh, or fish.",
@@ -566,7 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target shell ('bash', 'zsh', or 'fish').",
     )
 
-    # 6. `help` subcommand (extended recursive help)
+    # 7. `help` subcommand (extended recursive help)
     p_help = subparsers.add_parser(
         "help",
         help="Show extended help for all commands recursively.",
@@ -578,7 +690,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional subcommand name to show extended help for.",
     )
 
-    # 7. `examples` subcommand
+    # 8. `examples` subcommand
     p_examples = subparsers.add_parser(
         "examples",
         help="Show curated usage examples by workflow.",
@@ -588,7 +700,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=list(_EXAMPLE_SECTIONS.keys()),
         default=None,
-        help="Optional topic to filter examples ('convert', 'tp7', 'daw', 'inspect', 'completions').",
+        help="Optional topic to filter examples ('convert', 'tp7', 'backup', 'daw', 'inspect', 'ui', 'completions').",
     )
 
     return parser
@@ -671,7 +783,7 @@ def _handle_convert(args: argparse.Namespace) -> int:
             _open_generated_projects(result)
         return 0
 
-    except (FileNotFoundError, WavFormatError, NoActiveAudioTracksError, TP7MtpError, ValueError) as exc:
+    except (FileNotFoundError, WavFormatError, NoActiveAudioTracksError, TP7MtpError, BackupError, ValueError) as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}, indent=2))
         else:
@@ -691,7 +803,7 @@ def _handle_inspect(args: argparse.Namespace) -> int:
             profile=args.profile,
             tempo_track=args.tempo_track,
         )
-    except (FileNotFoundError, WavFormatError, ValueError) as exc:
+    except (FileNotFoundError, WavFormatError, BackupError, ValueError) as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}, indent=2))
         else:
@@ -861,7 +973,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
             return 0
 
         if action == "inspect":
-            target_sel = args.tp7_target or args.file
+            target_sel = args.tp7_target or args.file or "latest"
             info = inspect_tp7_wav_remote(
                 selector=target_sel,
                 peak=args.peak,
@@ -917,7 +1029,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
             return 0
 
         if action == "pull":
-            target_sel = args.tp7_target or args.file
+            target_sel = args.tp7_target or args.file or "latest"
             progress_bar = None if args.json else _TransferProgressBar()
             try:
                 local_path, tp7_file = download_tp7_wav(
@@ -941,7 +1053,83 @@ def _handle_tp7(args: argparse.Namespace) -> int:
             else:
                 print(f"Downloaded '{tp7_file.display_path}' -> {local_path}")
             return 0
-    except TP7MtpError as exc:
+
+        if action == "backup":
+            if not math.isfinite(args.threshold_db):
+                raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
+            target_sel = args.tp7_target or args.file or "all"
+            active_bar: list[_TransferProgressBar | None] = [None]
+
+            def _on_tp7_backup_stage(msg: str) -> None:
+                if active_bar[0] is not None:
+                    active_bar[0].finish()
+                    active_bar[0] = None
+                if not args.json:
+                    print(f"-> {msg}")
+                    if "Downloading " in msg:
+                        active_bar[0] = _TransferProgressBar()
+
+            def _on_tp7_backup_progress(sent: int, total: int) -> None:
+                if active_bar[0] is not None:
+                    active_bar[0].update(sent, total)
+
+            try:
+                results = backup_tp7_recordings(
+                    destination_dir=args.output_dir,
+                    selector=target_sel,
+                    backup_format=args.format,
+                    threshold_db=args.threshold_db,
+                    include_silent=args.include_silent,
+                    profile=args.profile,
+                    preserve_subfolders=not args.flat,
+                    force=args.force,
+                    on_stage=_on_tp7_backup_stage,
+                    on_file_progress=None if args.json else _on_tp7_backup_progress,
+                )
+            finally:
+                if active_bar[0] is not None:
+                    active_bar[0].finish()
+
+            total_src = sum(r.original_size_bytes for r in results)
+            total_bkp = sum(r.compressed_size_bytes for r in results)
+            saved = max(0, total_src - total_bkp)
+            pct = (saved / total_src * 100.0) if total_src > 0 else 0.0
+            backed_up_count = sum(1 for r in results if not r.skipped)
+            skipped_count = sum(1 for r in results if r.skipped)
+
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "backups": [r.to_dict() for r in results],
+                            "backed_up": backed_up_count,
+                            "skipped": skipped_count,
+                            "original_size_bytes": total_src,
+                            "compressed_size_bytes": total_bkp,
+                            "saved_bytes": saved,
+                            "savings_percent": round(pct, 2),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print()
+                for r in results:
+                    tag = "SKIPPED" if r.skipped else "BACKED UP"
+                    src_mb = r.original_size_bytes / (1024 * 1024)
+                    bkp_mb = r.compressed_size_bytes / (1024 * 1024)
+                    print(
+                        f"  [{tag:<9s}] {r.backup_path}  "
+                        f"({src_mb:.2f} MB -> {bkp_mb:.2f} MB, -{r.savings_percent:.1f}%)"
+                    )
+                src_tot_mb = total_src / (1024 * 1024)
+                bkp_tot_mb = total_bkp / (1024 * 1024)
+                print(
+                    f"\nTP-7 backup complete: {backed_up_count} backed up, {skipped_count} skipped | "
+                    f"Total: {src_tot_mb:.2f} MB -> {bkp_tot_mb:.2f} MB (saved {pct:.1f}%)."
+                )
+            return 0
+    except (TP7MtpError, BackupError, FileNotFoundError, WavFormatError, ValueError) as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}, indent=2))
         else:
@@ -949,6 +1137,149 @@ def _handle_tp7(args: argparse.Namespace) -> int:
         return 1
 
     return 0
+
+
+def _collect_local_wavs(directory: Path) -> list[Path]:
+    """Collect TP-7 multitrack WAV files in a directory without entering backups or DAW projects."""
+    skip_suffixes = (".tp7", ".logicx", " project", " logic project")
+    wavs: list[Path] = []
+    for p in sorted(directory.rglob("*")):
+        if not p.is_file() or p.suffix.lower() != ".wav":
+            continue
+        rel_parts = p.relative_to(directory).parts[:-1]
+        if any(part.lower().endswith(skip_suffixes) or part == "_tp7_downloads" for part in rel_parts):
+            continue
+        wavs.append(p)
+    return wavs
+
+
+def _print_backup_result(res: BackupResult) -> None:
+    src_mb = res.original_size_bytes / (1024 * 1024)
+    bkp_mb = res.compressed_size_bytes / (1024 * 1024)
+    tag = "SKIPPED (up to date)" if res.skipped else "BACKED UP"
+    print(f"{tag}: {res.source_label} -> {res.backup_path}")
+    print(
+        f"  Format: {res.backup_format} | "
+        f"Active tracks: {res.active_pair_count}/{res.total_pair_count} | "
+        f"Size: {src_mb:.2f} MB -> {bkp_mb:.2f} MB (saved {res.savings_percent:.1f}%)"
+    )
+
+
+def _handle_backup(args: argparse.Namespace) -> int:
+    try:
+        if not math.isfinite(args.threshold_db):
+            raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
+        track_names = _parse_track_names(args.track_name)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    src = Path(args.source).expanduser().resolve()
+    try:
+        if src.is_dir():
+            wavs = _collect_local_wavs(src)
+            if not wavs:
+                raise FileNotFoundError(f"No .wav files found in directory: {src}")
+            base_out = Path(args.output_dir).expanduser().resolve() if args.output_dir else src
+            results: list[BackupResult] = []
+            for idx, wav in enumerate(wavs, start=1):
+                rel_parent = wav.relative_to(src).parent
+                target_out = base_out / rel_parent
+                if not args.json:
+                    print(f"[{idx}/{len(wavs)}] {wav.relative_to(src)}")
+                res = backup_wav_file(
+                    wav_path=wav,
+                    output_dir=target_out,
+                    backup_format=args.format,
+                    threshold_db=args.threshold_db,
+                    include_silent=args.include_silent,
+                    profile=args.profile,
+                    track_names=track_names,
+                    force=args.force,
+                    on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+                )
+                results.append(res)
+            total_src = sum(r.original_size_bytes for r in results)
+            total_bkp = sum(r.compressed_size_bytes for r in results)
+            saved = max(0, total_src - total_bkp)
+            pct = (saved / total_src * 100.0) if total_src > 0 else 0.0
+            backed_up_count = sum(1 for r in results if not r.skipped)
+            skipped_count = sum(1 for r in results if r.skipped)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "source_dir": str(src),
+                            "results": [r.to_dict() for r in results],
+                            "backed_up": backed_up_count,
+                            "skipped": skipped_count,
+                            "original_size_bytes": total_src,
+                            "compressed_size_bytes": total_bkp,
+                            "saved_bytes": saved,
+                            "savings_percent": round(pct, 2),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"\nBackup complete: {backed_up_count} backed up, {skipped_count} skipped | "
+                    f"Total: {total_src / (1024 * 1024):.2f} MB -> {total_bkp / (1024 * 1024):.2f} MB (saved {pct:.1f}%)."
+                )
+            return 0
+
+        if not src.is_file():
+            raise FileNotFoundError(f"WAV file or directory not found: {src}")
+        out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else src.parent
+        res = backup_wav_file(
+            wav_path=src,
+            output_dir=out_dir,
+            backup_format=args.format,
+            threshold_db=args.threshold_db,
+            include_silent=args.include_silent,
+            profile=args.profile,
+            track_names=track_names,
+            force=args.force,
+            on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+        )
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            _print_backup_result(res)
+        return 0
+    except (FileNotFoundError, WavFormatError, BackupError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _handle_restore(args: argparse.Namespace) -> int:
+    try:
+        res: RestoreResult = restore_backup(
+            backup_path=args.backup_path,
+            output_path=args.output,
+            on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+        )
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            out_mb = res.file_size_bytes / (1024 * 1024)
+            print(
+                f"Restored ({res.backup_format}, {res.num_channels}ch {res.bit_depth}-bit / "
+                f"{res.sample_rate} Hz): {res.restored_wav_path} ({out_mb:.2f} MB)"
+            )
+        return 0
+    except (FileNotFoundError, WavFormatError, BackupError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _handle_demo_wav(args: argparse.Namespace) -> int:
@@ -998,7 +1329,18 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("List recordings with Format & BPM columns, newest first", "stlipseven tp7 list -l --sort date --desc"),
             ("Inspect the latest remote WAV header + 1s audio peak scan", "stlipseven tp7 inspect latest --peak"),
             ("Download a recording by MTP File ID to ./recordings", "stlipseven tp7 pull 2 -o ./recordings"),
+            ("Losslessly back up all recordings from TP-7 into ./tp7_backups", "stlipseven tp7 backup -o ./tp7_backups"),
             ("Pull the latest TP-7 recording and create DAW projects directly", "stlipseven --from-tp7 --tp7-file latest"),
+        ),
+    ),
+    "backup": (
+        "Lossless Compression & Archiving",
+        (
+            ("Compress a local WAV recording into a <stem>.tp7/ FLAC bundle", "stlipseven backup recording.wav -o ./backups"),
+            ("Compress a recording as a single .wv WavPack archive (requires `wavpack`)", "stlipseven backup recording.wav --format wv"),
+            ("Back up all TP-7 recordings over USB MTP incrementally in one session", "stlipseven tp7 backup -o ./tp7_backups"),
+            ("Convert a compressed .tp7/ or .wv backup straight into Ableton & Logic", "stlipseven convert ./backups/recording.tp7 -o ./projects"),
+            ("Restore a .tp7/ or .wv backup bit-identically back to multitrack .wav", "stlipseven restore ./backups/recording.tp7 -o ./restored.wav"),
         ),
     ),
     "daw": (
@@ -1015,6 +1357,15 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Inspect a local 12ch/6ch WAV (levels, tempo, key, cue markers)", "stlipseven inspect recording.wav"),
             ("Inspect with OP-XY naming and output JSON", "stlipseven inspect recording.wav --profile opxy --json"),
             ("Generate a synthetic 12-channel 24-bit/48kHz test WAV", "stlipseven demo-wav TP7_Demo.wav --duration 8 --active-pairs 1,3,5"),
+        ),
+    ),
+    "ui": (
+        "Teenage Engineering Field Desktop UI",
+        (
+            ("Launch the Field White desktop console", "stlipseven ui"),
+            ("Open a local WAV directly in Field Black theme", "stlipseven ui recording.wav --theme black"),
+            ("Launch Compact Vertical Field Strip in TP-7 USB mode", "stlipseven ui --compact --from-tp7"),
+            ("Launch standalone UI entry point with OP-XY profile", "stlipseven-ui recording.wav --profile opxy -d ableton"),
         ),
     ),
     "completions": (
@@ -1040,6 +1391,10 @@ def _format_examples(topic: str | None = None) -> str:
             lines.append(f"  {cmd}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks) + "\n"
+
+
+def _handle_ui(args: argparse.Namespace) -> int:
+    return launch_from_namespace(args)
 
 
 def _handle_examples(args: argparse.Namespace) -> int:
@@ -1097,7 +1452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Convenience shorthand: if the first argument is not a known subcommand
     # and isn't -h/--help/-V/--version, treat it as `stlipseven convert ...`
-    known_subcommands = {"convert", "inspect", "tp7", "demo-wav", "completions", "help", "examples"}
+    known_subcommands = {"convert", "inspect", "tp7", "backup", "restore", "demo-wav", "ui", "completions", "help", "examples"}
     if (
         raw_args
         and raw_args[0] not in known_subcommands
@@ -1118,8 +1473,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_inspect(args)
         if args.command == "tp7":
             return _handle_tp7(args)
+        if args.command == "backup":
+            return _handle_backup(args)
+        if args.command == "restore":
+            return _handle_restore(args)
         if args.command == "demo-wav":
             return _handle_demo_wav(args)
+        if args.command == "ui":
+            return _handle_ui(args)
         if args.command == "completions":
             return _handle_completions(args)
         if args.command == "help":
