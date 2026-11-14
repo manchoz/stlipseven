@@ -41,6 +41,7 @@
 - **Unique List & Pointee IDs**: Every sibling XML child element with an `Id` attribute must be unique within its parent container, and all `AutomationTarget` / `ModulationTarget` / `Pointee` IDs across cloned `<AudioTrack>` elements must be remapped (`_remap_track_pointee_ids`) below `NextPointeeId` (prevents Live's `(Non-unique list ids)` load error).
 - **Tempo Updates**: Updating `<Tempo/Manual>` alone is not enough when Live's `DefaultLiveSet.als` template is cloned; you must also update `<FloatEvent>` values inside `<MainTrack>` / `<MasterTrack>`'s Tempo `<AutomationEnvelope>` (matched by `AutomationTarget[@Id]` -> `EnvelopeTarget/PointeeId`) and `<Scenes/Scene/Tempo>`.
 - **Key & Colors**: `<ScaleInformation>` (`Root` `0..11`, `Name` `0=major`/`1=minor`) and `<InKey Value="true" />` are set globally and on each `<AudioClip>`. Active tracks receive distinct randomized palette indices (`0..69`) applied symmetrically to `<AudioTrack>/<Color>` and `<AudioClip>/<Color>`.
+- **Fallback Template Parity**: `_build_fallback_liveset_root()` (used on CI and machines without Ableton Live installed) must include any global `<LiveSet>` elements (such as `<ScaleInformation>`) updated by `generate_ableton_project()` and asserted by tests.
 
 ### Logic Pro (`.logicx`) Binary `ProjectData` Invariants (`stlipseven/logic.py`)
 Refer to `.agents/skills/logicx-binary-editing/SKILL.md` for byte-level chunk layouts before editing `stlipseven/logic.py`. Critical rules:
@@ -49,6 +50,7 @@ Refer to `.agents/skills/logicx-binary-editing/SKILL.md` for byte-level chunk la
 - Never erase the trailing 16-byte instance UUID in `Envi` (`payload[-16:]`) or the UUID trailer (`[-48:]`) in `AuCO` — `AuCO[-48:-32]` binds to `Envi[-16:]` and `AuCO[-32:-16]` routes to `Output 1-2`.
 - Keep `AuCO` length consistent with `flag_words` at `+26` (`201 + 4 * flag_words` bytes), sync the flag words (`+132 + 4 * k`) with surviving `AuCU` keys, set `No Input` (`0xFFFF` at `+94`), stereo width `(215, 0, 2)` at `+78/+86/+123`, and preserve unity fixed-point fader (`90 << 24` at `+116..119`).
 - Place `AuRg` UUID at `tail[86:102]`, `-1` sentinel at `tail[102:106]`, start frame at `head[6]` (`<Q`), frame length at `head[22]` (`<Q`), and keep `0x24` `CEvLaunchAudio` flags clean (`ev[12:16] = 0`, `ev[56:60] = 0`).
+- **No-DAW CI Test Guard**: `Alternatives/000/ProjectData` is only generated when Logic Pro is installed locally; tests inspecting `ProjectData` must guard on `pdata_path.is_file()` and verify `.logicx`/`.fcpxml` outputs in the fallback path.
 
 ### TP-7 CoreMIDI SysEx & MTP Invariants (`stlipseven/mtp.py`)
 Refer to `.agents/skills/tp7-mtp-protocol/SKILL.md` before editing `stlipseven/mtp.py`. Critical rules:

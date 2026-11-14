@@ -250,6 +250,10 @@ def _build_fallback_liveset_root() -> ET.Element:
         <OverwriteProtectionNumber Value="3077" />
         <LomId Value="0" />
         <LomIdView Value="0" />
+        <ScaleInformation>
+            <Root Value="0" />
+            <Name Value="0" />
+        </ScaleInformation>
         <Tracks>
             <AudioTrack Id="1" SelectedToolPanel="7" SelectedTransformationName="" SelectedGeneratorName="">
                 <LomId Value="0" />
