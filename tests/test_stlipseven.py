@@ -3448,6 +3448,8 @@ File ID: 105
         def _fake_wv_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
             bin_name = Path(cmd[0]).name
             if bin_name == "wavpack":
+                self.assertIn("-h", cmd)
+                self.assertIn("-x1", cmd)
                 out_p = Path(cmd[cmd.index("-o") + 1])
                 in_p = Path(cmd[cmd.index("-o") - 1])
                 out_p.write_bytes(b"wvpkFAKE" + in_p.read_bytes())

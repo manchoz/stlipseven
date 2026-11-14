@@ -212,7 +212,7 @@ def encode_wav_to_wv(src_wav: Path, dst_wv: Path) -> None:
         )
     dst_wv.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        [wavpack_bin, "-y", "-q", str(src_wav), "-o", str(dst_wv)],
+        [wavpack_bin, "-y", "-q", "-h", "-x1", str(src_wav), "-o", str(dst_wv)],
         capture_output=True,
         text=True,
         check=False,
