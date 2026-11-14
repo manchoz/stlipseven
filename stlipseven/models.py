@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 DawTarget = Literal["ableton", "logic", "both"]
+BackupFormat = Literal["flac", "wv"]
 
 CHROMATIC_NOTE_NAMES: list[str] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
@@ -315,7 +316,12 @@ class ProjectConfig:
 
     @property
     def resolved_project_name(self) -> str:
-        raw = self.project_name.strip() if self.project_name else self.source_wav.stem
+        if self.project_name:
+            raw = self.project_name.strip()
+        elif self.source_wav.name == "manifest.json" and self.source_wav.parent.name.lower().endswith(".tp7"):
+            raw = self.source_wav.parent.stem
+        else:
+            raw = self.source_wav.stem
         return sanitize_path_component(raw, fallback="TP7_Recording")
 
     def resolve_key(self, analysis: WavAnalysis) -> tuple[str, str]:
@@ -356,4 +362,70 @@ class ProjectResult:
             "logic_bundle_path": str(self.logic_bundle_path) if self.logic_bundle_path else None,
             "logic_fcpxml_path": str(self.logic_fcpxml_path) if self.logic_fcpxml_path else None,
             "logic_opentl_path": str(self.logic_opentl_path) if self.logic_opentl_path else None,
+        }
+
+
+@dataclass
+class BackupResult:
+    """Result of compressing a TP-7 multitrack WAV recording into a lossless backup."""
+
+    source_label: str
+    backup_path: Path
+    backup_format: BackupFormat
+    original_size_bytes: int
+    compressed_size_bytes: int
+    active_pair_count: int
+    total_pair_count: int
+    skipped: bool = False
+    tp7_file: TP7DeviceFile | None = None
+
+    @property
+    def saved_bytes(self) -> int:
+        return max(0, int(self.original_size_bytes) - int(self.compressed_size_bytes))
+
+    @property
+    def savings_percent(self) -> float:
+        if self.original_size_bytes <= 0:
+            return 0.0
+        return round((self.saved_bytes / float(self.original_size_bytes)) * 100.0, 2)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_label": self.source_label,
+            "backup_path": str(self.backup_path),
+            "backup_format": self.backup_format,
+            "original_size_bytes": int(self.original_size_bytes),
+            "compressed_size_bytes": int(self.compressed_size_bytes),
+            "saved_bytes": self.saved_bytes,
+            "savings_percent": self.savings_percent,
+            "active_pair_count": int(self.active_pair_count),
+            "total_pair_count": int(self.total_pair_count),
+            "skipped": bool(self.skipped),
+            "tp7_file": self.tp7_file.to_dict() if self.tp7_file is not None else None,
+        }
+
+
+@dataclass
+class RestoreResult:
+    """Result of restoring a lossless TP-7 backup back into a multitrack WAV file."""
+
+    backup_path: Path
+    restored_wav_path: Path
+    backup_format: BackupFormat
+    num_channels: int
+    sample_rate: int
+    bit_depth: int
+    num_frames: int
+    file_size_bytes: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backup_path": str(self.backup_path),
+            "restored_wav_path": str(self.restored_wav_path),
+            "backup_format": self.backup_format,
+            "num_channels": int(self.num_channels),
+            "sample_rate": int(self.sample_rate),
+            "bit_depth": int(self.bit_depth),
+            "num_frames": int(self.num_frames),
+            "file_size_bytes": int(self.file_size_bytes),
         }

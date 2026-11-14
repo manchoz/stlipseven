@@ -21,3 +21,6 @@ uv.lock
 * Project/
 * Logic Project/
 _tp7_downloads/
+*.tp7/
+*.wv
+*.flac
