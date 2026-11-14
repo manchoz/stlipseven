@@ -78,6 +78,29 @@ stlipseven ui --theme black --compact --from-tp7 --profile opxy
 stlipseven-ui recording.wav -t -65 --daw ableton -o ./Projects
 ```
 
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/console-white.png" alt="StlipSeven Field White Console (CONVERT)" width="520"><br>
+      <sub><b>Field White — Console (<code>CONVERT</code>)</b></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/tp7-usb-white.png" alt="StlipSeven Field White TP-7 USB" width="520"><br>
+      <sub><b>Field White — <code>TP-7 USB</code></b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/backup-black.png" alt="StlipSeven Field Black Backup & Restore" width="520"><br>
+      <sub><b>Field Black — <code>BACKUP</code> &amp; Restore</b></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/compact-black.png" alt="StlipSeven Field Black Compact Strip" width="230"><br>
+      <sub><b>Field Black — Compact Strip</b></sub>
+    </td>
+  </tr>
+</table>
+
 ### 2. Convert a Local TP-7 WAV
 ```bash
 # Generate both Ableton Live & Logic Pro projects (shorthand)
