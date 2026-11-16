@@ -45,6 +45,7 @@ from ..backup import (
     _read_wv_original_riff_size,
     resolve_backup_path,
 )
+from ..config import StlipSevenConfig, load_config, save_config
 from .controller import UIController
 from .icons import build_app_qicon, build_header_badge_pixmap
 from .theme import (
@@ -197,28 +198,53 @@ class StlipSevenFieldWindow(QMainWindow):
     def __init__(
         self,
         controller: UIController | None = None,
-        theme: str = "white",
-        compact: bool = False,
-        from_tp7: bool = False,
-        profile: str = "default",
-        threshold_db: float = -70.0,
-        daw: str = "both",
+        theme: str | None = None,
+        compact: bool | None = None,
+        from_tp7: bool | None = None,
+        profile: str | None = None,
+        threshold_db: float | None = None,
+        daw: str | None = None,
         output_dir: str | Path | None = None,
         wav_path: str | Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._ui_ready: bool = False
+        cfg = load_config()
+        self._init_cfg: StlipSevenConfig = cfg
         self._controller = controller or UIController()
-        self._palette: FieldPalette = get_palette(theme)
-        self._compact: bool = bool(compact)
-        self._source_mode: str = "tp7" if from_tp7 else "local"
-        self._profile: str = "opxy" if str(profile).strip().lower() == "opxy" else "default"
-        self._threshold_db: float = float(threshold_db)
-        self._daw: str = daw if daw in ("ableton", "logic", "both") else "both"
-        self._backup_format: str = "flac"
-        _resolved_init_dir = Path(output_dir).expanduser() if output_dir else Path.home()
-        self._output_dir: Path = _resolved_init_dir
-        self._backup_output_dir: Path = _resolved_init_dir
+        resolved_theme = theme if theme in ("white", "black") else cfg.theme
+        self._palette: FieldPalette = get_palette(resolved_theme)
+        self._compact: bool = cfg.compact if compact is None else bool(compact)
+        if from_tp7 is True:
+            self._source_mode: str = "tp7"
+        elif wav_path or from_tp7 is False:
+            self._source_mode = "local"
+        else:
+            self._source_mode = cfg.source_mode
+        if profile is not None:
+            self._profile: str = "opxy" if str(profile).strip().lower() == "opxy" else "default"
+        else:
+            self._profile = cfg.profile
+        self._threshold_db: float = float(threshold_db) if threshold_db is not None else float(cfg.threshold_db)
+        if daw in ("ableton", "logic", "both"):
+            self._daw: str = str(daw)
+        elif daw is None:
+            self._daw = cfg.daw
+        else:
+            self._daw = "both"
+        self._backup_format: str = cfg.backup_format
+        has_explicit_out = output_dir is not None and bool(str(output_dir).strip())
+        self._output_dir: Path = (
+            Path(output_dir).expanduser() if has_explicit_out else Path(cfg.output_dir).expanduser()  # type: ignore[arg-type]
+        )
+        self._backup_output_dir: Path = (
+            Path(output_dir).expanduser() if has_explicit_out else Path(cfg.backup_output_dir).expanduser()  # type: ignore[arg-type]
+        )
+        self._last_browse_dir: Path = Path(cfg.last_browse_dir).expanduser() if cfg.last_browse_dir else Path.home()
+        self._restore_output_dir: str = cfg.restore_output_dir
+        self._open_after: bool = bool(cfg.open_after)
+        self._controller.state.open_after = self._open_after
         self._current_wav_path: Path | None = Path(wav_path).expanduser() if wav_path else None
         init_bkp = resolve_backup_path(self._current_wav_path) if self._current_wav_path is not None else None
         self._backup_local_wav_path: Path | None = (
@@ -241,7 +267,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self._led_blink_phase: bool = False
         self._last_stage_message: str = ""
         self._tp7_notice_kind: str = "amber"
-        self._tp7_extended_view: bool = False
+        self._tp7_extended_view: bool = bool(cfg.tp7_extended_view)
         self._font_choices: list[tuple[str, str]] = ensure_field_fonts_loaded()
         active_font = get_active_mono_font_family()
         self._font_index: int = 0
@@ -263,6 +289,9 @@ class StlipSevenFieldWindow(QMainWindow):
         self._sync_backup_buttons()
         self._sync_profile_button()
         self._update_post_export_buttons()
+        if self._tp7_extended_view:
+            self._populate_tp7_table()
+        self._ui_ready = True
 
         self._usb_poll_timer = QTimer(self)
         self._usb_poll_timer.setInterval(3000)
@@ -564,13 +593,18 @@ class StlipSevenFieldWindow(QMainWindow):
 
         self.align_grid_btn = FieldButton("ALIGN GRID", variant="pill", parent=self._options_box, palette=self._palette)
         self.align_grid_btn.setCheckable(True)
-        self.align_grid_btn.setChecked(True)
+        self.align_grid_btn.setChecked(bool(self._init_cfg.align_grid))
+        self.align_grid_btn.clicked.connect(lambda _c=False: self._save_preferences())
 
         self.warp_btn = FieldButton("WARP", variant="pill", parent=self._options_box, palette=self._palette)
         self.warp_btn.setCheckable(True)
+        self.warp_btn.setChecked(bool(self._init_cfg.warp_clips))
+        self.warp_btn.clicked.connect(lambda _c=False: self._save_preferences())
 
         self.include_silent_btn = FieldButton("INCLUDE SILENT", variant="pill", parent=self._options_box, palette=self._palette)
         self.include_silent_btn.setCheckable(True)
+        self.include_silent_btn.setChecked(bool(self._init_cfg.include_silent))
+        self.include_silent_btn.clicked.connect(lambda _c=False: self._save_preferences())
 
         opts_layout.addWidget(self.align_grid_btn)
         opts_layout.addWidget(self.warp_btn)
@@ -612,6 +646,7 @@ class StlipSevenFieldWindow(QMainWindow):
 
         self.output_dir_edit = QLineEdit(str(self._output_dir), self._output_box)
         self.output_dir_edit.setPlaceholderText("Output directory...")
+        self.output_dir_edit.editingFinished.connect(self._save_preferences)
         self.output_choose_btn = FieldButton("OUT...", variant="default", parent=self._output_box, palette=self._palette)
         self.output_choose_btn.clicked.connect(self._choose_output_dir)
 
@@ -755,10 +790,14 @@ class StlipSevenFieldWindow(QMainWindow):
 
         self.bkp_include_silent_btn = FieldButton("INCLUDE SILENT", variant="pill", parent=self._backup_deck, palette=self._palette)
         self.bkp_include_silent_btn.setCheckable(True)
+        self.bkp_include_silent_btn.setChecked(bool(self._init_cfg.bkp_include_silent))
+        self.bkp_include_silent_btn.clicked.connect(lambda _c=False: self._save_preferences())
 
         self.bkp_flat_btn = FieldButton("FLAT", variant="pill", parent=self._backup_deck, palette=self._palette)
         self.bkp_flat_btn.setCheckable(True)
+        self.bkp_flat_btn.setChecked(bool(self._init_cfg.bkp_flat))
         self.bkp_flat_btn.setToolTip("Store backups flat in Archive Dir instead of preserving TP-7 folder structure")
+        self.bkp_flat_btn.clicked.connect(lambda _c=False: self._save_preferences())
 
         self.bkp_force_btn = FieldButton("FORCE", variant="pill", parent=self._backup_deck, palette=self._palette)
         self.bkp_force_btn.setCheckable(True)
@@ -778,6 +817,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self.bkp_output_dir_edit = QLineEdit(str(self._backup_output_dir), self._backup_deck)
         self.bkp_output_dir_edit.setPlaceholderText("Backup output directory...")
         self.bkp_output_dir_edit.textChanged.connect(lambda _t: self._sync_backup_buttons())
+        self.bkp_output_dir_edit.editingFinished.connect(self._save_preferences)
         self.bkp_output_choose_btn = FieldButton("DIR...", variant="default", parent=self._backup_deck, palette=self._palette)
         self.bkp_output_choose_btn.clicked.connect(self._choose_backup_output_dir)
         self.bkp_reveal_finder_btn = FieldButton("SHOW IN FINDER", variant="default", parent=self._backup_deck, palette=self._palette)
@@ -833,8 +873,9 @@ class StlipSevenFieldWindow(QMainWindow):
         restore_out_row.setSpacing(4)
         restore_out_lbl = QLabel("OUTPUT DIR", self._restore_deck)
         restore_out_lbl.setObjectName("FieldSectionLabel")
-        self.restore_output_edit = QLineEdit("", self._restore_deck)
+        self.restore_output_edit = QLineEdit(self._restore_output_dir, self._restore_deck)
         self.restore_output_edit.setPlaceholderText("Restore dir or .wav file (default: next to archive)")
+        self.restore_output_edit.editingFinished.connect(self._save_preferences)
         self.restore_output_choose_btn = FieldButton("DIR...", variant="default", parent=self._restore_deck, palette=self._palette)
         self.restore_output_choose_btn.clicked.connect(self._choose_restore_output_dir)
         restore_out_row.addWidget(restore_out_lbl)
@@ -1152,6 +1193,7 @@ class StlipSevenFieldWindow(QMainWindow):
     def toggle_theme(self) -> None:
         next_theme = "black" if self._palette.name == "white" else "white"
         self.apply_theme(next_theme)
+        self._save_preferences()
 
     def cycle_font(self) -> None:
         if not self._font_choices:
@@ -1194,6 +1236,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self._compact = bool(compact)
         self._arrange_layout()
         self._sync_window_size()
+        self._save_preferences()
 
     def toggle_compact(self) -> None:
         self.set_compact(not self._compact)
@@ -1218,11 +1261,13 @@ class StlipSevenFieldWindow(QMainWindow):
             self._resize_tp7_table_columns()
         if trigger_scan and self._source_mode in ("tp7", "backup") and not self._tp7_files and not self._busy:
             self.refresh_tp7_status()
+        self._save_preferences()
 
     def toggle_profile(self) -> None:
         self._profile = "opxy" if self._profile == "default" else "default"
         self._sync_profile_button()
         self._reapply_in_memory()
+        self._save_preferences()
 
     def _sync_profile_button(self) -> None:
         label = "PROFILE: OP-XY" if self._profile == "opxy" else "PROFILE: DEFAULT"
@@ -1242,6 +1287,7 @@ class StlipSevenFieldWindow(QMainWindow):
     def toggle_backup_format(self) -> None:
         self._backup_format = "wv" if self._backup_format == "flac" else "flac"
         self._sync_backup_format_button()
+        self._save_preferences()
 
     def _resolved_backup_reveal_target(self) -> tuple[Path, bool] | None:
         for candidate in (getattr(self, "_last_backup_path", None), getattr(self, "_restore_backup_path", None)):
@@ -1271,6 +1317,7 @@ class StlipSevenFieldWindow(QMainWindow):
         if daw in ("ableton", "logic", "both"):
             self._daw = daw
             self._sync_daw_buttons()
+            self._save_preferences()
 
     def _sync_daw_buttons(self) -> None:
         self.daw_ableton_btn.setChecked(self._daw == "ableton")
@@ -1300,6 +1347,55 @@ class StlipSevenFieldWindow(QMainWindow):
         for strip in self.meter_strips:
             strip.set_threshold_db(self._threshold_db)
         self._reapply_in_memory()
+        self._save_preferences()
+
+    def _collect_config(self) -> StlipSevenConfig:
+        last_browse = getattr(self, "_last_browse_dir", None)
+        last_browse_str = str(last_browse) if isinstance(last_browse, Path) else str(Path.home())
+        restore_out = (
+            self.restore_output_edit.text().strip()
+            if hasattr(self, "restore_output_edit")
+            else getattr(self, "_restore_output_dir", "")
+        )
+        open_after = bool(getattr(self._controller.state, "open_after", getattr(self, "_open_after", False)))
+        return StlipSevenConfig(
+            output_dir=self._resolved_output_dir(),
+            backup_output_dir=self._resolved_backup_output_dir(),
+            daw=self._daw,  # type: ignore[arg-type]
+            profile=self._profile,
+            threshold_db=float(self._threshold_db),
+            backup_format=self._backup_format,  # type: ignore[arg-type]
+            last_browse_dir=last_browse_str,
+            restore_output_dir=restore_out,
+            theme=self._palette.name,
+            compact=bool(self._compact),
+            source_mode=self._source_mode,
+            tp7_extended_view=bool(self._tp7_extended_view),
+            align_grid=bool(self.align_grid_btn.isChecked()) if hasattr(self, "align_grid_btn") else True,
+            warp_clips=bool(self.warp_btn.isChecked()) if hasattr(self, "warp_btn") else False,
+            include_silent=bool(self.include_silent_btn.isChecked()) if hasattr(self, "include_silent_btn") else False,
+            open_after=open_after,
+            bkp_include_silent=(
+                bool(self.bkp_include_silent_btn.isChecked()) if hasattr(self, "bkp_include_silent_btn") else False
+            ),
+            bkp_flat=bool(self.bkp_flat_btn.isChecked()) if hasattr(self, "bkp_flat_btn") else False,
+        )
+
+    def _save_preferences(self) -> None:
+        if not getattr(self, "_ui_ready", False):
+            return
+        try:
+            save_config(self._collect_config())
+        except OSError:
+            pass
+
+    def _resolve_browse_start_dir(self, current_path: Path | None) -> str:
+        if current_path is not None:
+            return str(current_path.parent)
+        last_dir = getattr(self, "_last_browse_dir", None)
+        if isinstance(last_dir, Path) and last_dir.is_dir():
+            return str(last_dir)
+        return str(Path.home())
 
     def _on_strip_name_changed(self, pair_index: int, name: str) -> None:
         if name:
@@ -1685,7 +1781,7 @@ class StlipSevenFieldWindow(QMainWindow):
     def _browse_wav_file(self) -> None:
         if self._busy:
             return
-        start_dir = str(self._current_wav_path.parent) if self._current_wav_path else str(Path.home())
+        start_dir = self._resolve_browse_start_dir(self._current_wav_path)
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select TP-7 Recording or Backup",
@@ -1694,7 +1790,10 @@ class StlipSevenFieldWindow(QMainWindow):
         )
         if path:
             resolved = resolve_backup_path(path)
-            self.load_wav(resolved[0] if resolved is not None else path)
+            target = resolved[0] if resolved is not None else Path(path).expanduser()
+            self._last_browse_dir = target.parent
+            self._save_preferences()
+            self.load_wav(target)
 
     def load_wav(self, wav_path: str | Path) -> None:
         resolved = resolve_backup_path(wav_path)
@@ -1729,11 +1828,7 @@ class StlipSevenFieldWindow(QMainWindow):
     def _browse_backup_wav_file(self) -> None:
         if self._busy:
             return
-        start_dir = (
-            str(self._backup_local_wav_path.parent)
-            if self._backup_local_wav_path is not None
-            else str(Path.home())
-        )
+        start_dir = self._resolve_browse_start_dir(self._backup_local_wav_path)
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Local TP-7 WAV Recording",
@@ -1741,9 +1836,12 @@ class StlipSevenFieldWindow(QMainWindow):
             "WAV Audio (*.wav *.WAV);;All Files (*)",
         )
         if path:
-            self._backup_local_wav_path = Path(path).expanduser()
-            self.bkp_wav_edit.setText(str(self._backup_local_wav_path))
+            chosen_path = Path(path).expanduser()
+            self._backup_local_wav_path = chosen_path
+            self._last_browse_dir = chosen_path.parent
+            self.bkp_wav_edit.setText(str(chosen_path))
             self._sync_backup_buttons()
+            self._save_preferences()
 
     def _choose_backup_output_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -1754,6 +1852,7 @@ class StlipSevenFieldWindow(QMainWindow):
         if chosen:
             self._backup_output_dir = Path(chosen)
             self.bkp_output_dir_edit.setText(chosen)
+            self._save_preferences()
 
     def _browse_restore_dir(self) -> None:
         if self._busy:
@@ -1792,6 +1891,7 @@ class StlipSevenFieldWindow(QMainWindow):
         chosen = QFileDialog.getExistingDirectory(self, "Choose Restore Output Directory", start_dir)
         if chosen:
             self.restore_output_edit.setText(chosen)
+            self._save_preferences()
 
     def load_backup_target(self, target_path: str | Path) -> None:
         resolved = resolve_backup_path(target_path)
@@ -1963,6 +2063,7 @@ class StlipSevenFieldWindow(QMainWindow):
             self._update_source_deck_width()
         self._sync_window_size()
         self._populate_tp7_table()
+        self._save_preferences()
 
     @staticmethod
     def _find_row_for_file_id(table: QTableWidget, fid: int) -> int:
@@ -2506,6 +2607,7 @@ class StlipSevenFieldWindow(QMainWindow):
         if chosen:
             self._output_dir = Path(chosen)
             self.output_dir_edit.setText(chosen)
+            self._save_preferences()
 
     def _update_post_export_buttons(self) -> None:
         res = self._last_result or {}
@@ -2565,6 +2667,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self._reveal_path_in_finder(target, reveal_item=reveal_item)
 
     def _shutdown_worker(self, timeout_ms: int = 5000) -> None:
+        self._save_preferences()
         self._usb_poll_timer.stop()
         if hasattr(self, "_led_blink_timer"):
             self._led_blink_timer.stop()
@@ -2724,12 +2827,12 @@ class _MacOSAppEventFilter(QObject):
 
 def run_ui_app(
     wav_path: str | Path | None = None,
-    theme: str = "white",
-    compact: bool = False,
-    from_tp7: bool = False,
-    profile: str = "default",
-    threshold_db: float = -70.0,
-    daw: str = "both",
+    theme: str | None = None,
+    compact: bool | None = None,
+    from_tp7: bool | None = None,
+    profile: str | None = None,
+    threshold_db: float | None = None,
+    daw: str | None = None,
     output_dir: str | Path | None = None,
 ) -> int:
     """Launch the StlipSeven Field desktop application and enter the Qt event loop."""
@@ -2740,7 +2843,9 @@ def run_ui_app(
     app.setOrganizationName("StlipSeven")
     app.setOrganizationDomain("stlipseven.com")
     app.setStyle("Fusion")
-    app.setWindowIcon(build_app_qicon(theme))
+    cfg = load_config()
+    effective_theme = theme if theme in ("white", "black") else cfg.theme
+    app.setWindowIcon(build_app_qicon(effective_theme))
 
     window = StlipSevenFieldWindow(
         theme=theme,

@@ -15,6 +15,10 @@ For user documentation, see [`README.md`](README.md). For architecture and inner
   ```zsh
   brew install libmtp
   ```
+- **wavpack** *(optional, only for single-file `.wv` lossless archive testing)*:
+  ```zsh
+  brew install wavpack
+  ```
 - **ripgrep (`rg`)** *(optional, fast `.gitignore`-aware code search for humans and agents)*:
   ```zsh
   brew install ripgrep
@@ -59,6 +63,7 @@ uv run --no-sync ruff check .
 
 # Smoke-test the CLI and Field Desktop UI directly
 uv run stlipseven examples
+uv run stlipseven config show
 uv run stlipseven demo-wav /tmp/demo.wav
 uv run stlipseven-ui --help
 uv run stlipseven ui
@@ -87,7 +92,7 @@ uv run stlipseven install-app --help
 
 1. **Zero external core dependencies**: `dependencies = []` in `pyproject.toml`. All core CLI/library runtime features must use only the Python standard library (plus optional macOS system frameworks/`libmtp` via `ctypes`). Desktop UI dependencies stay strictly isolated under `[project.optional-dependencies] ui = ["PyQt6>=6.6"]` with bundled SIL OFL 1.1 fonts under `[tool.setuptools.package-data]`.
 2. **Never commit generated audio or DAW projects**: Keep `.wav`, `.als`, `.logicx/`, `* Project/`, and `* Logic Project/` untracked (enforced by `.gitignore`).
-3. **Verify before committing**: Inside the `uv sync --extra ui` environment, both `uv run --no-sync ruff check .` and `uv run --no-sync python3 -m unittest discover -s tests -v` must pass (with live offscreen `PyQt6` tests running unskipped).
+3. **Verify before committing**: Inside the `uv sync --extra ui` environment, both `uv run --no-sync ruff check .` and `uv run --no-sync python3 -m unittest discover -s tests -v` must pass (with live offscreen `PyQt6` tests running unskipped; `TestStlipSeven.setUp` isolates `STLIPSEVEN_CONFIG` to a temp file per test so host preferences never affect test runs).
 
 ## macOS-Specific Implementation
 

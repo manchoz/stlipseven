@@ -28,44 +28,46 @@ def add_ui_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--theme",
         choices=["white", "black"],
-        default="white",
-        help="Field UI color theme: 'white' (Field White) or 'black' (Field Black) (default: white).",
+        default=None,
+        help="Field UI color theme: 'white' (Field White) or 'black' (Field Black) (default: saved config or white).",
     )
     parser.add_argument(
         "--compact",
         action="store_true",
+        default=None,
         help="Start in Compact Vertical Field Strip mode.",
     )
     parser.add_argument(
         "--from-tp7",
         action="store_true",
+        default=None,
         help="Start in TP-7 USB mode.",
     )
     parser.add_argument(
         "--profile",
         choices=["default", "opxy"],
-        default="default",
+        default=None,
         help="Preset track naming profile ('default' or 'opxy').",
     )
     parser.add_argument(
         "-t",
         "--threshold-db",
         type=float,
-        default=-70.0,
-        help="Silence detection threshold in dBFS (default: -70.0).",
+        default=None,
+        help="Silence detection threshold in dBFS (default: saved config or -70.0).",
     )
     parser.add_argument(
         "-d",
         "--daw",
         choices=["ableton", "logic", "both"],
-        default="both",
-        help="Target DAW project format to generate: 'ableton', 'logic', or 'both' (default: both).",
+        default=None,
+        help="Target DAW project format to generate: 'ableton', 'logic', or 'both' (default: saved config or both).",
     )
     parser.add_argument(
         "-o",
         "--output-dir",
         default=None,
-        help="Directory where the DAW project folder(s) will be created (default: user's home directory).",
+        help="Directory where the DAW project folder(s) will be created (default: saved config or user's home directory).",
     )
 
 
@@ -90,7 +92,7 @@ def build_ui_parser() -> argparse.ArgumentParser:
 
 def launch_from_namespace(args: argparse.Namespace) -> int:
     """Lazily import the PyQt6 UI application and launch it with parsed CLI arguments."""
-    if not math.isfinite(args.threshold_db):
+    if args.threshold_db is not None and not math.isfinite(args.threshold_db):
         print(
             f"Error: --threshold-db must be finite (got {args.threshold_db}).",
             file=sys.stderr,

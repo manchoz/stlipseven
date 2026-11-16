@@ -48,5 +48,6 @@ StlipSeven clones Apple's `05 Multi-Track Stereo Production.logicx` template whe
   - For `0x24` `CEvLaunchAudio` events (80 bytes each + 16-byte `0xF1` terminator), leave `ev[12:16] = 0` and `ev[56:60] = 0` (flags requiring extended `0xAA` Flex/Smart Tempo blocks would break clip selection/movement).
 
 ## 5. Verification Checklist After Editing `stlipseven/logic.py`
-1. Run `python3 -m unittest discover -s tests -v` (verifies chunk framing, `MSeq`/`Trak`, `EvSq`, `AuFl`/`AuRg`, `AuCO` key-flags & UUID bindings, `Envi` colors, and `Song`/`EvSq` key signature).
-2. Avoid relying on external third-party packages at runtime (reference projects or external scripts may only be inspected offline).
+1. Run `uv run --no-sync ruff check .` and `uv run --no-sync python3 -m unittest discover -s tests -v` (verifies chunk framing, `MSeq`/`Trak`, `EvSq`, `AuFl`/`AuRg`, `AuCO` key-flags & UUID bindings, `Envi` colors, and `Song`/`EvSq` key signature).
+2. Guard binary `Alternatives/000/ProjectData` assertions on `pdata_path.is_file()` so CI / machines without Logic Pro installed exercise and verify the `.logicx` / `.fcpxml` / `.tl` fallback path cleanly.
+3. Avoid relying on external third-party packages at runtime (reference projects or external scripts may only be inspected offline).

@@ -18,6 +18,7 @@
 - **Lossless Multitrack Backup & Restore (`.tp7/` FLAC & `.wv` WavPack)**: Archives local WAVs or TP-7 USB recordings (`stlipseven backup`, `stlipseven tp7 backup`), restores bit-exact interleaved multitrack `.wav` files (`stlipseven restore`), and inspects or converts directly from `.tp7/` and `.wv` archives without manual decompression.
 - **Native DAW Projects**: Generates ready-to-open **Ableton Live** and **Apple Logic Pro** projects with stereo stems, BPM, key, track/clip colors, and cue markers.
 - **Teenage Engineering Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` desktop app styled after the TP-7 and TX-6 in **Field White** and **Field Black** themes, featuring Two-Deck Console and Compact Strip layouts, three source views (`CONVERT` with `BROWSE TRACK` for `.wav`/`.tp7/`/`.wv`, `TP-7 USB`, and `BACKUP`), 6-channel TX-6 LED Peak/RMS meters with draggable threshold, motorized TP-7 reels and blinking USB activity LED, Standard 4-column and `EXT` 7-column Extended List View with typed column sorting and multi-selection (`BACKUP SELECTED` / `BACKUP ALL TP-7`), recessed OLED status bar with live `MB / MB` scan/transfer progress, and a header font selector (`Aa`) with bundled SIL OFL 1.1 `Source Code Pro` and macOS `SF Mono` support.
+- **Persistent Preferences & Home Defaults**: Output folders (`convert`, `backup`, `tp7 pull`, `tp7 backup`) and Field UI file dialogs default to your home directory (`~`) and persist chosen directories, theme, layout, and workflow options across CLI and UI sessions (`stlipseven config show | path | reset`, `--no-config` to bypass).
 - **Zero Core Python Dependencies**: Core CLI and library run on Python 3.10+ standard library (`GPL-3.0-or-later`); the desktop UI is an optional extra (`stlipseven[ui]`).
 
 ---
@@ -154,10 +155,11 @@ stlipseven demo-wav TP7_Demo.wav --duration 4.0 --active-pairs 1,3,5
 
 ---
 
-## Built-in Help, Examples & Shell Completions
+## Persistent Configuration, Help & Shell Completions
 
 ```bash
-stlipseven examples            # Curated usage recipes (or filter: convert, tp7, backup, daw, inspect, completions, ui)
+stlipseven config show         # Show active configuration (or: config path, config reset)
+stlipseven examples            # Curated usage recipes (or filter: convert, tp7, backup, daw, inspect, ui, config, completions)
 stlipseven help                # Extended recursive help for all commands (or: stlipseven help tp7, stlipseven help ui)
 stlipseven completions zsh     # Generate completions for bash, zsh, or fish
 ```

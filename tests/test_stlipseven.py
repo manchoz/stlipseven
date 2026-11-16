@@ -7,6 +7,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import os
 import plistlib
 import struct
 import subprocess
@@ -57,8 +58,20 @@ class TestStlipSeven(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="stlipseven_test_")
         self.tmp_dir = Path(self._tmp.name)
+        self._prev_cfg_env = os.environ.get("STLIPSEVEN_CONFIG")
+        self._prev_no_cfg_env = os.environ.get("STLIPSEVEN_NO_CONFIG")
+        os.environ["STLIPSEVEN_CONFIG"] = str(self.tmp_dir / "config.json")
+        os.environ.pop("STLIPSEVEN_NO_CONFIG", None)
 
     def tearDown(self) -> None:
+        if self._prev_cfg_env is None:
+            os.environ.pop("STLIPSEVEN_CONFIG", None)
+        else:
+            os.environ["STLIPSEVEN_CONFIG"] = self._prev_cfg_env
+        if self._prev_no_cfg_env is None:
+            os.environ.pop("STLIPSEVEN_NO_CONFIG", None)
+        else:
+            os.environ["STLIPSEVEN_NO_CONFIG"] = self._prev_no_cfg_env
         self._tmp.cleanup()
 
     def test_12ch_wav_analysis_and_6_stereo_pairs(self) -> None:
@@ -1556,47 +1569,184 @@ File ID: 105
             UIStateSnapshot.from_dict({"theme_mode": "neon"})
 
     def test_default_output_dir_is_home(self) -> None:
-        """convert, backup, and tp7 backup CLI commands default output to Path.home() when -o is omitted."""
+        """Verify Path.home() defaults, StlipSevenConfig persistence, precedence, and CLI `config` subcommand."""
         import contextlib
         import io
 
+        from stlipseven.config import (
+            StlipSevenConfig,
+            get_config_path,
+            load_config,
+            reset_config,
+            save_config,
+        )
         from stlipseven.ui.contract import UIStateSnapshot
+        from stlipseven.ui.controller import UIController
 
         home = Path.home()
+        cfg_file = self.tmp_dir / "config.json"
+        self.assertEqual(get_config_path(), cfg_file)
 
-        # UIStateSnapshot default
+        # 1. StlipSevenConfig defaults, platform paths, corrupt recovery, save/load/reset
+        default_cfg = StlipSevenConfig()
+        self.assertEqual(default_cfg.output_dir, str(home))
+        self.assertEqual(default_cfg.backup_output_dir, str(home))
+        self.assertEqual(default_cfg.last_browse_dir, str(home))
+        self.assertEqual(default_cfg.daw, "both")
+        self.assertEqual(default_cfg.profile, "default")
+        self.assertEqual(default_cfg.backup_format, "flac")
+        self.assertTrue(default_cfg.align_grid)
+
+        with mock.patch.dict(os.environ, {"STLIPSEVEN_CONFIG": "", "XDG_CONFIG_HOME": "/tmp/xdg_cfg"}, clear=False):
+            with mock.patch("sys.platform", "darwin"):
+                self.assertEqual(
+                    get_config_path(),
+                    home / "Library" / "Application Support" / "StlipSeven" / "config.json",
+                )
+            with mock.patch("sys.platform", "linux"):
+                self.assertEqual(get_config_path(), Path("/tmp/xdg_cfg/stlipseven/config.json"))
+
+        cfg_file.write_text("{corrupt json!!!", encoding="utf-8")
+        self.assertEqual(load_config(cfg_file), default_cfg)
+        cfg_file.write_text('["not", "a", "dict"]', encoding="utf-8")
+        self.assertEqual(load_config(cfg_file), default_cfg)
+        cfg_file.write_text(
+            json.dumps({"daw": "invalid_daw", "threshold_db": "bad", "output_dir": "   ", "unknown_key": 123}),
+            encoding="utf-8",
+        )
+        sanitized = load_config(cfg_file)
+        self.assertEqual(sanitized.daw, "both")
+        self.assertEqual(sanitized.threshold_db, -70.0)
+        self.assertEqual(sanitized.output_dir, str(home))
+        reset_config(cfg_file)
+        self.assertFalse(cfg_file.exists())
+
+        # 2. UIStateSnapshot & UIController defaults to Path.home()
         snap = UIStateSnapshot()
         self.assertEqual(snap.output_dir, str(home))
-        # from_dict with no output_dir key falls back to home
-        snap2 = UIStateSnapshot.from_dict({})
-        self.assertEqual(snap2.output_dir, str(home))
-        # from_dict with explicit empty string falls back to home
-        snap3 = UIStateSnapshot.from_dict({"output_dir": ""})
-        self.assertEqual(snap3.output_dir, str(home))
+        self.assertEqual(UIStateSnapshot.from_dict({}).output_dir, str(home))
+        self.assertEqual(UIStateSnapshot.from_dict({"output_dir": ""}).output_dir, str(home))
 
-        # CLI: convert shorthand without -o writes to a mock home
         demo_wav = self.tmp_dir / "home_default_demo.wav"
         with contextlib.redirect_stdout(io.StringIO()):
-            cli_main(["demo-wav", str(demo_wav), "--duration", "0.5", "--active-pairs", "2"])
+            cli_main(["demo-wav", str(demo_wav), "--duration", "0.5", "--active-pairs", "1"])
 
         fake_home = self.tmp_dir / "fake_home"
         fake_home.mkdir()
         with mock.patch("pathlib.Path.home", return_value=fake_home):
+            ctrl = UIController()
+            conv_ev = ctrl.dispatch(
+                {"operation": "convert_wav", "params": {"wav_path": str(demo_wav), "daw": "ableton"}}
+            )
+            self.assertEqual(conv_ev["event"], "result")
+            self.assertTrue(
+                Path(conv_ev["data"]["ableton_project_dir"]).is_relative_to(fake_home.resolve())
+            )
+            bkp_ev = ctrl.dispatch({"operation": "backup_wav", "params": {"wav_path": str(demo_wav)}})
+            self.assertEqual(bkp_ev["event"], "result")
+            self.assertTrue(Path(bkp_ev["data"]["backup_path"]).is_relative_to(fake_home.resolve()))
+
+        # 3. CLI convert, backup, and tp7 backup default to Path.home() when -o and config.json are absent
+        fake_cli_home = self.tmp_dir / "fake_cli_home"
+        fake_cli_home.mkdir()
+        with mock.patch("pathlib.Path.home", return_value=fake_cli_home):
             json_out = io.StringIO()
             with contextlib.redirect_stdout(json_out):
                 rc = cli_main([str(demo_wav), "--daw", "ableton", "--json"])
             self.assertEqual(rc, 0)
             data = json.loads(json_out.getvalue())
-            self.assertTrue(Path(data["ableton_project_dir"]).is_relative_to(fake_home.resolve()))
+            self.assertTrue(Path(data["ableton_project_dir"]).is_relative_to(fake_cli_home.resolve()))
 
-        # CLI: backup without -o writes to a mock home
-        with mock.patch("pathlib.Path.home", return_value=fake_home):
             json_out2 = io.StringIO()
             with contextlib.redirect_stdout(json_out2):
                 rc2 = cli_main(["backup", str(demo_wav), "--json"])
             self.assertEqual(rc2, 0)
             data2 = json.loads(json_out2.getvalue())
-            self.assertTrue(Path(data2["backup_path"]).is_relative_to(fake_home.resolve()))
+            self.assertTrue(Path(data2["backup_path"]).is_relative_to(fake_cli_home.resolve()))
+
+            captured_tp7_dest: list[Path] = []
+
+            def _fake_tp7_bkp(*, destination_dir: str | Path, **_kw: object) -> list[object]:
+                captured_tp7_dest.append(Path(destination_dir))
+                return []
+
+            with (
+                mock.patch("stlipseven.cli.backup_tp7_recordings", side_effect=_fake_tp7_bkp),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_tp7 = cli_main(["tp7", "backup", "--json"])
+            self.assertEqual(rc_tp7, 0)
+            self.assertEqual(captured_tp7_dest, [fake_cli_home.resolve()])
+
+        # 4. Precedence: Built-in Defaults < config.json < Explicit CLI Flags (and --no-config)
+        saved_conv_out = self.tmp_dir / "cfg_conv_out"
+        saved_bkp_out = self.tmp_dir / "cfg_bkp_out"
+        explicit_out = self.tmp_dir / "explicit_cli_out"
+        save_config(
+            StlipSevenConfig(
+                output_dir=str(saved_conv_out),
+                backup_output_dir=str(saved_bkp_out),
+                daw="ableton",
+                profile="opxy",
+            ),
+            cfg_file,
+        )
+
+        # Uses config.json output_dir, daw="ableton", profile="opxy" when flags omitted
+        cfg_conv_buf = io.StringIO()
+        with contextlib.redirect_stdout(cfg_conv_buf):
+            self.assertEqual(cli_main(["convert", str(demo_wav), "--json"]), 0)
+        cfg_conv_data = json.loads(cfg_conv_buf.getvalue())
+        self.assertTrue(Path(cfg_conv_data["ableton_project_dir"]).is_relative_to(saved_conv_out.resolve()))
+        self.assertIsNone(cfg_conv_data["logic_project_dir"])
+        self.assertIn("OP-XY", cfg_conv_data["analysis"]["stereo_pairs"][0]["name"])
+
+        # Explicit CLI flags override config.json
+        exp_conv_buf = io.StringIO()
+        with contextlib.redirect_stdout(exp_conv_buf):
+            self.assertEqual(
+                cli_main(["convert", str(demo_wav), "-o", str(explicit_out), "-d", "logic", "--profile", "default", "--json"]),
+                0,
+            )
+        exp_conv_data = json.loads(exp_conv_buf.getvalue())
+        self.assertIsNone(exp_conv_data["ableton_project_dir"])
+        self.assertTrue(Path(exp_conv_data["logic_project_dir"]).is_relative_to(explicit_out.resolve()))
+        self.assertNotIn("OP-XY", exp_conv_data["analysis"]["stereo_pairs"][0]["name"])
+
+        # --no-config ignores config.json and reverts to Path.home()
+        with mock.patch("pathlib.Path.home", return_value=fake_cli_home):
+            nocfg_buf = io.StringIO()
+            with contextlib.redirect_stdout(nocfg_buf):
+                self.assertEqual(cli_main(["backup", str(demo_wav), "--no-config", "--force", "--json"]), 0)
+            nocfg_data = json.loads(nocfg_buf.getvalue())
+            self.assertTrue(Path(nocfg_data["backup_path"]).is_relative_to(fake_cli_home.resolve()))
+
+        # Backup without -o uses config.json backup_output_dir
+        cfg_bkp_buf = io.StringIO()
+        with contextlib.redirect_stdout(cfg_bkp_buf):
+            self.assertEqual(cli_main(["backup", str(demo_wav), "--json"]), 0)
+        cfg_bkp_data = json.loads(cfg_bkp_buf.getvalue())
+        self.assertTrue(Path(cfg_bkp_data["backup_path"]).is_relative_to(saved_bkp_out.resolve()))
+
+        # 5. `stlipseven config path|show|reset`
+        path_buf = io.StringIO()
+        with contextlib.redirect_stdout(path_buf):
+            self.assertEqual(cli_main(["config", "path"]), 0)
+        self.assertEqual(Path(path_buf.getvalue().strip()), cfg_file)
+
+        show_buf = io.StringIO()
+        with contextlib.redirect_stdout(show_buf):
+            self.assertEqual(cli_main(["config", "show"]), 0)
+        shown = json.loads(show_buf.getvalue())
+        self.assertEqual(shown["output_dir"], str(saved_conv_out))
+        self.assertEqual(shown["daw"], "ableton")
+
+        reset_buf = io.StringIO()
+        with contextlib.redirect_stdout(reset_buf):
+            self.assertEqual(cli_main(["config", "reset", "--json"]), 0)
+        reset_payload = json.loads(reset_buf.getvalue())
+        self.assertTrue(reset_payload["reset"])
+        self.assertFalse(cfg_file.exists())
 
     def test_ui_controller_inspect_reapply_convert_errors_and_tp7_status(self) -> None:
         """UIController handles inspect_wav, zero-I/O reapply_analysis, convert_wav, error codes, and passive tp7_status."""
@@ -3228,6 +3378,82 @@ File ID: 105
             QTimer.singleShot(20, lambda: signal.raise_signal(signal.SIGINT))
             sigint_rc = app_mod.run_ui_app(theme="white", compact=False)
         self.assertEqual(sigint_rc, 130)
+
+        # Persistent UI configuration across window close & re-creation + last_browse_dir fallback
+        ui_cfg_path = self.tmp_dir / "ui_persist_config.json"
+        browse_sub = self.tmp_dir / "browsed_recordings"
+        browse_sub.mkdir()
+        browsed_wav = browse_sub / "take01.wav"
+        generate_demo_tp7_wav(browsed_wav, duration_seconds=0.5, active_pairs=(1,))
+        persisted_out = self.tmp_dir / "persisted_out"
+        persisted_bkp = self.tmp_dir / "persisted_bkp"
+
+        with (
+            mock.patch.dict(os.environ, {"STLIPSEVEN_CONFIG": str(ui_cfg_path)}, clear=False),
+            mock.patch.object(app_mod.StlipSevenFieldWindow, "_run_startup_tasks", lambda _self: None),
+            mock.patch.object(app_mod.StlipSevenFieldWindow, "_poll_tp7_status_if_idle", lambda _self: None),
+        ):
+            w1 = app_mod.StlipSevenFieldWindow()
+            w1._usb_poll_timer.stop()
+            w1.toggle_theme()  # white -> black
+            w1.output_dir_edit.setText(str(persisted_out))
+            w1.bkp_output_dir_edit.setText(str(persisted_bkp))
+            w1.restore_output_edit.setText(str(self.tmp_dir / "restore_dest"))
+            w1.toggle_backup_format()  # flac -> wv
+            w1.toggle_tp7_extended_view()  # False -> True
+            w1.warp_btn.setChecked(True)
+            w1.bkp_flat_btn.setChecked(True)
+            w1._set_daw("logic")
+            with (
+                mock.patch(
+                    "stlipseven.ui.app.QFileDialog.getOpenFileName",
+                    return_value=(str(browsed_wav), ""),
+                ),
+                mock.patch.object(w1, "_dispatch_async"),
+            ):
+                w1._browse_wav_file()
+            self.assertEqual(w1._last_browse_dir, browse_sub)
+            w1.close()
+            app.processEvents()
+            self.assertTrue(ui_cfg_path.is_file())
+
+            # Re-open fresh window with no args: settings & last_browse_dir restored, wav_path NOT reopened
+            w2 = app_mod.StlipSevenFieldWindow()
+            w2._usb_poll_timer.stop()
+            try:
+                self.assertIsNone(w2._current_wav_path)
+                self.assertEqual(w2._palette.name, "black")
+                self.assertEqual(w2.output_dir_edit.text(), str(persisted_out))
+                self.assertEqual(w2.bkp_output_dir_edit.text(), str(persisted_bkp))
+                self.assertEqual(w2.restore_output_edit.text(), str(self.tmp_dir / "restore_dest"))
+                self.assertEqual(w2._backup_format, "wv")
+                self.assertTrue(w2._tp7_extended_view)
+                self.assertTrue(w2.warp_btn.isChecked())
+                self.assertTrue(w2.bkp_flat_btn.isChecked())
+                self.assertEqual(w2._daw, "logic")
+
+                restored_browse_starts: list[str] = []
+                with mock.patch(
+                    "stlipseven.ui.app.QFileDialog.getOpenFileName",
+                    side_effect=lambda *_a, **_kw: (restored_browse_starts.append(_a[2]) or ("", "")),
+                ):
+                    w2._browse_wav_file()
+                self.assertEqual(restored_browse_starts, [str(browse_sub)])
+
+                # If last_browse_dir is removed from disk, browsing falls back to Path.home()
+                browsed_wav.unlink()
+                browse_sub.rmdir()
+                deleted_browse_starts: list[str] = []
+                with mock.patch(
+                    "stlipseven.ui.app.QFileDialog.getOpenFileName",
+                    side_effect=lambda *_a, **_kw: (deleted_browse_starts.append(_a[2]) or ("", "")),
+                ):
+                    w2._browse_wav_file()
+                    w2._browse_backup_wav_file()
+                self.assertEqual(deleted_browse_starts, [str(Path.home()), str(Path.home())])
+            finally:
+                w2.close()
+                app.processEvents()
 
         reconv_wav = self.tmp_dir / "reconv_song.wav"
         reconv_out = self.tmp_dir / "reconv_out"

@@ -40,10 +40,11 @@ Use this checklist before modifying `stlipseven/mtp.py` or `tp7` CLI subcommands
 - **Prefer 1 MiB `LIBMTP_GetPartialObject` chunks (`_read_mtp_partial_bytes`)** over `LIBMTP_Get_File_To_File` when `size_bytes > 0`:
   - Each chunk is a completed MTP transaction, so `Ctrl-C` (`KeyboardInterrupt`) stops cleanly between chunks, deletes the partial file, and lets `LIBMTP_Release_Device(dev)` send `CloseSession` so TP-7 exits MTP mode cleanly without staying stuck blinking.
 - **Never return non-zero from `LIBMTP_progressfunc_t`**:
-  - Homebrew `libmtp.9.dylib` segfaults (`EXC_BAD_ACCESS` at `0x8` in `ptp_read_cancel_func` → `ptp_usb_event`) if the progress callback returns `1`.
+  - Homebrew `libmtp.9.dylib` (`1.1.23`) segfaults (`EXC_BAD_ACCESS` at `0x8` in `ptp_read_cancel_func` → `ptp_usb_event`; reproducer in `docs/libmtp-cancel-segfault-issue.md`) if the progress callback returns `1`.
 - **In the `LIBMTP_Get_File_To_File` fallback** (only if `GetPartialObject` is unsupported):
   - Always return `0` from the `CFUNCTYPE` progress callback.
   - Run `LIBMTP_Get_File_To_File` on a `daemon=True` worker thread while the main thread polls `done.wait(0.1)` so `SIGINT` is never blocked in C.
+  - If `KeyboardInterrupt` occurs while the fallback worker thread is still alive in C, set `_ACTIVE_CANCELLED_WORKER` so `cli.py` flushes stdio and exits via `os._exit(130)` without hanging at interpreter shutdown.
   - Never call `LIBMTP_Reset_Device(dev)` followed by `LIBMTP_Release_Device(dev)` on the same `dev` handle, and never call `Release`/`Reset` from the main thread while the worker thread still owns `dev`.
 
 ## 6. Multi-File Selection & Byte-Level Batch Progress (`backup_tp7_recordings`)

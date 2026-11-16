@@ -21,6 +21,7 @@ from typing import TextIO
 from . import __version__
 from .audio import WavFormatError, generate_demo_tp7_wav
 from .completions import generate_completion
+from .config import StlipSevenConfig, get_config_path, load_config, reset_config
 from .core import (
     BackupError,
     NoActiveAudioTracksError,
@@ -316,14 +317,14 @@ def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
         "-d",
         "--daw",
         choices=["ableton", "logic", "both"],
-        default="both",
-        help="Target DAW project format to generate: 'ableton', 'logic', or 'both' (default: both).",
+        default=None,
+        help="Target DAW project format to generate: 'ableton', 'logic', or 'both' (default: saved config or both).",
     )
     parser.add_argument(
         "-o",
         "--output-dir",
         default=None,
-        help="Directory where the DAW project folder(s) will be created (default: user's home directory).",
+        help="Directory where the DAW project folder(s) will be created (default: saved config or user's home directory).",
     )
     parser.add_argument(
         "-n",
@@ -335,8 +336,8 @@ def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
         "-t",
         "--threshold-db",
         type=float,
-        default=-70.0,
-        help="Silence detection threshold in dBFS; stereo pairs at or below this peak level are omitted (default: -70.0).",
+        default=None,
+        help="Silence detection threshold in dBFS; stereo pairs at or below this peak level are omitted (default: saved config or -70.0).",
     )
     parser.add_argument(
         "--bpm",
@@ -375,8 +376,13 @@ def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--profile",
         choices=["default", "opxy"],
-        default="default",
+        default=None,
         help="Preset track naming profile ('default' or 'opxy' where Track 1 is 'OP-XY Submix (Drums/Bass/Keys)').",
+    )
+    parser.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore saved config.json and use built-in defaults.",
     )
     parser.add_argument(
         "--track-name",
@@ -428,14 +434,19 @@ def build_parser() -> argparse.ArgumentParser:
         "-t",
         "--threshold-db",
         type=float,
-        default=-70.0,
-        help="Silence detection threshold in dBFS (default: -70.0).",
+        default=None,
+        help="Silence detection threshold in dBFS (default: saved config or -70.0).",
     )
     p_inspect.add_argument(
         "--profile",
         choices=["default", "opxy"],
-        default="default",
+        default=None,
         help="Preset track naming profile ('default' or 'opxy').",
+    )
+    p_inspect.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore saved config.json and use built-in defaults.",
     )
     p_inspect.add_argument(
         "--tempo-track",
@@ -485,12 +496,12 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output-dir",
         default=None,
-        help="For 'pull'/'backup': destination directory (default: user's home directory).",
+        help="For 'pull'/'backup': destination directory (default: saved config or user's home directory).",
     )
     p_tp7.add_argument(
         "--format",
         choices=["flac", "wv"],
-        default="flac",
+        default=None,
         help="For 'backup': lossless format: 'flac' (.tp7/ FLAC bundle, default) or 'wv' (WavPack single file).",
     )
     p_tp7.add_argument(
@@ -501,7 +512,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp7.add_argument(
         "--profile",
         choices=["default", "opxy"],
-        default="default",
+        default=None,
         help="For 'backup': preset track naming profile saved into manifest.json ('default' or 'opxy').",
     )
     p_tp7.add_argument(
@@ -545,8 +556,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp7.add_argument(
         "--threshold-db",
         type=float,
-        default=-70.0,
-        help="For 'inspect --peak'/'backup': silence threshold in dBFS (default: -70.0).",
+        default=None,
+        help="For 'inspect --peak'/'backup': silence threshold in dBFS (default: saved config or -70.0).",
+    )
+    p_tp7.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore saved config.json and use built-in defaults.",
     )
     p_tp7.add_argument("--json", action="store_true", help="Output as JSON.")
 
@@ -563,20 +579,20 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output-dir",
         default=None,
-        help="Destination directory for backups (default: user's home directory).",
+        help="Destination directory for backups (default: saved config or user's home directory).",
     )
     p_backup.add_argument(
         "--format",
         choices=["flac", "wv"],
-        default="flac",
+        default=None,
         help="Lossless backup format: 'flac' (<stem>.tp7/ bundle, default) or 'wv' (WavPack single file).",
     )
     p_backup.add_argument(
         "-t",
         "--threshold-db",
         type=float,
-        default=-70.0,
-        help="Silence detection threshold in dBFS for omitting silent pairs in .tp7/ bundles (default: -70.0).",
+        default=None,
+        help="Silence detection threshold in dBFS for omitting silent pairs in .tp7/ bundles (default: saved config or -70.0).",
     )
     p_backup.add_argument(
         "--include-silent",
@@ -586,8 +602,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument(
         "--profile",
         choices=["default", "opxy"],
-        default="default",
+        default=None,
         help="Preset track naming profile saved into manifest.json ('default' or 'opxy').",
+    )
+    p_backup.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore saved config.json and use built-in defaults.",
     )
     p_backup.add_argument(
         "--track-name",
@@ -732,19 +753,50 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=list(_EXAMPLE_SECTIONS.keys()),
         default=None,
-        help="Optional topic to filter examples ('convert', 'tp7', 'backup', 'daw', 'inspect', 'ui', 'completions').",
+        help="Optional topic to filter examples ('convert', 'tp7', 'backup', 'daw', 'inspect', 'ui', 'config', 'completions').",
+    )
+
+    # 9. `config` subcommand
+    p_config = subparsers.add_parser(
+        "config",
+        help="Inspect or reset persistent StlipSeven configuration (config.json).",
+    )
+    p_config.add_argument(
+        "config_action",
+        nargs="?",
+        choices=["show", "path", "reset"],
+        default="show",
+        help="Action: 'show' active configuration (default), 'path' to config.json, or 'reset' to defaults.",
+    )
+    p_config.add_argument(
+        "--json",
+        action="store_true",
+        help="Output as machine-readable JSON.",
     )
 
     return parser
 
 
+def _effective_config(args: argparse.Namespace) -> StlipSevenConfig:
+    if getattr(args, "no_config", False):
+        return StlipSevenConfig()
+    return load_config()
+
+
 def _handle_convert(args: argparse.Namespace) -> int:
+    user_cfg = _effective_config(args)
+    daw = args.daw if args.daw is not None else user_cfg.daw
+    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    profile = args.profile if args.profile is not None else user_cfg.profile
+    raw_out_dir = args.output_dir if args.output_dir else user_cfg.output_dir
+    out_dir = Path(raw_out_dir).expanduser().resolve() if raw_out_dir else Path.home()
+
     try:
         track_names = _parse_track_names(args.track_name)
         if args.bpm is not None and (not math.isfinite(args.bpm) or not 5.0 <= args.bpm <= 990.0):
             raise ValueError(f"--bpm must be a finite number between 5.0 and 990.0 (got {args.bpm}).")
-        if not math.isfinite(args.threshold_db):
-            raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
+        if not math.isfinite(threshold_db):
+            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -761,18 +813,18 @@ def _handle_convert(args: argparse.Namespace) -> int:
             progress_bar = None if args.json else _TransferProgressBar()
             try:
                 result, tp7_file = create_projects_from_tp7(
-                    output_dir=args.output_dir or str(Path.home()),
+                    output_dir=out_dir,
                     tp7_selector=args.tp7_file,
-                    daw=args.daw,
+                    daw=daw,
                     project_name=args.name,
-                    threshold_db=args.threshold_db,
+                    threshold_db=threshold_db,
                     bpm=args.bpm,
                     key=args.key,
                     warp_clips=args.warp,
                     align_grid=args.align_grid,
                     tempo_track=args.tempo_track,
                     include_silent_tracks=args.include_silent,
-                    profile=args.profile,
+                    profile=profile,
                     track_names=track_names,
                     on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
                     on_progress=progress_bar.update if progress_bar else None,
@@ -789,17 +841,17 @@ def _handle_convert(args: argparse.Namespace) -> int:
         else:
             cfg = ProjectConfig(
                 source_wav=Path(args.wav_file).expanduser().resolve(),
-                output_dir=Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.home(),
+                output_dir=out_dir,
                 project_name=args.name,
-                daw=args.daw,
-                threshold_db=args.threshold_db,
+                daw=daw,
+                threshold_db=threshold_db,
                 bpm=args.bpm,
                 key=args.key,
                 warp_clips=args.warp,
                 align_grid=args.align_grid,
                 tempo_track=args.tempo_track,
                 include_silent_tracks=args.include_silent,
-                profile=args.profile,
+                profile=profile,
                 track_names=track_names,
             )
             result = create_projects_from_wav(
@@ -824,15 +876,18 @@ def _handle_convert(args: argparse.Namespace) -> int:
 
 
 def _handle_inspect(args: argparse.Namespace) -> int:
+    user_cfg = _effective_config(args)
+    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    profile = args.profile if args.profile is not None else user_cfg.profile
     try:
-        if not math.isfinite(args.threshold_db):
-            raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
+        if not math.isfinite(threshold_db):
+            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
         track_names = _parse_track_names(args.track_name)
         analysis = analyze_tp7_wav(
             wav_path=args.wav_file,
-            threshold_db=args.threshold_db,
+            threshold_db=threshold_db,
             track_names=track_names,
-            profile=args.profile,
+            profile=profile,
             tempo_track=args.tempo_track,
         )
     except (FileNotFoundError, WavFormatError, BackupError, ValueError) as exc:
@@ -850,6 +905,10 @@ def _handle_inspect(args: argparse.Namespace) -> int:
 
 
 def _handle_tp7(args: argparse.Namespace) -> int:
+    user_cfg = _effective_config(args)
+    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    backup_format = args.format if args.format is not None else user_cfg.backup_format
+    profile = args.profile if args.profile is not None else user_cfg.profile
     action = args.tp7_action
     if action == "status":
         usb_devs = detect_te_usb_devices()
@@ -1010,7 +1069,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
                 selector=target_sel,
                 peak=args.peak,
                 peak_seconds=args.peak_seconds,
-                threshold_db=args.threshold_db,
+                threshold_db=threshold_db,
             )
             if args.json:
                 print(json.dumps(info, indent=2))
@@ -1062,10 +1121,12 @@ def _handle_tp7(args: argparse.Namespace) -> int:
 
         if action == "pull":
             target_sel = args.tp7_target or args.file or "latest"
+            raw_dest = args.output_dir if args.output_dir else user_cfg.output_dir
+            dest_dir = Path(raw_dest).expanduser().resolve() if raw_dest else Path.home()
             progress_bar = None if args.json else _TransferProgressBar()
             try:
                 local_path, tp7_file = download_tp7_wav(
-                    destination_dir=args.output_dir or str(Path.home()),
+                    destination_dir=dest_dir,
                     selector=target_sel,
                     on_progress=progress_bar.update if progress_bar else None,
                 )
@@ -1087,9 +1148,11 @@ def _handle_tp7(args: argparse.Namespace) -> int:
             return 0
 
         if action == "backup":
-            if not math.isfinite(args.threshold_db):
-                raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
+            if not math.isfinite(threshold_db):
+                raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
             target_sel = args.tp7_target or args.file or "all"
+            raw_dest = args.output_dir if args.output_dir else user_cfg.backup_output_dir
+            dest_dir = Path(raw_dest).expanduser().resolve() if raw_dest else Path.home()
             active_bar: list[_TransferProgressBar | None] = [None]
 
             def _on_tp7_backup_stage(msg: str) -> None:
@@ -1107,12 +1170,12 @@ def _handle_tp7(args: argparse.Namespace) -> int:
 
             try:
                 results = backup_tp7_recordings(
-                    destination_dir=args.output_dir or str(Path.home()),
+                    destination_dir=dest_dir,
                     selector=target_sel,
-                    backup_format=args.format,
-                    threshold_db=args.threshold_db,
+                    backup_format=backup_format,
+                    threshold_db=threshold_db,
                     include_silent=args.include_silent,
-                    profile=args.profile,
+                    profile=profile,
                     preserve_subfolders=not args.flat,
                     force=args.force,
                     on_stage=_on_tp7_backup_stage,
@@ -1198,9 +1261,16 @@ def _print_backup_result(res: BackupResult) -> None:
 
 
 def _handle_backup(args: argparse.Namespace) -> int:
+    user_cfg = _effective_config(args)
+    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    backup_format = args.format if args.format is not None else user_cfg.backup_format
+    profile = args.profile if args.profile is not None else user_cfg.profile
+    raw_out_dir = args.output_dir if args.output_dir else user_cfg.backup_output_dir
+    resolved_out_dir = Path(raw_out_dir).expanduser().resolve() if raw_out_dir else Path.home()
+
     try:
-        if not math.isfinite(args.threshold_db):
-            raise ValueError(f"--threshold-db must be finite (got {args.threshold_db}).")
+        if not math.isfinite(threshold_db):
+            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
         track_names = _parse_track_names(args.track_name)
     except ValueError as exc:
         if args.json:
@@ -1215,7 +1285,7 @@ def _handle_backup(args: argparse.Namespace) -> int:
             wavs = _collect_local_wavs(src)
             if not wavs:
                 raise FileNotFoundError(f"No .wav files found in directory: {src}")
-            base_out = Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.home()
+            base_out = resolved_out_dir
             results: list[BackupResult] = []
             for idx, wav in enumerate(wavs, start=1):
                 rel_parent = wav.relative_to(src).parent
@@ -1225,10 +1295,10 @@ def _handle_backup(args: argparse.Namespace) -> int:
                 res = backup_wav_file(
                     wav_path=wav,
                     output_dir=target_out,
-                    backup_format=args.format,
-                    threshold_db=args.threshold_db,
+                    backup_format=backup_format,
+                    threshold_db=threshold_db,
                     include_silent=args.include_silent,
-                    profile=args.profile,
+                    profile=profile,
                     track_names=track_names,
                     force=args.force,
                     on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
@@ -1265,14 +1335,14 @@ def _handle_backup(args: argparse.Namespace) -> int:
 
         if not src.is_file():
             raise FileNotFoundError(f"WAV file or directory not found: {src}")
-        out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.home()
+        out_dir = resolved_out_dir
         res = backup_wav_file(
             wav_path=src,
             output_dir=out_dir,
-            backup_format=args.format,
-            threshold_db=args.threshold_db,
+            backup_format=backup_format,
+            threshold_db=threshold_db,
             include_silent=args.include_silent,
-            profile=args.profile,
+            profile=profile,
             track_names=track_names,
             force=args.force,
             on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
@@ -1400,6 +1470,14 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Launch standalone UI entry point with OP-XY profile", "stlipseven-ui recording.wav --profile opxy -d ableton"),
         ),
     ),
+    "config": (
+        "Persistent Configuration",
+        (
+            ("Show active configuration (merged defaults + config.json)", "stlipseven config show"),
+            ("Print path to config.json", "stlipseven config path"),
+            ("Reset saved configuration back to defaults", "stlipseven config reset"),
+        ),
+    ),
     "completions": (
         "Shell Completions & Extended Help",
         (
@@ -1458,6 +1536,27 @@ def _handle_install_app(args: argparse.Namespace) -> int:
     if getattr(args, "launch", False):
         open_bin = shutil.which("open") or "/usr/bin/open"
         subprocess.run([open_bin, str(bundle_path)], check=False)
+    return 0
+
+
+def _handle_config(args: argparse.Namespace) -> int:
+    action = args.config_action
+    cfg_path = get_config_path()
+    if action == "path":
+        if args.json:
+            print(json.dumps({"path": str(cfg_path), "exists": cfg_path.is_file()}, indent=2))
+        else:
+            print(cfg_path)
+        return 0
+    if action == "reset":
+        cfg = reset_config(cfg_path)
+        if args.json:
+            print(json.dumps({"reset": True, "path": str(cfg_path), "config": cfg.to_dict()}, indent=2))
+        else:
+            print(f"Reset configuration: {cfg_path}")
+        return 0
+    cfg = load_config(cfg_path)
+    print(json.dumps(cfg.to_dict(), indent=2))
     return 0
 
 
@@ -1525,6 +1624,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "demo-wav",
         "ui",
         "install-app",
+        "config",
         "completions",
         "help",
         "examples",
@@ -1559,6 +1659,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_ui(args)
         if args.command == "install-app":
             return _handle_install_app(args)
+        if args.command == "config":
+            return _handle_config(args)
         if args.command == "completions":
             return _handle_completions(args)
         if args.command == "help":
