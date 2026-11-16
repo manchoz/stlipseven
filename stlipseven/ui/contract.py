@@ -378,7 +378,7 @@ class UIStateSnapshot:
     warp_clips: bool = False
     include_silent: bool = False
     open_after: bool = False
-    output_dir: str = "."
+    output_dir: str = field(default_factory=lambda: str(Path.home()))
     project_name: str | None = None
     analysis: dict[str, Any] | None = None
     last_result: dict[str, Any] | None = None
@@ -442,11 +442,11 @@ class UIStateSnapshot:
                 if coerced is not None:
                     tp7_files.append(coerced)
 
-        raw_out_dir = mapping.get("output_dir", ".")
+        raw_out_dir = mapping.get("output_dir", None)
         if isinstance(raw_out_dir, Path):
             output_dir = str(raw_out_dir)
         else:
-            output_dir = _coerce_str(raw_out_dir, "output_dir") or "."
+            output_dir = _coerce_str(raw_out_dir, "output_dir") or str(Path.home())
 
         return cls(
             source_mode=source_mode,

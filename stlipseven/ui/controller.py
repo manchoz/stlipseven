@@ -343,7 +343,7 @@ class _ConversionOptions:
 
 
 def _extract_conversion_options(params: Mapping[str, Any], state: UIStateSnapshot) -> _ConversionOptions:
-    raw_out = params.get("output_dir", state.output_dir) or "."
+    raw_out = params.get("output_dir", state.output_dir) or str(Path.home())
     return _ConversionOptions(
         output_dir=Path(str(raw_out)).expanduser().resolve(),
         daw=_parse_daw(params.get("daw", state.daw)),
@@ -797,7 +797,7 @@ class UIController:
         wav_path = Path(str(raw_wav)).expanduser().resolve()
 
         raw_out = _param_lookup(params, "output_dir", "destination_dir", default=None)
-        out_dir = Path(str(raw_out)).expanduser().resolve() if (raw_out is not None and str(raw_out).strip()) else wav_path.parent
+        out_dir = Path(str(raw_out)).expanduser().resolve() if (raw_out is not None and str(raw_out).strip()) else Path(self.state.output_dir or str(Path.home()))
         backup_format = _parse_backup_format(_param_lookup(params, "backup_format", "format", default="flac"))
         threshold_db = _parse_threshold_db(params.get("threshold_db", self.state.threshold_db))
         include_silent = _parse_bool(
@@ -1142,7 +1142,7 @@ class UIController:
         emit: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
         selector = _extract_selector(params, default="latest")
-        raw_dest = _param_lookup(params, "output_dir", "destination_dir", default=self.state.output_dir) or "."
+        raw_dest = _param_lookup(params, "output_dir", "destination_dir", default=self.state.output_dir) or str(Path.home())
         dest_dir = Path(str(raw_dest)).expanduser().resolve()
 
         emit(
@@ -1189,7 +1189,7 @@ class UIController:
         emit: Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
         selector = _extract_selector(params, default="all")
-        raw_dest = _param_lookup(params, "output_dir", "destination_dir", default=self.state.output_dir) or "."
+        raw_dest = _param_lookup(params, "output_dir", "destination_dir", default=self.state.output_dir) or str(Path.home())
         dest_dir = Path(str(raw_dest)).expanduser().resolve()
         backup_format = _parse_backup_format(_param_lookup(params, "backup_format", "format", default="flac"))
         threshold_db = _parse_threshold_db(params.get("threshold_db", self.state.threshold_db))

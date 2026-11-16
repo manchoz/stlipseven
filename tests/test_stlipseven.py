@@ -1555,6 +1555,49 @@ File ID: 105
         with self.assertRaises(ValueError):
             UIStateSnapshot.from_dict({"theme_mode": "neon"})
 
+    def test_default_output_dir_is_home(self) -> None:
+        """convert, backup, and tp7 backup CLI commands default output to Path.home() when -o is omitted."""
+        import contextlib
+        import io
+
+        from stlipseven.ui.contract import UIStateSnapshot
+
+        home = Path.home()
+
+        # UIStateSnapshot default
+        snap = UIStateSnapshot()
+        self.assertEqual(snap.output_dir, str(home))
+        # from_dict with no output_dir key falls back to home
+        snap2 = UIStateSnapshot.from_dict({})
+        self.assertEqual(snap2.output_dir, str(home))
+        # from_dict with explicit empty string falls back to home
+        snap3 = UIStateSnapshot.from_dict({"output_dir": ""})
+        self.assertEqual(snap3.output_dir, str(home))
+
+        # CLI: convert shorthand without -o writes to a mock home
+        demo_wav = self.tmp_dir / "home_default_demo.wav"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli_main(["demo-wav", str(demo_wav), "--duration", "0.5", "--active-pairs", "2"])
+
+        fake_home = self.tmp_dir / "fake_home"
+        fake_home.mkdir()
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            json_out = io.StringIO()
+            with contextlib.redirect_stdout(json_out):
+                rc = cli_main([str(demo_wav), "--daw", "ableton", "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(json_out.getvalue())
+            self.assertTrue(Path(data["ableton_project_dir"]).is_relative_to(fake_home.resolve()))
+
+        # CLI: backup without -o writes to a mock home
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            json_out2 = io.StringIO()
+            with contextlib.redirect_stdout(json_out2):
+                rc2 = cli_main(["backup", str(demo_wav), "--json"])
+            self.assertEqual(rc2, 0)
+            data2 = json.loads(json_out2.getvalue())
+            self.assertTrue(Path(data2["backup_path"]).is_relative_to(fake_home.resolve()))
+
     def test_ui_controller_inspect_reapply_convert_errors_and_tp7_status(self) -> None:
         """UIController handles inspect_wav, zero-I/O reapply_analysis, convert_wav, error codes, and passive tp7_status."""
         from stlipseven.models import TP7UsbDevice
@@ -2744,6 +2787,31 @@ File ID: 105
             self.assertEqual(win.browse_wav_btn.text(), "BROWSE TRACK")
             self.assertTrue(win.align_grid_btn.isChecked())
             self.assertFalse(win.windowIcon().isNull())
+
+            # output_dir_edit and bkp_output_dir_edit default to Path.home()
+            home_str = str(Path.home())
+            self.assertEqual(win.output_dir_edit.text(), home_str)
+            self.assertEqual(win.bkp_output_dir_edit.text(), home_str)
+
+            # _browse_wav_file passes Path.home() as start_dir when no file is loaded
+            browse_calls: list[tuple] = []
+            with mock.patch(
+                "stlipseven.ui.app.QFileDialog.getOpenFileName",
+                side_effect=lambda *a, **kw: (browse_calls.append(a) or ("", "")),
+            ):
+                win._browse_wav_file()
+            self.assertEqual(len(browse_calls), 1)
+            self.assertEqual(browse_calls[0][2], home_str)  # start_dir arg
+
+            # _browse_backup_wav_file passes Path.home() as start_dir when no local wav is loaded
+            bkp_browse_calls: list[tuple] = []
+            with mock.patch(
+                "stlipseven.ui.app.QFileDialog.getOpenFileName",
+                side_effect=lambda *a, **kw: (bkp_browse_calls.append(a) or ("", "")),
+            ):
+                win._browse_backup_wav_file()
+            self.assertEqual(len(bkp_browse_calls), 1)
+            self.assertEqual(bkp_browse_calls[0][2], home_str)  # start_dir arg
             brand_pm_white = win.brand_icon_label.pixmap()
             self.assertIsNotNone(brand_pm_white)
             self.assertFalse(brand_pm_white.isNull())

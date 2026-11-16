@@ -322,8 +322,8 @@ def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-o",
         "--output-dir",
-        default=".",
-        help="Directory where the DAW project folder(s) will be created (default: current directory).",
+        default=None,
+        help="Directory where the DAW project folder(s) will be created (default: user's home directory).",
     )
     parser.add_argument(
         "-n",
@@ -484,8 +484,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp7.add_argument(
         "-o",
         "--output-dir",
-        default=".",
-        help="For 'pull'/'backup': destination directory (default: current directory).",
+        default=None,
+        help="For 'pull'/'backup': destination directory (default: user's home directory).",
     )
     p_tp7.add_argument(
         "--format",
@@ -563,7 +563,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output-dir",
         default=None,
-        help="Destination directory for backups (default: next to the source WAV).",
+        help="Destination directory for backups (default: user's home directory).",
     )
     p_backup.add_argument(
         "--format",
@@ -761,7 +761,7 @@ def _handle_convert(args: argparse.Namespace) -> int:
             progress_bar = None if args.json else _TransferProgressBar()
             try:
                 result, tp7_file = create_projects_from_tp7(
-                    output_dir=args.output_dir,
+                    output_dir=args.output_dir or str(Path.home()),
                     tp7_selector=args.tp7_file,
                     daw=args.daw,
                     project_name=args.name,
@@ -789,7 +789,7 @@ def _handle_convert(args: argparse.Namespace) -> int:
         else:
             cfg = ProjectConfig(
                 source_wav=Path(args.wav_file).expanduser().resolve(),
-                output_dir=Path(args.output_dir).expanduser().resolve(),
+                output_dir=Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.home(),
                 project_name=args.name,
                 daw=args.daw,
                 threshold_db=args.threshold_db,
@@ -1065,7 +1065,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
             progress_bar = None if args.json else _TransferProgressBar()
             try:
                 local_path, tp7_file = download_tp7_wav(
-                    destination_dir=args.output_dir,
+                    destination_dir=args.output_dir or str(Path.home()),
                     selector=target_sel,
                     on_progress=progress_bar.update if progress_bar else None,
                 )
@@ -1107,7 +1107,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
 
             try:
                 results = backup_tp7_recordings(
-                    destination_dir=args.output_dir,
+                    destination_dir=args.output_dir or str(Path.home()),
                     selector=target_sel,
                     backup_format=args.format,
                     threshold_db=args.threshold_db,
@@ -1215,7 +1215,7 @@ def _handle_backup(args: argparse.Namespace) -> int:
             wavs = _collect_local_wavs(src)
             if not wavs:
                 raise FileNotFoundError(f"No .wav files found in directory: {src}")
-            base_out = Path(args.output_dir).expanduser().resolve() if args.output_dir else src
+            base_out = Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.home()
             results: list[BackupResult] = []
             for idx, wav in enumerate(wavs, start=1):
                 rel_parent = wav.relative_to(src).parent
@@ -1265,7 +1265,7 @@ def _handle_backup(args: argparse.Namespace) -> int:
 
         if not src.is_file():
             raise FileNotFoundError(f"WAV file or directory not found: {src}")
-        out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else src.parent
+        out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else Path.home()
         res = backup_wav_file(
             wav_path=src,
             output_dir=out_dir,

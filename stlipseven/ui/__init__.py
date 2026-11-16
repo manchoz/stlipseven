@@ -64,8 +64,8 @@ def add_ui_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-o",
         "--output-dir",
-        default=".",
-        help="Directory where the DAW project folder(s) will be created (default: current directory).",
+        default=None,
+        help="Directory where the DAW project folder(s) will be created (default: user's home directory).",
     )
 
 

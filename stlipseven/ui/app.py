@@ -203,7 +203,7 @@ class StlipSevenFieldWindow(QMainWindow):
         profile: str = "default",
         threshold_db: float = -70.0,
         daw: str = "both",
-        output_dir: str | Path = ".",
+        output_dir: str | Path | None = None,
         wav_path: str | Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -216,8 +216,9 @@ class StlipSevenFieldWindow(QMainWindow):
         self._threshold_db: float = float(threshold_db)
         self._daw: str = daw if daw in ("ableton", "logic", "both") else "both"
         self._backup_format: str = "flac"
-        self._output_dir: Path = Path(output_dir).expanduser()
-        self._backup_output_dir: Path = Path(output_dir).expanduser()
+        _resolved_init_dir = Path(output_dir).expanduser() if output_dir else Path.home()
+        self._output_dir: Path = _resolved_init_dir
+        self._backup_output_dir: Path = _resolved_init_dir
         self._current_wav_path: Path | None = Path(wav_path).expanduser() if wav_path else None
         init_bkp = resolve_backup_path(self._current_wav_path) if self._current_wav_path is not None else None
         self._backup_local_wav_path: Path | None = (
@@ -1291,7 +1292,7 @@ class StlipSevenFieldWindow(QMainWindow):
 
     def _resolved_output_dir(self) -> str:
         raw = self.output_dir_edit.text().strip()
-        return raw if raw else "."
+        return raw if raw else str(Path.home())
 
     def _on_threshold_changed(self, value: int) -> None:
         self._threshold_db = float(value)
@@ -1684,7 +1685,7 @@ class StlipSevenFieldWindow(QMainWindow):
     def _browse_wav_file(self) -> None:
         if self._busy:
             return
-        start_dir = str(self._current_wav_path.parent) if self._current_wav_path else str(Path.cwd())
+        start_dir = str(self._current_wav_path.parent) if self._current_wav_path else str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select TP-7 Recording or Backup",
@@ -1723,7 +1724,7 @@ class StlipSevenFieldWindow(QMainWindow):
             raw = self.bkp_output_dir_edit.text().strip()
             if raw:
                 return raw
-        return str(default_dir) if default_dir is not None else "."
+        return str(default_dir) if default_dir is not None else str(Path.home())
 
     def _browse_backup_wav_file(self) -> None:
         if self._busy:
@@ -1731,7 +1732,7 @@ class StlipSevenFieldWindow(QMainWindow):
         start_dir = (
             str(self._backup_local_wav_path.parent)
             if self._backup_local_wav_path is not None
-            else str(Path.cwd())
+            else str(Path.home())
         )
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -1786,7 +1787,7 @@ class StlipSevenFieldWindow(QMainWindow):
     def _choose_restore_output_dir(self) -> None:
         start_dir = (
             self.restore_output_edit.text().strip()
-            or (str(self._restore_backup_path.parent) if self._restore_backup_path else str(Path.cwd()))
+            or (str(self._restore_backup_path.parent) if self._restore_backup_path else str(Path.home()))
         )
         chosen = QFileDialog.getExistingDirectory(self, "Choose Restore Output Directory", start_dir)
         if chosen:
@@ -1872,7 +1873,7 @@ class StlipSevenFieldWindow(QMainWindow):
             "backup_wav",
             {
                 "wav_path": str(self._backup_local_wav_path),
-                "output_dir": self._resolved_backup_output_dir(default_dir=self._backup_local_wav_path.parent),
+                "output_dir": self._resolved_backup_output_dir(),
                 "backup_format": self._backup_format,
                 "threshold_db": self._threshold_db,
                 "include_silent": self.bkp_include_silent_btn.isChecked(),
@@ -2729,7 +2730,7 @@ def run_ui_app(
     profile: str = "default",
     threshold_db: float = -70.0,
     daw: str = "both",
-    output_dir: str | Path = ".",
+    output_dir: str | Path | None = None,
 ) -> int:
     """Launch the StlipSeven Field desktop application and enter the Qt event loop."""
     existing = QApplication.instance()
