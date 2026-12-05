@@ -18,9 +18,15 @@ from .models import BackupFormat, DawTarget
 
 _VALID_DAWS: frozenset[str] = frozenset({"ableton", "logic", "both"})
 _VALID_PROFILES: frozenset[str] = frozenset({"default", "opxy"})
-_VALID_BACKUP_FORMATS: frozenset[str] = frozenset({"flac", "wv"})
+_VALID_BACKUP_FORMATS: frozenset[str] = frozenset({"flac", "wv", "mka"})
 _VALID_THEMES: frozenset[str] = frozenset({"white", "black"})
 _VALID_SOURCE_MODES: frozenset[str] = frozenset({"local", "tp7", "backup"})
+
+
+def _default_backup_format() -> BackupFormat:
+    from .backup import default_backup_format
+
+    return default_backup_format()
 
 
 def _home_str() -> str:
@@ -94,7 +100,7 @@ class StlipSevenConfig:
     daw: DawTarget = "both"
     profile: str = "default"
     threshold_db: float = -70.0
-    backup_format: BackupFormat = "flac"
+    backup_format: BackupFormat = field(default_factory=_default_backup_format)
 
     # Field UI settings
     last_browse_dir: str = field(default_factory=_home_str)
@@ -118,7 +124,7 @@ class StlipSevenConfig:
         self.profile = _coerce_choice(self.profile, _VALID_PROFILES, "default")
         self.threshold_db = _coerce_threshold_db(self.threshold_db, -70.0)
         self.backup_format = cast(
-            BackupFormat, _coerce_choice(self.backup_format, _VALID_BACKUP_FORMATS, "flac")
+            BackupFormat, _coerce_choice(self.backup_format, _VALID_BACKUP_FORMATS, _default_backup_format())
         )
         self.last_browse_dir = _coerce_dir_str(self.last_browse_dir, default=home)
         self.restore_output_dir = (
@@ -172,7 +178,7 @@ class StlipSevenConfig:
             threshold_db=_coerce_threshold_db(data.get("threshold_db"), -70.0),
             backup_format=cast(
                 BackupFormat,
-                _coerce_choice(data.get("backup_format"), _VALID_BACKUP_FORMATS, "flac"),
+                _coerce_choice(data.get("backup_format"), _VALID_BACKUP_FORMATS, _default_backup_format()),
             ),
             last_browse_dir=_coerce_dir_str(data.get("last_browse_dir"), default=home),
             restore_output_dir=(

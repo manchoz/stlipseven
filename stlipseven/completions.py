@@ -259,7 +259,7 @@ def generate_zsh_completion(parser: argparse.ArgumentParser) -> str:
             if pos.choices:
                 arg_specs.append(f"'{idx}:{desc}:({' '.join(pos.choices)})'")
             elif pos.is_wav:
-                arg_specs.append(f"'{idx}:{desc}:_files -g \"*.wav *.WAV *.wv *.WV\"'")
+                arg_specs.append(f"'{idx}:{desc}:_files -g \"*.wav *.WAV *.wv *.WV *.mka *.MKA\"'")
             else:
                 arg_specs.append(f"'{idx}:{desc}: '")
 

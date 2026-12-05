@@ -15,6 +15,10 @@ For user documentation, see [`README.md`](README.md). For architecture and inner
   ```zsh
   brew install libmtp
   ```
+- **mkvtoolnix** *(optional, only for single-file `.mka` Matroska backup testing; the `.mka` round-trip tests skip without `mkvmerge`/`mkvextract`)*:
+  ```zsh
+  brew install mkvtoolnix
+  ```
 - **wavpack** *(optional, only for single-file `.wv` lossless archive testing)*:
   ```zsh
   brew install wavpack

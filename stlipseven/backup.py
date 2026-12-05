@@ -14,6 +14,7 @@ Supports two lossless formats:
 from __future__ import annotations
 
 import base64
+import io
 import json
 import lzma
 import os
@@ -90,6 +91,28 @@ def is_wavpack_supported() -> bool:
     return bool(find_audio_binary("wavpack") and find_audio_binary("wvunpack"))
 
 
+def is_mka_supported() -> bool:
+    """Return True if both `mkvmerge` and `mkvextract` (MKVToolNix) are installed."""
+    return bool(find_audio_binary("mkvmerge") and find_audio_binary("mkvextract"))
+
+
+def default_backup_format() -> BackupFormat:
+    """Default lossless backup format: `mka` when MKVToolNix is installed, else `.tp7/` (`flac`)."""
+    return "mka" if is_mka_supported() else "flac"
+
+
+def _require_mkv_tool(name: str) -> str:
+    found = find_audio_binary(name)
+    if not found:
+        raise BackupError(
+            f"MKVToolNix (`{name}`) is not installed.\n"
+            "Install it via Homebrew with:\n"
+            "  brew install mkvtoolnix\n"
+            "Or use the zero-dependency format (`--format flac`)."
+        )
+    return found
+
+
 def _flac_streaminfo_bit_depth(flac_path: Path) -> int | None:
     """Read bits-per-sample from a FLAC file's STREAMINFO block."""
     try:
@@ -111,8 +134,13 @@ def encode_stem_lossless(
     *,
     bit_depth: int = 24,
     sample_format: Literal["pcm", "float"] = "pcm",
+    allow_xz: bool = True,
 ) -> Path:
-    """Compress a stereo stem WAV losslessly into `dst_dir` (`.flac` or `.wav.xz` fallback)."""
+    """Compress a stereo stem WAV losslessly into `dst_dir` (`.flac`, or `.wav.xz` / raw `.wav` fallback).
+
+    With `allow_xz=False` (Matroska bundles, where PCM tracks are stored natively), the fallback copies the
+    stem as an uncompressed `.wav` instead of `.wav.xz`.
+    """
     dst_dir.mkdir(parents=True, exist_ok=True)
     flac_out = dst_dir / f"{stem_base}.flac"
     xz_out = dst_dir / f"{stem_base}.wav.xz"
@@ -145,6 +173,11 @@ def encode_stem_lossless(
                 return flac_out
             flac_out.unlink(missing_ok=True)
 
+    if not allow_xz:
+        wav_out = dst_dir / f"{stem_base}.wav"
+        shutil.copyfile(src_wav, wav_out)
+        return wav_out
+
     # Bit-exact fallback for 32-bit IEEE float, 32-bit PCM without flac 1.4+, or Linux/CI without codecs.
     with open(src_wav, "rb") as src_fp, lzma.open(xz_out, "wb", preset=3) as xz_fp:
         shutil.copyfileobj(src_fp, xz_fp, length=1024 * 1024)
@@ -164,6 +197,28 @@ def decode_stem_lossless(
     if lower_name.endswith(".wav.xz") or lower_name.endswith(".xz"):
         with lzma.open(src_stem, "rb") as xz_fp, open(dst_wav, "wb") as dst_fp:
             shutil.copyfileobj(xz_fp, dst_fp, length=1024 * 1024)
+        return
+
+    if lower_name.endswith(".wav"):
+        # Native Matroska PCM track (mkvextract adds JUNK chunks): rewrite as a clean stereo WAV.
+        with open(src_stem, "rb") as src_fp, open(dst_wav, "wb", buffering=1024 * 1024) as dst_fp:
+            hdr = _read_wav_headers(src_fp)
+            block_align = int(hdr["block_align"])
+            _write_stereo_wav_header(
+                dst_fp,
+                sample_rate=int(hdr["sample_rate"]),
+                bit_depth=int(hdr["bit_depth"]),
+                sample_format=hdr["sample_format"],
+                num_frames=int(hdr["data_size"]) // block_align if block_align > 0 else 0,
+            )
+            src_fp.seek(int(hdr["data_offset"]))
+            remaining = int(hdr["data_size"])
+            while remaining > 0:
+                chunk = src_fp.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                dst_fp.write(chunk)
+                remaining -= len(chunk)
         return
 
     afconvert_bin = find_audio_binary("afconvert")
@@ -244,6 +299,188 @@ def decode_wv_to_wav(src_wv: Path, dst_wav: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Matroska (`.mka`) Container Helpers
+# ---------------------------------------------------------------------------
+
+_EBML_ID_HEADER = 0x1A45DFA3
+_EBML_ID_SEGMENT = 0x18538067
+_EBML_ID_ATTACHMENTS = 0x1941A469
+_EBML_ID_ATTACHED_FILE = 0x61A7
+_EBML_ID_FILE_NAME = 0x466E
+_EBML_ID_FILE_DATA = 0x465C
+_MAX_MKA_ATTACHMENTS_BYTES = 16 * 1024 * 1024
+
+
+def _ebml_read_id(fp: Any) -> int | None:
+    first = fp.read(1)
+    if not first:
+        return None
+    length = 1
+    mask = 0x80
+    while length <= 4 and not (first[0] & mask):
+        mask >>= 1
+        length += 1
+    if length > 4:
+        return None
+    rest = fp.read(length - 1)
+    if len(rest) != length - 1:
+        return None
+    return int.from_bytes(first + rest, "big")
+
+
+def _ebml_read_size(fp: Any) -> int | None:
+    """Return the element data size, `-1` for unknown size, or `None` at EOF/invalid."""
+    first = fp.read(1)
+    if not first:
+        return None
+    length = 1
+    mask = 0x80
+    while length <= 8 and not (first[0] & mask):
+        mask >>= 1
+        length += 1
+    if length > 8:
+        return None
+    rest = fp.read(length - 1)
+    if len(rest) != length - 1:
+        return None
+    value = first[0] & (mask - 1)
+    for b in rest:
+        value = (value << 8) | b
+    if value == (1 << (7 * length)) - 1:
+        return -1
+    return value
+
+
+def _ebml_children(buf: bytes) -> list[tuple[int, bytes]]:
+    out: list[tuple[int, bytes]] = []
+    stream = io.BytesIO(buf)
+    while True:
+        eid = _ebml_read_id(stream)
+        size = _ebml_read_size(stream) if eid is not None else None
+        if eid is None or size is None or size < 0:
+            break
+        data = stream.read(size)
+        if len(data) != size:
+            break
+        out.append((eid, data))
+    return out
+
+
+def _read_mka_attachment(mka_path: Path, filename: str = "manifest.json") -> bytes | None:
+    """Stdlib EBML scan: return the named attachment bytes from a Matroska file (no MKVToolNix needed)."""
+    try:
+        with open(mka_path, "rb") as fp:
+            if _ebml_read_id(fp) != _EBML_ID_HEADER:
+                return None
+            hdr_size = _ebml_read_size(fp)
+            if hdr_size is None or hdr_size < 0:
+                return None
+            fp.seek(hdr_size, os.SEEK_CUR)
+            if _ebml_read_id(fp) != _EBML_ID_SEGMENT:
+                return None
+            if _ebml_read_size(fp) is None:
+                return None
+            while True:
+                eid = _ebml_read_id(fp)
+                size = _ebml_read_size(fp) if eid is not None else None
+                if eid is None or size is None or size < 0:
+                    return None
+                if eid != _EBML_ID_ATTACHMENTS:
+                    fp.seek(size, os.SEEK_CUR)
+                    continue
+                if size > _MAX_MKA_ATTACHMENTS_BYTES:
+                    return None
+                body = fp.read(size)
+                for child_id, child in _ebml_children(body):
+                    if child_id != _EBML_ID_ATTACHED_FILE:
+                        continue
+                    fields = dict(_ebml_children(child))
+                    name = fields.get(_EBML_ID_FILE_NAME, b"").decode("utf-8", errors="replace")
+                    if name == filename and _EBML_ID_FILE_DATA in fields:
+                        return fields[_EBML_ID_FILE_DATA]
+                return None
+    except OSError:
+        return None
+
+
+def _load_mka_manifest(mka_path: Path) -> dict[str, Any]:
+    raw = _read_mka_attachment(mka_path)
+    if raw is None:
+        raise BackupError(f"Missing manifest.json attachment in Matroska backup: {mka_path}")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise BackupError(f"Corrupt manifest.json attachment in '{mka_path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise BackupError(f"Invalid manifest.json structure in '{mka_path}'.")
+    return data
+
+
+def _run_mkv_tool(cmd: list[str], what: str) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode not in (0, 1):  # MKVToolNix: 1 = warnings only
+        err = (proc.stdout or proc.stderr or "").strip()
+        raise BackupError(f"{what} failed: {err or f'exit code {proc.returncode}'}")
+    return proc
+
+
+def _mux_mka(stems: list[tuple[str, Path]], manifest_path: Path, out_path: Path) -> None:
+    """Mux `(track_name, stem_path)` stems (in pair order) plus `manifest.json` into a `.mka` file."""
+    mkvmerge = _require_mkv_tool("mkvmerge")
+    cmd = [
+        mkvmerge,
+        "-o",
+        str(out_path),
+        "--attachment-name",
+        "manifest.json",
+        "--attachment-mime-type",
+        "application/json",
+        "--attach-file",
+        str(manifest_path),
+    ]
+    for name, stem in stems:
+        cmd += ["--track-name", f"0:{name}", str(stem)]
+    _run_mkv_tool(cmd, "mkvmerge")
+    if not out_path.is_file():
+        raise BackupError(f"mkvmerge did not produce '{out_path.name}'.")
+
+
+def _unpack_mka_stems(
+    mka_path: Path,
+    dest_dir: Path,
+    manifest: dict[str, Any],
+    pair_indices: set[int] | None = None,
+) -> Path:
+    """Extract stem tracks from a `.mka` into `dest_dir` under their manifest `flac_filename` names."""
+    mkvextract = _require_mkv_tool("mkvextract")
+    mkvmerge = _require_mkv_tool("mkvmerge")
+    present = sorted(
+        (p for p in (manifest.get("stereo_pairs") or []) if p.get("flac_filename")),
+        key=lambda p: int(p["pair_index"]),
+    )
+    proc = _run_mkv_tool([mkvmerge, "-J", str(mka_path)], "mkvmerge identify")
+    try:
+        info = json.loads(proc.stdout)
+    except Exception as exc:
+        raise BackupError(f"Cannot identify tracks in '{mka_path.name}': {exc}") from exc
+    audio_ids = [int(t["id"]) for t in info.get("tracks", []) if t.get("type") == "audio"]
+    if len(audio_ids) != len(present):
+        raise BackupError(
+            f"'{mka_path.name}' has {len(audio_ids)} audio track(s) but manifest lists {len(present)} stem(s)."
+        )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    specs: list[str] = []
+    for track_id, entry in zip(audio_ids, present):
+        if pair_indices is not None and int(entry["pair_index"]) not in pair_indices:
+            continue
+        stem_path = _resolve_manifest_stem_path(dest_dir, str(entry["flac_filename"]))
+        specs.append(f"{track_id}:{stem_path}")
+    if specs:
+        _run_mkv_tool([mkvextract, str(mka_path), "tracks", *specs], "mkvextract")
+    return dest_dir
+
+
+# ---------------------------------------------------------------------------
 # Path Resolution & Incremental Skip Helpers
 # ---------------------------------------------------------------------------
 
@@ -258,6 +495,8 @@ def resolve_backup_path(path: str | Path) -> tuple[Path, BackupFormat] | None:
             return p.parent.resolve(), "flac"
         if p.suffix.lower() == ".wv":
             return p.resolve(), "wv"
+        if p.suffix.lower() == ".mka":
+            return p.resolve(), "mka"
     return None
 
 
@@ -282,13 +521,13 @@ def get_backup_target_path(
     backup_format: BackupFormat = "flac",
     preserve_subfolders: bool = True,
 ) -> Path:
-    """Compute the destination `.tp7/` directory or `.wv` file path inside `output_dir`."""
+    """Compute the destination `.tp7/` directory, `.wv` or `.mka` file path inside `output_dir`."""
     base_out = Path(output_dir).expanduser().resolve()
     raw_leaf = Path(source_filename.replace("\\", "/")).name
     stem = Path(raw_leaf).stem if raw_leaf.lower().endswith(".wav") else raw_leaf
     safe_stem = sanitize_path_component(stem, fallback="TP7_Recording")
     subdir = _relative_tp7_subpath(folder_path) if (preserve_subfolders and folder_path) else Path()
-    ext = ".tp7" if backup_format == "flac" else ".wv"
+    ext = {"flac": ".tp7", "wv": ".wv", "mka": ".mka"}[backup_format]
     return base_out / subdir / f"{safe_stem}{ext}"
 
 
@@ -352,12 +591,17 @@ def check_existing_backup(
     tp7_file: TP7DeviceFile | None = None,
 ) -> BackupResult | None:
     """Return a `BackupResult(skipped=True)` if a valid matching backup already exists at `target_path`."""
-    if backup_format == "flac":
+    if backup_format in ("flac", "mka"):
         manifest_path = target_path / "manifest.json"
-        if not target_path.is_dir() or not manifest_path.is_file():
-            return None
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if backup_format == "mka":
+                if not target_path.is_file():
+                    return None
+                manifest = _load_mka_manifest(target_path)
+            else:
+                if not target_path.is_dir() or not manifest_path.is_file():
+                    return None
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except Exception:
             return None
         orig_sz = int(manifest.get("original_size_bytes") or 0)
@@ -368,7 +612,7 @@ def check_existing_backup(
         pairs = manifest.get("stereo_pairs") or []
         for p in pairs:
             stem_name = p.get("flac_filename")
-            if stem_name:
+            if stem_name and backup_format == "flac":
                 try:
                     stem_path = _resolve_manifest_stem_path(target_path, str(stem_name))
                 except BackupError:
@@ -379,9 +623,11 @@ def check_existing_backup(
         return BackupResult(
             source_label=source_label or str(manifest.get("source_filename") or target_path.name),
             backup_path=target_path,
-            backup_format="flac",
+            backup_format=backup_format,
             original_size_bytes=orig_sz,
-            compressed_size_bytes=_dir_size_bytes(target_path),
+            compressed_size_bytes=(
+                target_path.stat().st_size if backup_format == "mka" else _dir_size_bytes(target_path)
+            ),
             active_pair_count=active_count,
             total_pair_count=len(pairs),
             skipped=True,
@@ -428,6 +674,8 @@ def _resolve_manifest_stem_path(backup_dir: Path, raw_filename: str) -> Path:
 
 
 def _load_manifest(backup_dir: Path) -> dict[str, Any]:
+    if backup_dir.is_file() and backup_dir.suffix.lower() == ".mka":
+        return _load_mka_manifest(backup_dir)
     manifest_path = backup_dir / "manifest.json"
     if not manifest_path.is_file():
         raise BackupError(f"Missing manifest.json in TP-7 backup directory: {backup_dir}")
@@ -476,8 +724,12 @@ def backup_wav_file(
     if not src.is_file():
         raise FileNotFoundError(f"WAV file not found: {src}")
 
-    if backup_format not in ("flac", "wv"):
-        raise ValueError(f"Unsupported backup format: {backup_format!r}. Expected 'flac' or 'wv'.")
+    if backup_format not in ("flac", "wv", "mka"):
+        raise ValueError(f"Unsupported backup format: {backup_format!r}. Expected 'flac', 'wv' or 'mka'.")
+
+    if backup_format == "mka":
+        _require_mkv_tool("mkvmerge")
+        _require_mkv_tool("mkvextract")
 
     src_name = tp7_file.filename if tp7_file is not None else src.name
     folder_path = tp7_file.folder_path if tp7_file is not None else ""
@@ -518,6 +770,17 @@ def backup_wav_file(
         profile=profile,
         on_progress=(lambda p: on_progress(0.35 * max(0.0, min(1.0, p)))) if on_progress else None,
     )
+
+    if backup_format == "mka" and not (analysis.stereo_pairs if include_silent else analysis.active_pairs):
+        # Matroska needs at least one audio track; an all-silent recording keeps the stem-less `.tp7/` bundle.
+        backup_format = "flac"
+        target_path = get_backup_target_path(
+            output_dir,
+            src_name,
+            folder_path=folder_path,
+            backup_format=backup_format,
+            preserve_subfolders=preserve_subfolders,
+        )
 
     if backup_format == "wv":
         if on_stage:
@@ -589,6 +852,7 @@ def backup_wav_file(
                         stem_base,
                         bit_depth=analysis.bit_depth,
                         sample_format=analysis.sample_format,
+                        allow_xz=backup_format != "mka",
                     )
                     stem_map[pair.pair_index] = compressed_stem.name
                     if on_progress and total_stems > 0:
@@ -599,7 +863,7 @@ def backup_wav_file(
 
         manifest = {
             "format_version": BACKUP_FORMAT_VERSION,
-            "backup_format": "flac",
+            "backup_format": backup_format,
             "source_filename": Path(src_name).name,
             "tp7_file": tp7_file.to_dict() if tp7_file is not None else None,
             "original_size_bytes": int(analysis.file_size_bytes),
@@ -645,9 +909,27 @@ def backup_wav_file(
             encoding="utf-8",
         )
 
-        if target_path.exists():
-            shutil.rmtree(target_path)
-        staging_dir.rename(target_path)
+        if backup_format == "mka":
+            if on_stage:
+                on_stage(f"Muxing Matroska archive '{target_path.name}'...")
+            stem_tracks = [
+                (p.name, staging_dir / stem_map[p.pair_index])
+                for p in sorted(target_pairs, key=lambda q: q.pair_index)
+                if p.pair_index in stem_map
+            ]
+            tmp_mka = target_path.with_name(f".{target_path.name}.tmp")
+            try:
+                _mux_mka(stem_tracks, staging_dir / "manifest.json", tmp_mka)
+                if target_path.is_dir():
+                    shutil.rmtree(target_path)
+                tmp_mka.replace(target_path)
+            finally:
+                tmp_mka.unlink(missing_ok=True)
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        else:
+            if target_path.exists():
+                shutil.rmtree(target_path)
+            staging_dir.rename(target_path)
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
@@ -658,9 +940,11 @@ def backup_wav_file(
     return BackupResult(
         source_label=source_label,
         backup_path=target_path,
-        backup_format="flac",
+        backup_format=backup_format,
         original_size_bytes=analysis.file_size_bytes,
-        compressed_size_bytes=_dir_size_bytes(target_path),
+        compressed_size_bytes=(
+            target_path.stat().st_size if backup_format == "mka" else _dir_size_bytes(target_path)
+        ),
         active_pair_count=len(analysis.active_pairs),
         total_pair_count=len(analysis.stereo_pairs),
         skipped=False,
@@ -789,7 +1073,7 @@ def restore_backup(
     resolved = resolve_backup_path(backup_path)
     if resolved is None:
         raise BackupError(
-            f"Not a recognized StlipSeven backup (expected `.tp7/` folder or `.wv` file): {backup_path}"
+            f"Not a recognized StlipSeven backup (expected `.tp7/` folder, `.wv` or `.mka` file): {backup_path}"
         )
     bkp_path, bkp_fmt = resolved
 
@@ -868,9 +1152,14 @@ def restore_backup(
         decoded_sources: list[tuple[int, int, Any, int]] = []
         present_pairs = [p for p in pairs_data if p.get("flac_filename")]
         total_dec = len(present_pairs)
+        stems_root = bkp_path
+        if bkp_fmt == "mka":
+            if on_stage:
+                on_stage(f"Extracting tracks from '{bkp_path.name}'...")
+            stems_root = _unpack_mka_stems(bkp_path, tmp_dir_p / "mka_stems", manifest)
         try:
             for idx, p in enumerate(present_pairs):
-                stem_file = _resolve_manifest_stem_path(bkp_path, str(p["flac_filename"]))
+                stem_file = _resolve_manifest_stem_path(stems_root, str(p["flac_filename"]))
                 if not stem_file.is_file():
                     raise BackupError(f"Missing compressed stem '{stem_file.name}' in '{bkp_path}'.")
                 if on_stage:
@@ -944,7 +1233,7 @@ def restore_backup(
     return RestoreResult(
         backup_path=bkp_path,
         restored_wav_path=dest_wav,
-        backup_format="flac",
+        backup_format=bkp_fmt,
         num_channels=num_channels,
         sample_rate=sample_rate,
         bit_depth=bit_depth,
@@ -969,8 +1258,8 @@ def load_analysis_from_tp7_backup(
 ) -> WavAnalysis:
     """Reconstruct a `WavAnalysis` directly from a `<stem>.tp7/manifest.json` bundle."""
     resolved = resolve_backup_path(backup_path)
-    if resolved is None or resolved[1] != "flac":
-        raise BackupError(f"Expected a `.tp7/` backup directory: {backup_path}")
+    if resolved is None or resolved[1] not in ("flac", "mka"):
+        raise BackupError(f"Expected a `.tp7/` backup directory or `.mka` file: {backup_path}")
     bkp_dir = resolved[0]
     manifest = _load_manifest(bkp_dir)
 
@@ -1060,9 +1349,14 @@ def load_analysis_from_tp7_backup(
                 f"Tempo track {tempo_track} is out of range for this {len(stereo_pairs)}-track backup."
             )
         if tempo_track != tempo_pair_index and tempo_track in pair_file_map:
-            stem_file = bkp_dir / pair_file_map[tempo_track]
-            if stem_file.is_file():
-                with tempfile.TemporaryDirectory(prefix="stlipseven_tpo_") as tmp_dir:
+            with tempfile.TemporaryDirectory(prefix="stlipseven_tpo_") as tmp_dir:
+                stems_root = (
+                    _unpack_mka_stems(bkp_dir, Path(tmp_dir) / "mka_stems", manifest, {tempo_track})
+                    if resolved[1] == "mka"
+                    else bkp_dir
+                )
+                stem_file = stems_root / pair_file_map[tempo_track]
+                if stem_file.is_file():
                     dec_wav = Path(tmp_dir) / "anchor.wav"
                     decode_stem_lossless(
                         stem_file,
@@ -1136,7 +1430,7 @@ def estimate_backup_beat_offset(
 ) -> float:
     """Compute the beat start offset (seconds) for a `.tp7/` backup at a given BPM."""
     resolved = resolve_backup_path(backup_path)
-    if resolved is None or resolved[1] != "flac":
+    if resolved is None or resolved[1] not in ("flac", "mka"):
         return 0.0
     bkp_dir = resolved[0]
     manifest = _load_manifest(bkp_dir)
@@ -1148,14 +1442,19 @@ def estimate_backup_beat_offset(
         target_entry = next((p for p in pairs if p.get("flac_filename")), None)
     if target_entry is None or not target_entry.get("flac_filename"):
         return 0.0
-    stem_file = bkp_dir / str(target_entry["flac_filename"])
-    if not stem_file.is_file():
-        return 0.0
     bit_depth = int(manifest["bit_depth"])
     sample_format: Literal["pcm", "float"] = (
         "float" if str(manifest.get("sample_format", "pcm")).lower() == "float" else "pcm"
     )
     with tempfile.TemporaryDirectory(prefix="stlipseven_bkp_off_") as tmp_dir:
+        stems_root = (
+            _unpack_mka_stems(bkp_dir, Path(tmp_dir) / "mka_stems", manifest, {int(target_entry["pair_index"])})
+            if resolved[1] == "mka"
+            else bkp_dir
+        )
+        stem_file = stems_root / str(target_entry["flac_filename"])
+        if not stem_file.is_file():
+            return 0.0
         dec_wav = Path(tmp_dir) / "anchor.wav"
         decode_stem_lossless(stem_file, dec_wav, bit_depth=bit_depth, sample_format=sample_format)
         with open(dec_wav, "rb") as fp:
@@ -1209,8 +1508,8 @@ def extract_stems_from_tp7_backup(
 ) -> list[StereoPairInfo]:
     """Decode active (or all) stereo stems from a `.tp7/` backup into WAV stems inside `output_dir`."""
     resolved = resolve_backup_path(backup_path)
-    if resolved is None or resolved[1] != "flac":
-        raise BackupError(f"Expected a `.tp7/` backup directory: {backup_path}")
+    if resolved is None or resolved[1] not in ("flac", "mka"):
+        raise BackupError(f"Expected a `.tp7/` backup directory or `.mka` file: {backup_path}")
     bkp_dir = resolved[0]
     manifest = _load_manifest(bkp_dir)
     target_dir = Path(output_dir).expanduser().resolve()
@@ -1219,6 +1518,24 @@ def extract_stems_from_tp7_backup(
     pairs_to_extract = list(analysis.stereo_pairs) if include_silent else list(analysis.active_pairs)
     if not pairs_to_extract:
         return []
+
+    if resolved[1] == "mka":
+        with tempfile.TemporaryDirectory(prefix="stlipseven_mka_stems_") as unpack_dir:
+            stems_root = _unpack_mka_stems(
+                bkp_dir, Path(unpack_dir), manifest, {p.pair_index for p in pairs_to_extract}
+            )
+            return _decode_backup_stems(stems_root, manifest, analysis, pairs_to_extract, target_dir, on_progress)
+    return _decode_backup_stems(bkp_dir, manifest, analysis, pairs_to_extract, target_dir, on_progress)
+
+
+def _decode_backup_stems(
+    bkp_dir: Path,
+    manifest: dict[str, Any],
+    analysis: WavAnalysis,
+    pairs_to_extract: list[StereoPairInfo],
+    target_dir: Path,
+    on_progress: Callable[[float], None] | None,
+) -> list[StereoPairInfo]:
 
     manifest_by_idx = {int(p["pair_index"]): p for p in (manifest.get("stereo_pairs") or [])}
     total = len(pairs_to_extract)

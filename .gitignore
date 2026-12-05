@@ -23,4 +23,5 @@ uv.lock
 _tp7_downloads/
 *.tp7/
 *.wv
+*.mka
 *.flac

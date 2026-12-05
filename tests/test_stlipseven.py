@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
+import io
 import json
 import math
 import os
@@ -25,7 +27,13 @@ from stlipseven.audio import (
 )
 from stlipseven.backup import (
     BackupError,
+    _read_mka_attachment,
     backup_wav_file,
+    default_backup_format,
+    extract_stems_from_tp7_backup,
+    is_mka_supported,
+    load_analysis_from_tp7_backup,
+    resolve_backup_path,
     restore_backup,
 )
 from stlipseven.cli import main as cli_main
@@ -1594,7 +1602,10 @@ File ID: 105
         self.assertEqual(default_cfg.last_browse_dir, str(home))
         self.assertEqual(default_cfg.daw, "both")
         self.assertEqual(default_cfg.profile, "default")
-        self.assertEqual(default_cfg.backup_format, "flac")
+        self.assertEqual(default_cfg.backup_format, default_backup_format())
+        with mock.patch("stlipseven.backup.find_audio_binary", return_value=None):
+            self.assertEqual(StlipSevenConfig().backup_format, "flac")
+        self.assertEqual(StlipSevenConfig(backup_format="mka").backup_format, "mka")
         self.assertTrue(default_cfg.align_grid)
 
         with mock.patch.dict(os.environ, {"STLIPSEVEN_CONFIG": "", "XDG_CONFIG_HOME": "/tmp/xdg_cfg"}, clear=False):
@@ -3285,16 +3296,27 @@ File ID: 105
                 win.bkp_reveal_finder_btn.click()
             self.assertEqual(revealed, [(bkp_archive_dir, False), (bkp_bundle, True)])
 
-            self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
-            self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
-            win.toggle_backup_format()
-            self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
-            self.assertEqual(win.backup_format_btn._custom_accent, win._palette.orange)
-            win.toggle_backup_format()
-            self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
-            self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
-            win.toggle_backup_format()
-            self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
+            with mock.patch("stlipseven.ui.app.is_mka_supported", return_value=False):
+                win._backup_format = "flac"
+                win._sync_backup_format_button()
+                self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
+                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
+                win.toggle_backup_format()
+                self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
+                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.orange)
+                win.toggle_backup_format()
+                self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
+                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
+                win.toggle_backup_format()
+                self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
+            with mock.patch("stlipseven.ui.app.is_mka_supported", return_value=True):
+                win.toggle_backup_format()
+                self.assertEqual(win.backup_format_btn.text(), "FMT: MKA")
+                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.blue)
+                win.toggle_backup_format()
+                self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
+                win.toggle_backup_format()
+                self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
             self.assertEqual(win.backup_local_btn.text(), "BACKUP LOCAL")
             self.assertEqual(win.tp7_backup_btn.text(), "BACKUP SELECTED")
             self.assertTrue(win.tp7_backup_btn.isEnabled())
@@ -3399,7 +3421,9 @@ File ID: 105
             w1.output_dir_edit.setText(str(persisted_out))
             w1.bkp_output_dir_edit.setText(str(persisted_bkp))
             w1.restore_output_edit.setText(str(self.tmp_dir / "restore_dest"))
-            w1.toggle_backup_format()  # flac -> wv
+            w1._backup_format = "flac"
+            w1.toggle_backup_format()  # flac -> wv (mka is first in the cycle when MKVToolNix exists)
+            self.assertEqual(w1._backup_format, "wv")
             w1.toggle_tp7_extended_view()  # False -> True
             w1.warp_btn.setChecked(True)
             w1.bkp_flat_btn.setChecked(True)
@@ -3620,7 +3644,9 @@ File ID: 105
         out_dir = self.tmp_dir / "cli_backups"
         buf_bkp = io.StringIO()
         with contextlib.redirect_stdout(buf_bkp):
-            rc = cli_main(["backup", str(rec_dir), "-o", str(out_dir), "--profile", "opxy", "--json"])
+            rc = cli_main(
+                ["backup", str(rec_dir), "-o", str(out_dir), "--profile", "opxy", "--format", "flac", "--json"]
+            )
         self.assertEqual(rc, 0)
         bkp_json = json.loads(buf_bkp.getvalue())
         self.assertEqual(bkp_json["backed_up"], 2)
@@ -3932,6 +3958,121 @@ File ID: 105
             rc_rm = cli_main(["install-app", "--dest", str(apps_dir), "--uninstall"])
             self.assertEqual(rc_rm, 0)
             self.assertFalse((apps_dir / APP_BUNDLE_NAME).exists())
+
+
+    def test_mka_attachment_scan_without_mkvtoolnix(self) -> None:
+        """The stdlib EBML scan reads the manifest attachment from hand-built Matroska bytes."""
+
+        def el(eid: bytes, payload: bytes) -> bytes:
+            return eid + bytes([0x80 | len(payload)]) + payload if len(payload) < 0x7F else self.fail("too big")
+
+        manifest = b'{"hello": 1}'
+        attached = el(b"\x46\x6e", b"manifest.json") + el(b"\x46\x5c", manifest)
+        attachments = el(b"\x19\x41\xa4\x69", el(b"\x61\xa7", attached))
+        info = el(b"\x15\x49\xa9\x66", b"\x00")
+        segment_body = info + attachments
+        data = (
+            el(b"\x1a\x45\xdf\xa3", el(b"\x42\x82", b"matroska"))
+            + b"\x18\x53\x80\x67"
+            + bytes([0x80 | len(segment_body)])
+            + segment_body
+        )
+        good = self.tmp_dir / "hand.mka"
+        good.write_bytes(data)
+        self.assertEqual(_read_mka_attachment(good), manifest)
+        self.assertEqual(resolve_backup_path(good), (good.resolve(), "mka"))
+
+        no_att = self.tmp_dir / "none.mka"
+        no_att.write_bytes(data.replace(b"\x19\x41\xa4\x69", b"\xec\x80\x80\x80"))
+        self.assertIsNone(_read_mka_attachment(no_att))
+        bad = self.tmp_dir / "bad.mka"
+        bad.write_bytes(b"not matroska")
+        self.assertIsNone(_read_mka_attachment(bad))
+        with self.assertRaises(BackupError):
+            load_analysis_from_tp7_backup(bad)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_mka_backup_restore_convert_roundtrip(self) -> None:
+        """`.mka` backups are single files, bit-exact on restore, skippable, and convertible directly."""
+        import hashlib
+
+        def sha(path: Path) -> str:
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+        for name, kwargs in (
+            ("m24", {"bit_depth": 24}),
+            ("m32", {"bit_depth": 32}),
+            ("m6ch96k", {"sample_rate": 96000, "num_channels": 6}),
+        ):
+            wav = generate_demo_tp7_wav(self.tmp_dir / f"{name}.wav", duration_seconds=1.0, **kwargs)
+            res = backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka", include_silent=True)
+            self.assertEqual(res.backup_format, "mka")
+            self.assertTrue(res.backup_path.is_file())
+            self.assertEqual(res.backup_path.suffix, ".mka")
+            self.assertFalse(list(res.backup_path.parent.glob(".*")))  # no staging leftovers
+
+            again = backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka", include_silent=True)
+            self.assertTrue(again.skipped)
+            diff_silent = backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka")
+            self.assertFalse(diff_silent.skipped)
+            res = backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka", include_silent=True, force=True)
+
+            restored = restore_backup(res.backup_path, self.tmp_dir / f"{name}_restored.wav")
+            self.assertEqual(restored.backup_format, "mka")
+            self.assertEqual(sha(wav), sha(restored.restored_wav_path))
+
+            analysis = analyze_tp7_wav(res.backup_path)
+            self.assertEqual(analysis.source_path, res.backup_path)
+            stems = extract_stems_from_tp7_backup(
+                res.backup_path, analysis, self.tmp_dir / f"{name}_stems", include_silent=True
+            )
+            self.assertEqual(len(stems), len(analysis.stereo_pairs))
+            for pair in stems:
+                self.assertTrue(pair.stem_path is not None and pair.stem_path.is_file())
+
+        # Truncated/mismatched track count is rejected on stem access.
+        manifest_only = backup_wav_file(
+            self.tmp_dir / "m24.wav", self.tmp_dir / "mka_out2", backup_format="mka", force=True
+        )
+        with mock.patch("stlipseven.backup._load_mka_manifest") as fake_manifest:
+            fake_manifest.return_value = {
+                "num_channels": 12, "sample_rate": 48000, "bit_depth": 24, "num_frames": 1,
+                "stereo_pairs": [
+                    {"pair_index": i, "left_channel": 2 * i - 1, "right_channel": 2 * i, "flac_filename": f"p{i}.flac"}
+                    for i in range(1, 7)
+                ],
+            }
+            with self.assertRaises(BackupError):
+                restore_backup(manifest_only.backup_path, self.tmp_dir / "never.wav")
+
+        # All-silent recordings fall back to a stem-less `.tp7/` bundle (Matroska needs a track).
+        silent = generate_demo_tp7_wav(
+            self.tmp_dir / "silent.wav", duration_seconds=0.5, active_pairs=(), noise_floor_pairs=()
+        )
+        sil_res = backup_wav_file(silent, self.tmp_dir / "mka_out3", backup_format="mka")
+        self.assertEqual(sil_res.backup_format, "flac")
+        self.assertTrue((sil_res.backup_path / "manifest.json").is_file())
+
+        # CLI default format follows tool availability, `--format mka` and direct inspect/convert work.
+        wav = generate_demo_tp7_wav(self.tmp_dir / "cli_take.wav", duration_seconds=1.0)
+        cli_out = self.tmp_dir / "cli_mka"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["backup", str(wav), "-o", str(cli_out), "--format", "mka", "--no-config", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue((cli_out / "cli_take.mka").is_file())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["inspect", str(cli_out / "cli_take.mka"), "--json"])
+        self.assertEqual(rc, 0)
+
+    def test_mka_backup_requires_mkvtoolnix(self) -> None:
+        wav = generate_demo_tp7_wav(self.tmp_dir / "need_tools.wav", duration_seconds=0.5)
+        with mock.patch("stlipseven.backup.find_audio_binary", return_value=None):
+            self.assertFalse(is_mka_supported())
+            self.assertEqual(default_backup_format(), "flac")
+            with self.assertRaises(BackupError):
+                backup_wav_file(wav, self.tmp_dir / "x", backup_format="mka")
 
 
 if __name__ == "__main__":

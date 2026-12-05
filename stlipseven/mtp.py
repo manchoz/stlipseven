@@ -1638,8 +1638,8 @@ def backup_tp7_recordings(
     on_file_progress: Callable[[int, int], None] | None = None,
 ) -> list[BackupResult]:
     """Back up one or all TP-7 recordings in a single MTP session using lossless compression."""
-    if backup_format not in ("flac", "wv"):
-        raise ValueError(f"Unsupported backup format: {backup_format!r}. Expected 'flac' or 'wv'.")
+    if backup_format not in ("flac", "wv", "mka"):
+        raise ValueError(f"Unsupported backup format: {backup_format!r}. Expected 'flac', 'wv' or 'mka'.")
 
     dest_dir = Path(destination_dir).expanduser().resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)

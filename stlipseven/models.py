@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 DawTarget = Literal["ableton", "logic", "both"]
-BackupFormat = Literal["flac", "wv"]
+BackupFormat = Literal["flac", "wv", "mka"]
 
 CHROMATIC_NOTE_NAMES: list[str] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"

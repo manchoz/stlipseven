@@ -43,6 +43,7 @@ from ..backup import (
     _dir_size_bytes,
     _load_manifest,
     _read_wv_original_riff_size,
+    is_mka_supported,
     resolve_backup_path,
 )
 from ..config import StlipSevenConfig, load_config, save_config
@@ -233,7 +234,9 @@ class StlipSevenFieldWindow(QMainWindow):
             self._daw = cfg.daw
         else:
             self._daw = "both"
-        self._backup_format: str = cfg.backup_format
+        self._backup_format: str = (
+            "flac" if cfg.backup_format == "mka" and not is_mka_supported() else cfg.backup_format
+        )
         has_explicit_out = output_dir is not None and bool(str(output_dir).strip())
         self._output_dir: Path = (
             Path(output_dir).expanduser() if has_explicit_out else Path(cfg.output_dir).expanduser()  # type: ignore[arg-type]
@@ -784,7 +787,7 @@ class StlipSevenFieldWindow(QMainWindow):
         bkp_opts_row = QHBoxLayout()
         bkp_opts_row.setSpacing(4)
         self.backup_format_btn = FieldButton("FMT: FLAC", variant="pill", parent=self._backup_deck, palette=self._palette)
-        self.backup_format_btn.setToolTip("Toggle lossless backup format: FLAC (.tp7/ bundle) or WV (WavPack archive)")
+        self.backup_format_btn.setToolTip("Cycle lossless backup format: MKA (Matroska file, needs MKVToolNix), FLAC (.tp7/ bundle) or WV (WavPack archive)")
         self.backup_format_btn.clicked.connect(self.toggle_backup_format)
         self._sync_backup_format_button()
 
@@ -842,7 +845,7 @@ class StlipSevenFieldWindow(QMainWindow):
 
         self.restore_path_edit = QLineEdit(self._restore_deck)
         self.restore_path_edit.setReadOnly(True)
-        self.restore_path_edit.setPlaceholderText("Drop .tp7/ folder, manifest.json, or .wv file...")
+        self.restore_path_edit.setPlaceholderText("Drop .tp7/ folder, manifest.json, .mka, or .wv file...")
         if self._restore_backup_path is not None:
             self.restore_path_edit.setText(str(self._restore_backup_path))
         rest_layout.addWidget(self.restore_path_edit)
@@ -1280,12 +1283,17 @@ class StlipSevenFieldWindow(QMainWindow):
         if self._backup_format == "wv":
             self.backup_format_btn.setText("FMT: WV")
             self.backup_format_btn.set_active_accent(self._palette.orange)
+        elif self._backup_format == "mka":
+            self.backup_format_btn.setText("FMT: MKA")
+            self.backup_format_btn.set_active_accent(self._palette.blue)
         else:
             self.backup_format_btn.setText("FMT: FLAC")
             self.backup_format_btn.set_active_accent(self._palette.green)
 
     def toggle_backup_format(self) -> None:
-        self._backup_format = "wv" if self._backup_format == "flac" else "flac"
+        cycle = ["mka", "flac", "wv"] if is_mka_supported() else ["flac", "wv"]
+        current = cycle.index(self._backup_format) if self._backup_format in cycle else -1
+        self._backup_format = cycle[(current + 1) % len(cycle)]
         self._sync_backup_format_button()
         self._save_preferences()
 
@@ -1786,7 +1794,7 @@ class StlipSevenFieldWindow(QMainWindow):
             self,
             "Select TP-7 Recording or Backup",
             start_dir,
-            "TP-7 Recordings & Backups (*.wav *.WAV *.wv *.WV manifest.json);;WAV Audio (*.wav *.WAV);;WavPack (*.wv *.WV);;All Files (*)",
+            "TP-7 Recordings & Backups (*.wav *.WAV *.wv *.WV *.mka *.MKA manifest.json);;WAV Audio (*.wav *.WAV);;WavPack (*.wv *.WV);;Matroska (*.mka *.MKA);;All Files (*)",
         )
         if path:
             resolved = resolve_backup_path(path)
@@ -1876,9 +1884,9 @@ class StlipSevenFieldWindow(QMainWindow):
         )
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select .wv Archive or .tp7 manifest.json",
+            "Select .mka/.wv Archive or .tp7 manifest.json",
             start_dir,
-            "TP-7 Backups (*.wv *.WV manifest.json);;WavPack (*.wv *.WV);;All Files (*)",
+            "TP-7 Backups (*.wv *.WV *.mka *.MKA manifest.json);;WavPack (*.wv *.WV);;Matroska (*.mka *.MKA);;All Files (*)",
         )
         if path:
             self.load_backup_target(path)
@@ -1919,7 +1927,7 @@ class StlipSevenFieldWindow(QMainWindow):
             )
             return
         bkp_path, fmt = resolved
-        if fmt == "flac":
+        if fmt in ("flac", "mka"):
             try:
                 manifest = _load_manifest(bkp_path)
             except Exception as exc:  # noqa: BLE001
@@ -1934,13 +1942,14 @@ class StlipSevenFieldWindow(QMainWindow):
             active_n = sum(1 for p in pairs if isinstance(p, dict) and p.get("has_audio"))
             encoded_n = sum(1 for p in pairs if isinstance(p, dict) and p.get("flac_filename"))
             orig_bytes = int(manifest.get("original_size_bytes") or 0)
-            comp_bytes = _dir_size_bytes(bkp_path)
+            comp_bytes = bkp_path.stat().st_size if fmt == "mka" else _dir_size_bytes(bkp_path)
+            codec_label = "MATROSKA .MKA" if fmt == "mka" else "FLAC .TP7 BUNDLE"
             saved_pct = ((orig_bytes - comp_bytes) / orig_bytes * 100.0) if orig_bytes > 0 else 0.0
             lines = [
                 f"SOURCE:  {src_name}",
-                f"ARCHIVE: {bkp_path.name} (FLAC .TP7 BUNDLE)",
+                f"ARCHIVE: {bkp_path.name} ({codec_label})",
                 f"AUDIO:   {sr} Hz / {bd}-BIT / {ch}CH // {dur}",
-                f"TRACKS:  {active_n}/{len(pairs)} ACTIVE ({encoded_n} FLAC STEMS)",
+                f"TRACKS:  {active_n}/{len(pairs)} ACTIVE ({encoded_n} LOSSLESS STEMS)",
                 (
                     f"SIZE:    {comp_bytes / (1024 * 1024):.1f} MB vs {orig_bytes / (1024 * 1024):.1f} MB WAV "
                     f"(-{max(0.0, saved_pct):.1f}% SAVED)"

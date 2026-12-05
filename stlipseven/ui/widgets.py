@@ -273,7 +273,7 @@ class TP7ReelWidget(QWidget):
                 local = url.toLocalFile()
                 p = Path(local)
                 low_name = p.name.lower()
-                if p.suffix.lower() in (".wav", ".wv"):
+                if p.suffix.lower() in (".wav", ".wv", ".mka"):
                     return local
                 if p.is_dir() and (p / "manifest.json").is_file():
                     return local

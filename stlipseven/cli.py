@@ -420,16 +420,16 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. `convert` subcommand
     p_convert = subparsers.add_parser(
         "convert",
-        help="Convert a TP-7 multitrack WAV, .tp7/ backup, or .wv archive into Ableton/Logic project(s).",
+        help="Convert a TP-7 multitrack WAV, .tp7/ backup, .mka, or .wv archive into Ableton/Logic project(s).",
     )
     _add_convert_arguments(p_convert)
 
     # 2. `inspect` subcommand
     p_inspect = subparsers.add_parser(
         "inspect",
-        help="Inspect a TP-7 multitrack WAV, .tp7/ backup, or .wv archive and show levels for all stereo pairs.",
+        help="Inspect a TP-7 multitrack WAV, .tp7/ backup, .mka, or .wv archive and show levels for all stereo pairs.",
     )
-    p_inspect.add_argument("wav_file", help="Path to the TP-7 WAV file, .tp7/ backup bundle, or .wv archive to inspect.")
+    p_inspect.add_argument("wav_file", help="Path to the TP-7 WAV file, .tp7/ backup bundle, .mka, or .wv archive to inspect.")
     p_inspect.add_argument(
         "-t",
         "--threshold-db",
@@ -500,9 +500,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tp7.add_argument(
         "--format",
-        choices=["flac", "wv"],
+        choices=["flac", "wv", "mka"],
         default=None,
-        help="For 'backup': lossless format: 'flac' (.tp7/ FLAC bundle, default) or 'wv' (WavPack single file).",
+        help="For 'backup': lossless format: 'mka' (Matroska single file, default when MKVToolNix is installed), 'flac' (.tp7/ FLAC bundle), or 'wv' (WavPack single file).",
     )
     p_tp7.add_argument(
         "--include-silent",
@@ -569,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 3b. `backup` subcommand (local WAV -> lossless .tp7/ or .wv)
     p_backup = subparsers.add_parser(
         "backup",
-        help="Losslessly compress local TP-7 multitrack WAV file(s) into .tp7/ (FLAC) or .wv (WavPack).",
+        help="Losslessly compress local TP-7 multitrack WAV file(s) into .mka (Matroska), .tp7/ (FLAC) or .wv (WavPack).",
     )
     p_backup.add_argument(
         "source",
@@ -583,9 +583,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_backup.add_argument(
         "--format",
-        choices=["flac", "wv"],
+        choices=["flac", "wv", "mka"],
         default=None,
-        help="Lossless backup format: 'flac' (<stem>.tp7/ bundle, default) or 'wv' (WavPack single file).",
+        help="Lossless backup format: 'mka' (Matroska single file, default when MKVToolNix is installed), 'flac' (<stem>.tp7/ bundle), or 'wv' (WavPack single file).",
     )
     p_backup.add_argument(
         "-t",
@@ -626,11 +626,11 @@ def build_parser() -> argparse.ArgumentParser:
     # 3c. `restore` subcommand (.tp7/ or .wv -> bit-exact multitrack WAV)
     p_restore = subparsers.add_parser(
         "restore",
-        help="Restore a .tp7/ FLAC bundle or .wv WavPack archive back into a multitrack WAV.",
+        help="Restore a .tp7/ FLAC bundle, .mka Matroska file, or .wv WavPack archive back into a multitrack WAV.",
     )
     p_restore.add_argument(
         "backup_path",
-        help="Path to a .tp7/ backup directory, its manifest.json, or a .wv WavPack archive.",
+        help="Path to a .tp7/ backup directory, its manifest.json, an .mka Matroska file, or a .wv WavPack archive.",
     )
     p_restore.add_argument(
         "-o",
@@ -1438,7 +1438,7 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     "backup": (
         "Lossless Compression & Archiving",
         (
-            ("Compress a local WAV recording into a <stem>.tp7/ FLAC bundle", "stlipseven backup recording.wav -o ./backups"),
+            ("Compress a local WAV recording into a single <stem>.mka (or --format flac for a <stem>.tp7/ bundle)", "stlipseven backup recording.wav -o ./backups"),
             ("Compress a recording as a single .wv WavPack archive (requires `wavpack`)", "stlipseven backup recording.wav --format wv"),
             ("Back up all TP-7 recordings over USB MTP incrementally in one session", "stlipseven tp7 backup -o ./tp7_backups"),
             ("Convert a compressed .tp7/ or .wv backup straight into Ableton & Logic", "stlipseven convert ./backups/recording.tp7 -o ./projects"),

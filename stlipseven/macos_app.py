@@ -96,6 +96,12 @@ def build_info_plist(
                 "LSHandlerRank": "Alternate",
                 "CFBundleTypeExtensions": ["wv"],
             },
+            {
+                "CFBundleTypeName": "Matroska Audio Backup",
+                "CFBundleTypeRole": "Viewer",
+                "LSHandlerRank": "Alternate",
+                "CFBundleTypeExtensions": ["mka"],
+            },
         ],
     }
     return plistlib.dumps(plist_data, fmt=plistlib.FMT_XML, sort_keys=True)

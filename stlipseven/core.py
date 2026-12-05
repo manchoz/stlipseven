@@ -50,7 +50,7 @@ def analyze_tp7_wav(
     resolved_bkp = resolve_backup_path(wav_path)
     if resolved_bkp is not None:
         bkp_path, bkp_fmt = resolved_bkp
-        if bkp_fmt == "flac":
+        if bkp_fmt in ("flac", "mka"):
             return load_analysis_from_tp7_backup(
                 bkp_path,
                 threshold_db=threshold_db,
@@ -91,7 +91,7 @@ def extract_active_stereo_pairs(
 ) -> list[StereoPairInfo]:
     """Extract only stereo pairs containing audio (or all pairs if include_silent=True)."""
     resolved_bkp = resolve_backup_path(analysis.source_path)
-    if resolved_bkp is not None and resolved_bkp[1] == "flac":
+    if resolved_bkp is not None and resolved_bkp[1] in ("flac", "mka"):
         return extract_stems_from_tp7_backup(
             resolved_bkp[0],
             analysis=analysis,
@@ -240,7 +240,7 @@ def create_projects_from_wav(
         grid_offset_seconds = 0.0
         if config.align_grid:
             if config.bpm is not None and config.bpm > 0 and abs(config.bpm - analysis.estimated_bpm) > 0.05:
-                if source_bkp_fmt == "flac" and source_bkp_path is not None:
+                if source_bkp_fmt in ("flac", "mka") and source_bkp_path is not None:
                     grid_offset_seconds = estimate_backup_beat_offset(
                         source_bkp_path,
                         bpm=resolved_bpm,

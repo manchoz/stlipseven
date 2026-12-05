@@ -70,7 +70,7 @@ _ORIG_GET_LAST_STORAGE_INFO = get_last_tp7_storage_info
 
 _VALID_PROFILES = ("default", "opxy")
 _VALID_DAWS = ("ableton", "logic", "both")
-_VALID_BACKUP_FORMATS = ("flac", "wv")
+_VALID_BACKUP_FORMATS = ("flac", "wv", "mka")
 _VALID_TP7_SORTS = ("id", "size", "date", "path", "duration", "channels")
 
 
@@ -194,7 +194,7 @@ def _parse_backup_format(value: Any) -> BackupFormat:
         raise ValueError(f"backup_format must be a string (got {type(value).__name__}).")
     cleaned = value.strip().lower() or "flac"
     if cleaned not in _VALID_BACKUP_FORMATS:
-        raise ValueError(f"Invalid backup_format: {value!r}. Expected 'flac' or 'wv'.")
+        raise ValueError(f"Invalid backup_format: {value!r}. Expected 'flac', 'wv' or 'mka'.")
     return cleaned  # type: ignore[return-value]
 
 
