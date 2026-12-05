@@ -21,6 +21,8 @@ Read this checklist before modifying `.mka` archiving, restoration, EBML scannin
 
 ## 3. Codec & `mkvextract` Gotchas
 - **Native PCM replaces `.wav.xz`**: Call `encode_stem_lossless(..., allow_xz=False)` for `.mka` so 32-bit float or unsupported 32-bit PCM stays raw `.wav` (muxed as `A_PCM/INT/LIT` or `A_PCM/FLOAT/IEEE`).
+- **`A_PCM/FLOAT/IEEE` is not extractable by `mkvextract`**: `mkvextract` rejects `A_PCM/FLOAT/IEEE` tracks (`Extraction of track ID ... is not supported`). `_repack_tp7_to_mka()` must reject 32-bit float `.tp7/` bundles (`sample_format == "float"`) with `BackupError` before muxing.
+- **`.tp7/` ↔ `.mka` fast-path repack**: Decompress `.wav.xz` → `.wav` when repacking `.tp7/` → `.mka`, and re-compress raw `.wav` → `.wav.xz` when repacking `.mka` → `.tp7/` so `.flac` stems are never re-encoded.
 - **`JUNK` chunk in extracted WAVs**: `mkvextract` writes PCM tracks as WAV files with a `JUNK` chunk before `fmt `. Always parse chunks with `_read_wav_headers()` and copy the `data` payload — never assume a 44-byte header.
 - **FLAC header rewriting**: `mkvextract` drops FLAC padding/seektables, so extracted `.flac` bytes differ from the original `.flac`. Verify bit-exactness by comparing decoded samples or restored multitrack WAV SHA-256 (with `include_silent=True`), never `.flac` file hashes.
 

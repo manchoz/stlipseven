@@ -15,8 +15,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .. import core as _core, mtp as _mtp
+from .. import backup as _backup, core as _core, mtp as _mtp
 from ..audio import WavFormatError
+from ..backup import repack_backup
 from ..core import (
     BackupError,
     NoActiveAudioTracksError,
@@ -55,6 +56,7 @@ from .contract import (
 _ORIG_ANALYZE_TP7_WAV = analyze_tp7_wav
 _ORIG_BACKUP_WAV_FILE = backup_wav_file
 _ORIG_RESTORE_BACKUP = restore_backup
+_ORIG_REPACK_BACKUP = repack_backup
 _ORIG_CREATE_PROJECTS_FROM_WAV = create_projects_from_wav
 _ORIG_CREATE_PROJECTS_FROM_TP7 = create_projects_from_tp7
 _ORIG_BACKUP_TP7_RECORDINGS = backup_tp7_recordings
@@ -71,6 +73,7 @@ _ORIG_GET_LAST_STORAGE_INFO = get_last_tp7_storage_info
 _VALID_PROFILES = ("default", "opxy")
 _VALID_DAWS = ("ableton", "logic", "both")
 _VALID_BACKUP_FORMATS = ("flac", "wv", "mka")
+_VALID_REPACK_FORMATS = ("flac", "wv", "mka", "wav")
 _VALID_TP7_SORTS = ("id", "size", "date", "path", "duration", "channels")
 
 
@@ -601,6 +604,8 @@ class UIController:
                 data = self._handle_backup_wav(params, req_id=req_id, emit=_emit)
             elif op == "restore_backup":
                 data = self._handle_restore_backup(params, req_id=req_id, emit=_emit)
+            elif op == "repack_backup":
+                data = self._handle_repack_backup(params, req_id=req_id, emit=_emit)
             elif op == "tp7_status":
                 data = self._handle_tp7_status(params, req_id=req_id, emit=_emit)
             elif op == "tp7_list":
@@ -890,6 +895,72 @@ class UIController:
                 operation="restore_backup",
                 stage="done",
                 message=f"Restored '{result.restored_wav_path.name}'",
+                request_id=req_id,
+            ).to_dict()
+        )
+        return payload
+
+    def _handle_repack_backup(
+        self,
+        params: Mapping[str, Any],
+        *,
+        req_id: str,
+        emit: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        raw_src = _param_lookup(params, "source_path", "backup_path", "path", "wav_path", default=self.state.wav_path)
+        if raw_src is None or not str(raw_src).strip():
+            raise ValueError("Missing required parameter: source_path.")
+        source_path = Path(str(raw_src)).expanduser().resolve()
+
+        raw_fmt = str(_param_lookup(params, "to_format", "format", default="mka") or "mka").strip().lower()
+        if raw_fmt not in _VALID_REPACK_FORMATS:
+            raise ValueError(f"Unsupported repack format: {raw_fmt!r}")
+
+        raw_out = _param_lookup(params, "output_dir", "output_path", "output", default=None)
+        output_dir = Path(str(raw_out)).expanduser().resolve() if (raw_out is not None and str(raw_out).strip()) else None
+
+        force = bool(_param_lookup(params, "force", default=False))
+        delete_source = bool(_param_lookup(params, "delete_source", default=False))
+        include_silent = bool(_param_lookup(params, "include_silent", default=False))
+        threshold_db = float(_param_lookup(params, "threshold_db", default=self.state.threshold_db))
+        profile = str(_param_lookup(params, "profile", default=self.state.profile) or "default")
+        track_names = _param_lookup(params, "track_names", default=None)
+
+        tracker = _StageProgressTracker("repack_backup", req_id=req_id, emit=emit, default_stage="backup")
+        emit(
+            UIStageEvent(
+                operation="repack_backup",
+                stage="backup",
+                message=f"Repacking '{source_path.name}' -> .{raw_fmt}...",
+                request_id=req_id,
+            ).to_dict()
+        )
+
+        repack_fn = _resolve_callable(_backup, "repack_backup", repack_backup, _ORIG_REPACK_BACKUP)
+        kwargs: dict[str, Any] = {
+            "source_path": source_path,
+            "to_format": raw_fmt,
+            "output_dir": output_dir,
+            "force": force,
+            "delete_source": delete_source,
+            "threshold_db": threshold_db,
+            "include_silent": include_silent,
+            "profile": profile,
+            "track_names": track_names,
+        }
+        if _accepts_kwarg(repack_fn, "on_stage"):
+            kwargs["on_stage"] = tracker.on_stage
+        if _accepts_kwarg(repack_fn, "on_progress"):
+            kwargs["on_progress"] = tracker.on_progress
+
+        result = repack_fn(**kwargs)
+        tracker.ensure_complete()
+        payload = result.to_dict()
+        emit(
+            UIStageEvent(
+                operation="repack_backup",
+                stage="done",
+                message=f"Repacked '{source_path.name}' -> {result.target_path.name}",
                 request_id=req_id,
             ).to_dict()
         )

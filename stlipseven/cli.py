@@ -20,6 +20,11 @@ from typing import TextIO
 
 from . import __version__
 from .audio import WavFormatError, generate_demo_tp7_wav
+from .backup import (
+    collect_repack_sources,
+    repack_backup,
+    resolve_repack_source,
+)
 from .completions import generate_completion
 from .config import StlipSevenConfig, get_config_path, load_config, reset_config
 from .core import (
@@ -31,7 +36,7 @@ from .core import (
     create_projects_from_wav,
     restore_backup,
 )
-from .models import BackupResult, ProjectConfig, ProjectResult, RestoreResult, WavAnalysis
+from .models import BackupResult, ProjectConfig, ProjectResult, RepackResult, RestoreResult, WavAnalysis
 from .mtp import (
     _ACTIVE_CANCELLED_WORKER,
     TP7MtpError,
@@ -639,6 +644,69 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output WAV path or directory (default: next to the backup with the original filename).",
     )
     p_restore.add_argument("--json", action="store_true", help="Output restore result as JSON.")
+
+    # 3d. `repack` subcommand (lossless format-to-format translation)
+    p_repack = subparsers.add_parser(
+        "repack",
+        help="Translate backups or WAV recordings losslessly between .mka, .tp7/ (flac), .wv, and .wav.",
+    )
+    p_repack.add_argument(
+        "source",
+        help="Source .tp7/ bundle, manifest.json, .mka, .wv, .wav file, or directory to scan recursively.",
+    )
+    p_repack.add_argument(
+        "--to",
+        required=True,
+        choices=["mka", "flac", "wv", "wav"],
+        help="Target format: mka, flac (.tp7/ bundle), wv (WavPack), or wav.",
+    )
+    p_repack.add_argument(
+        "--from",
+        dest="from_format",
+        default=None,
+        choices=["mka", "flac", "wv", "wav"],
+        help="Optional source format filter when repacking a directory.",
+    )
+    p_repack.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="Output directory (default: next to each source; mirrors relative subfolders unless --flat).",
+    )
+    p_repack.add_argument(
+        "--flat",
+        action="store_true",
+        help="When repacking a directory into --output-dir, place all outputs directly in --output-dir.",
+    )
+    p_repack.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing target files/bundles.",
+    )
+    p_repack.add_argument(
+        "--delete-source",
+        action="store_true",
+        help="Delete the original source after the repacked target is verified (never deletes on skip).",
+    )
+    p_repack.add_argument(
+        "--include-silent",
+        action="store_true",
+        help="Include silent stereo pairs when encoding from .wav or .wv.",
+    )
+    p_repack.add_argument(
+        "-t",
+        "--threshold-db",
+        type=float,
+        default=-70.0,
+        help="Silence threshold in dBFS when encoding from .wav or .wv (default: -70.0).",
+    )
+    p_repack.add_argument(
+        "--profile",
+        choices=["default", "opxy"],
+        default="default",
+        help="Track naming profile when encoding from .wav or .wv (default: default).",
+    )
+    p_repack.add_argument("--json", action="store_true", help="Output repack result(s) as JSON.")
 
     # 4. `demo-wav` subcommand
     p_demo = subparsers.add_parser(
@@ -1384,6 +1452,96 @@ def _handle_restore(args: argparse.Namespace) -> int:
         return 1
 
 
+def _handle_repack(args: argparse.Namespace) -> int:
+    try:
+        stage_cb = None if args.json else (lambda msg: print(f"-> {msg}"))
+        resolved = resolve_repack_source(args.source)
+        if resolved is not None:
+            src_path, src_fmt = resolved
+            if args.from_format is not None and src_fmt != args.from_format:
+                raise ValueError(
+                    f"Source '{src_path.name}' is '{src_fmt}', which does not match --from {args.from_format}."
+                )
+            res: RepackResult = repack_backup(
+                src_path,
+                to_format=args.to,
+                output_dir=args.output_dir,
+                force=bool(args.force),
+                delete_source=bool(args.delete_source),
+                threshold_db=float(args.threshold_db),
+                include_silent=bool(args.include_silent),
+                profile=str(args.profile),
+                on_stage=stage_cb,
+            )
+            if args.json:
+                print(json.dumps(res.to_dict(), indent=2))
+            else:
+                tag = "SKIPPED" if res.skipped else ("FAST" if res.fast_path else "REPACKED")
+                del_note = " [deleted source]" if res.deleted_source else ""
+                print(
+                    f"{tag} ({res.source_format} -> {res.target_format}): "
+                    f"{res.target_path}{del_note}"
+                )
+            return 0
+
+        src_dir = Path(args.source).expanduser().resolve()
+        if not src_dir.is_dir():
+            raise FileNotFoundError(
+                f"Repack source not found or unrecognized: '{args.source}'"
+            )
+
+        sources = collect_repack_sources(src_dir, from_format=args.from_format)
+        results: list[RepackResult] = []
+        for item_path, _item_fmt in sources:
+            if args.output_dir is None:
+                item_out = None
+            elif args.flat:
+                item_out = Path(args.output_dir).expanduser().resolve()
+            else:
+                rel_parent = item_path.parent.relative_to(src_dir)
+                item_out = Path(args.output_dir).expanduser().resolve() / rel_parent
+            res = repack_backup(
+                item_path,
+                to_format=args.to,
+                output_dir=item_out,
+                force=bool(args.force),
+                delete_source=bool(args.delete_source),
+                threshold_db=float(args.threshold_db),
+                include_silent=bool(args.include_silent),
+                profile=str(args.profile),
+                on_stage=stage_cb,
+            )
+            results.append(res)
+
+        repacked_count = sum(1 for r in results if not r.skipped)
+        skipped_count = sum(1 for r in results if r.skipped)
+        deleted_count = sum(1 for r in results if r.deleted_source)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "repacked": repacked_count,
+                        "skipped": skipped_count,
+                        "deleted": deleted_count,
+                        "results": [r.to_dict() for r in results],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"Repack complete: {repacked_count} repacked, {skipped_count} skipped, "
+                f"{deleted_count} source(s) deleted."
+            )
+        return 0
+    except (FileNotFoundError, WavFormatError, BackupError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
 def _handle_demo_wav(args: argparse.Namespace) -> int:
     try:
         if not math.isfinite(args.duration) or args.duration <= 0:
@@ -1443,6 +1601,7 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Back up all TP-7 recordings over USB MTP incrementally in one session", "stlipseven tp7 backup -o ./tp7_backups"),
             ("Convert a compressed .tp7/ or .wv backup straight into Ableton & Logic", "stlipseven convert ./backups/recording.tp7 -o ./projects"),
             ("Restore a .tp7/ or .wv backup bit-identically back to multitrack .wav", "stlipseven restore ./backups/recording.tp7 -o ./restored.wav"),
+            ("Repack .tp7/ bundles in a folder to .mka losslessly (fast path, deleting verified sources)", "stlipseven repack ./backups --from flac --to mka --delete-source"),
         ),
     ),
     "daw": (
@@ -1621,6 +1780,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "tp7",
         "backup",
         "restore",
+        "repack",
         "demo-wav",
         "ui",
         "install-app",
@@ -1653,6 +1813,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_backup(args)
         if args.command == "restore":
             return _handle_restore(args)
+        if args.command == "repack":
+            return _handle_repack(args)
         if args.command == "demo-wav":
             return _handle_demo_wav(args)
         if args.command == "ui":

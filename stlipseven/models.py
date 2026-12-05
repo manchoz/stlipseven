@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 DawTarget = Literal["ableton", "logic", "both"]
 BackupFormat = Literal["flac", "wv", "mka"]
+RepackFormat = Literal["flac", "wv", "mka", "wav"]
 
 CHROMATIC_NOTE_NAMES: list[str] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
@@ -428,4 +429,32 @@ class RestoreResult:
             "bit_depth": int(self.bit_depth),
             "num_frames": int(self.num_frames),
             "file_size_bytes": int(self.file_size_bytes),
+        }
+
+
+@dataclass
+class RepackResult:
+    """Result of repacking a TP-7 backup or WAV recording into another lossless format."""
+
+    source_path: Path
+    source_format: RepackFormat
+    target_path: Path
+    target_format: RepackFormat
+    source_size_bytes: int
+    target_size_bytes: int
+    fast_path: bool
+    skipped: bool
+    deleted_source: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_path": str(self.source_path),
+            "source_format": self.source_format,
+            "target_path": str(self.target_path),
+            "target_format": self.target_format,
+            "source_size_bytes": int(self.source_size_bytes),
+            "target_size_bytes": int(self.target_size_bytes),
+            "fast_path": bool(self.fast_path),
+            "skipped": bool(self.skipped),
+            "deleted_source": bool(self.deleted_source),
         }

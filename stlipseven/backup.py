@@ -44,6 +44,8 @@ from .models import (
     BackupResult,
     BwfMetadata,
     CueMarker,
+    RepackFormat,
+    RepackResult,
     RestoreResult,
     StereoPairInfo,
     TP7DeviceFile,
@@ -1566,3 +1568,383 @@ def _decode_backup_stems(
             on_progress(min(1.0, (idx + 1) / float(total)))
 
     return pairs_to_extract
+
+
+# ---------------------------------------------------------------------------
+# Format-to-Format Repack (mka / flac / wv / wav)
+# ---------------------------------------------------------------------------
+
+
+def resolve_repack_source(path: str | Path) -> tuple[Path, RepackFormat] | None:
+    """Return `(resolved_path, format)` if `path` is a `.tp7/` bundle, `.mka`, `.wv`, or `.wav`."""
+    resolved = resolve_backup_path(path)
+    if resolved is not None:
+        return resolved
+    p = Path(path).expanduser()
+    if p.is_file() and p.suffix.lower() == ".wav":
+        return p.resolve(), "wav"
+    return None
+
+
+def _path_size_bytes(path: Path) -> int:
+    if path.is_dir():
+        return _dir_size_bytes(path)
+    if path.is_file():
+        return path.stat().st_size
+    return 0
+
+
+def _verify_repack_target(target_path: Path, target_format: RepackFormat) -> bool:
+    """Verify that `target_path` is a valid, non-empty artifact for `target_format`."""
+    if target_format == "mka":
+        if not target_path.is_file() or target_path.stat().st_size <= 0:
+            return False
+        try:
+            _load_mka_manifest(target_path)
+            return True
+        except Exception:
+            return False
+    if target_format == "flac":
+        manifest_path = target_path / "manifest.json"
+        if not target_path.is_dir() or not manifest_path.is_file():
+            return False
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(manifest, dict):
+            return False
+        for p in manifest.get("stereo_pairs") or []:
+            stem_name = p.get("flac_filename") if isinstance(p, dict) else None
+            if stem_name:
+                try:
+                    stem_path = _resolve_manifest_stem_path(target_path, str(stem_name))
+                except BackupError:
+                    return False
+                if not stem_path.is_file():
+                    return False
+        return True
+    return target_path.is_file() and target_path.stat().st_size > 0
+
+
+def _repack_tp7_to_mka(
+    src_dir: Path,
+    target_path: Path,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+) -> None:
+    """Fast-path repack from `.tp7/` bundle to `.mka` without re-encoding FLAC stems."""
+    _require_mkv_tool("mkvmerge")
+    _require_mkv_tool("mkvextract")
+    manifest_path = src_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise BackupError(f"Missing manifest.json in '{src_dir}'.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if str(manifest.get("sample_format") or "").lower() == "float":
+        raise BackupError(
+            "Cannot repack 32-bit IEEE float .tp7/ bundle to .mka (mkvextract does not support A_PCM/FLOAT/IEEE extraction)."
+        )
+    present = sorted(
+        (p for p in (manifest.get("stereo_pairs") or []) if p.get("flac_filename")),
+        key=lambda p: int(p["pair_index"]),
+    )
+    if not present:
+        raise BackupError(
+            "Cannot repack an all-silent .tp7/ bundle to .mka (Matroska requires at least one audio track)."
+        )
+
+    if on_stage:
+        on_stage(f"Repacking '{src_dir.name}' -> '{target_path.name}' (fast path)...")
+    if on_progress:
+        on_progress(0.1)
+
+    with tempfile.TemporaryDirectory(prefix=".repack_mka_", dir=str(target_path.parent)) as tmp_dir:
+        staging_dir = Path(tmp_dir)
+        stem_tracks: list[tuple[str, Path]] = []
+        total = len(present)
+        for idx, entry in enumerate(present):
+            src_stem = _resolve_manifest_stem_path(src_dir, str(entry["flac_filename"]))
+            if not src_stem.is_file():
+                raise BackupError(f"Missing compressed stem '{src_stem.name}' in '{src_dir}'.")
+            track_name = str(entry.get("name") or f"Pair {entry['pair_index']}")
+            if src_stem.name.lower().endswith(".wav.xz"):
+                new_name = src_stem.name[:-3]
+                dst_wav = _resolve_manifest_stem_path(staging_dir, new_name)
+                with lzma.open(src_stem, "rb") as xz_fp, open(dst_wav, "wb") as dst_fp:
+                    while True:
+                        chunk = xz_fp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        dst_fp.write(chunk)
+                entry["flac_filename"] = new_name
+                stem_tracks.append((track_name, dst_wav))
+            else:
+                stem_tracks.append((track_name, src_stem))
+            if on_progress and total > 0:
+                on_progress(0.1 + 0.5 * ((idx + 1) / float(total)))
+
+        manifest["backup_format"] = "mka"
+        staged_manifest = staging_dir / "manifest.json"
+        staged_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        if on_stage:
+            on_stage(f"Muxing Matroska archive '{target_path.name}'...")
+        tmp_mka = target_path.with_name(f".{target_path.name}.tmp")
+        try:
+            _mux_mka(stem_tracks, staged_manifest, tmp_mka)
+            if target_path.is_dir():
+                shutil.rmtree(target_path)
+            tmp_mka.replace(target_path)
+        finally:
+            tmp_mka.unlink(missing_ok=True)
+    if on_progress:
+        on_progress(1.0)
+
+
+def _repack_mka_to_tp7(
+    src_mka: Path,
+    target_path: Path,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+) -> None:
+    """Fast-path repack from `.mka` to `.tp7/` bundle without re-encoding FLAC stems."""
+    if on_stage:
+        on_stage(f"Repacking '{src_mka.name}' -> '{target_path.name}' (fast path)...")
+    if on_progress:
+        on_progress(0.1)
+
+    manifest = _load_mka_manifest(src_mka)
+    staging_dir = Path(
+        tempfile.mkdtemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent))
+    )
+    try:
+        _unpack_mka_stems(src_mka, staging_dir, manifest)
+        if on_progress:
+            on_progress(0.6)
+
+        for entry in manifest.get("stereo_pairs") or []:
+            fname = entry.get("flac_filename") if isinstance(entry, dict) else None
+            if not fname:
+                continue
+            fname_str = str(fname)
+            if fname_str.lower().endswith(".wav"):
+                raw_wav = _resolve_manifest_stem_path(staging_dir, fname_str)
+                xz_name = f"{fname_str}.xz"
+                xz_out = _resolve_manifest_stem_path(staging_dir, xz_name)
+                with open(raw_wav, "rb") as src_fp, lzma.open(xz_out, "wb", preset=3) as xz_fp:
+                    while True:
+                        chunk = src_fp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        xz_fp.write(chunk)
+                raw_wav.unlink(missing_ok=True)
+                entry["flac_filename"] = xz_name
+
+        manifest["backup_format"] = "flac"
+        (staging_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        if target_path.exists():
+            if target_path.is_dir():
+                shutil.rmtree(target_path)
+            else:
+                target_path.unlink()
+        staging_dir.rename(target_path)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    if on_progress:
+        on_progress(1.0)
+
+
+def repack_backup(
+    source_path: str | Path,
+    to_format: RepackFormat,
+    output_dir: str | Path | None = None,
+    *,
+    force: bool = False,
+    delete_source: bool = False,
+    threshold_db: float = -70.0,
+    include_silent: bool = False,
+    profile: str = "default",
+    track_names: dict[int, str] | None = None,
+    on_stage: Callable[[str], None] | None = None,
+    on_progress: Callable[[float], None] | None = None,
+) -> RepackResult:
+    """Translate a TP-7 backup or WAV recording losslessly to `to_format` (`mka`, `flac`, `wv`, `wav`)."""
+    if to_format not in ("flac", "wv", "mka", "wav"):
+        raise BackupError(f"Unsupported repack target format: {to_format!r}")
+
+    resolved = resolve_repack_source(source_path)
+    if resolved is None:
+        raise BackupError(
+            f"Unrecognized repack source '{source_path}'. Expected .tp7/ bundle, .mka, .wv, or .wav."
+        )
+    src_path, src_fmt = resolved
+    src_size = _path_size_bytes(src_path)
+
+    dest_dir = Path(output_dir).expanduser().resolve() if output_dir is not None else src_path.parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_stem = sanitize_path_component(src_path.stem, fallback="TP7_Recording")
+    ext = {"flac": ".tp7", "wv": ".wv", "mka": ".mka", "wav": ".wav"}[to_format]
+    target_path = dest_dir / f"{safe_stem}{ext}"
+
+    if src_fmt == to_format:
+        return RepackResult(
+            source_path=src_path,
+            source_format=src_fmt,
+            target_path=src_path,
+            target_format=to_format,
+            source_size_bytes=src_size,
+            target_size_bytes=src_size,
+            fast_path=True,
+            skipped=True,
+            deleted_source=False,
+        )
+
+    is_fast_pair = (src_fmt, to_format) in {("flac", "mka"), ("mka", "flac")}
+    if not force and target_path.exists() and _verify_repack_target(target_path, to_format):
+        return RepackResult(
+            source_path=src_path,
+            source_format=src_fmt,
+            target_path=target_path,
+            target_format=to_format,
+            source_size_bytes=src_size,
+            target_size_bytes=_path_size_bytes(target_path),
+            fast_path=is_fast_pair,
+            skipped=True,
+            deleted_source=False,
+        )
+
+    fast_path = False
+    if src_fmt == "flac" and to_format == "mka":
+        _repack_tp7_to_mka(src_path, target_path, on_stage=on_stage, on_progress=on_progress)
+        fast_path = True
+    elif src_fmt == "mka" and to_format == "flac":
+        _repack_mka_to_tp7(src_path, target_path, on_stage=on_stage, on_progress=on_progress)
+        fast_path = True
+    elif src_fmt == "wav":
+        res = backup_wav_file(
+            src_path,
+            dest_dir,
+            backup_format=to_format,
+            threshold_db=threshold_db,
+            include_silent=include_silent,
+            force=True,
+            profile=profile,
+            track_names=track_names,
+            on_stage=on_stage,
+            on_progress=on_progress,
+        )
+        if res.backup_format != to_format:
+            if res.backup_path != src_path:
+                if res.backup_path.is_dir():
+                    shutil.rmtree(res.backup_path, ignore_errors=True)
+                else:
+                    res.backup_path.unlink(missing_ok=True)
+            raise BackupError(
+                f"Cannot repack '{src_path.name}' to .{to_format} (no active audio tracks)."
+            )
+        target_path = res.backup_path
+    elif to_format == "wav":
+        res_r = restore_backup(
+            src_path,
+            target_path,
+            on_stage=on_stage,
+            on_progress=on_progress,
+        )
+        target_path = res_r.restored_wav_path
+    else:
+        with tempfile.TemporaryDirectory(prefix=".repack_wav_", dir=str(dest_dir)) as td:
+            tmp_wav = Path(td) / f"{safe_stem}.wav"
+            restore_backup(src_path, tmp_wav, on_stage=on_stage)
+            res = backup_wav_file(
+                tmp_wav,
+                dest_dir,
+                backup_format=to_format,
+                threshold_db=threshold_db,
+                include_silent=include_silent,
+                force=True,
+                profile=profile,
+                track_names=track_names,
+                on_stage=on_stage,
+                on_progress=on_progress,
+            )
+            if res.backup_format != to_format:
+                if res.backup_path != src_path:
+                    if res.backup_path.is_dir():
+                        shutil.rmtree(res.backup_path, ignore_errors=True)
+                    else:
+                        res.backup_path.unlink(missing_ok=True)
+                raise BackupError(
+                    f"Cannot repack '{src_path.name}' to .{to_format} (no active audio tracks)."
+                )
+            target_path = res.backup_path
+
+    deleted_source = False
+    if delete_source and target_path.resolve() != src_path.resolve():
+        if not _verify_repack_target(target_path, to_format):
+            raise BackupError(
+                f"Refusing to delete source '{src_path.name}': target '{target_path.name}' failed verification."
+            )
+        if src_path.is_dir():
+            shutil.rmtree(src_path)
+        else:
+            src_path.unlink()
+        deleted_source = True
+
+    return RepackResult(
+        source_path=src_path,
+        source_format=src_fmt,
+        target_path=target_path,
+        target_format=to_format,
+        source_size_bytes=src_size,
+        target_size_bytes=_path_size_bytes(target_path),
+        fast_path=fast_path,
+        skipped=False,
+        deleted_source=deleted_source,
+    )
+
+
+def collect_repack_sources(
+    directory: str | Path,
+    *,
+    from_format: RepackFormat | None = None,
+) -> list[tuple[Path, RepackFormat]]:
+    """Recursively collect `.tp7/`, `.mka`, `.wv`, and `.wav` sources, pruning nested bundle subtrees."""
+    root_dir = Path(directory).expanduser().resolve()
+    if not root_dir.is_dir():
+        raise FileNotFoundError(f"Directory not found: '{root_dir}'")
+
+    results: list[tuple[Path, RepackFormat]] = []
+    for root, dirnames, filenames in os.walk(root_dir, topdown=True):
+        dirnames.sort()
+        filenames.sort()
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            if d.startswith("."):
+                continue
+            low = d.lower()
+            if low.endswith(".tp7"):
+                bundle_dir = (Path(root) / d).resolve()
+                if (bundle_dir / "manifest.json").is_file() and from_format in (None, "flac"):
+                    results.append((bundle_dir, "flac"))
+                continue
+            if low.endswith(".logicx") or low.endswith(" project") or low.endswith(" logic project"):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            suffix = Path(fname).suffix.lower()
+            fmt: RepackFormat | None = {
+                ".mka": "mka",
+                ".wv": "wv",
+                ".wav": "wav",
+            }.get(suffix)
+            if fmt is not None and from_format in (None, fmt):
+                results.append(((Path(root) / fname).resolve(), fmt))
+    return results

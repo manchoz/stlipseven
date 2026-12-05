@@ -3324,6 +3324,10 @@ File ID: 105
             self.assertTrue(win.tp7_backup_all_btn.isEnabled())
             self.assertEqual(win.restore_btn.text(), "RESTORE .WAV")
             self.assertFalse(win.restore_btn.isEnabled())
+            self.assertFalse(win.repack_btn.isEnabled())
+            self.assertIn(win.repack_format_btn.text(), ("TO: MKA", "TO: FLAC"))
+            win._cycle_repack_format()
+            self.assertIn(win.repack_format_btn.text(), ("TO: MKA", "TO: FLAC", "TO: WV", "TO: WAV"))
             self.assertEqual(win.open_in_converter_btn.text(), "OPEN IN CONVERTER")
             self.assertFalse(win.open_in_converter_btn.isEnabled())
 
@@ -3336,6 +3340,7 @@ File ID: 105
             win.load_backup_target(fake_tp7)
             self.assertEqual(win.restore_path_edit.text(), str(fake_tp7.resolve()))
             self.assertTrue(win.restore_btn.isEnabled())
+            self.assertTrue(win.repack_btn.isEnabled())
             self.assertTrue(win.open_in_converter_btn.isEnabled())
 
             # macOS native menu bar & QFileOpenEvent filter wiring
@@ -3849,7 +3854,7 @@ File ID: 105
             {"operation": "backup_wav", "params": {"wav_path": str(wav), "output_dir": str(bkp_dir)}, "request_id": "b1"},
             on_event=events_bkp.append,
         )
-        self.assertEqual(res_ev["event"], "result")
+        self.assertEqual(res_ev["event"], "result", res_ev)
         tp7_bkp_path = Path(str(res_ev["data"]["backup_path"]))
         self.assertTrue((tp7_bkp_path / "manifest.json").is_file())
         self.assertTrue(any(ev.get("stage") == "backup" for ev in events_bkp if ev.get("event") == "stage"))
@@ -4073,6 +4078,133 @@ File ID: 105
             self.assertEqual(default_backup_format(), "flac")
             with self.assertRaises(BackupError):
                 backup_wav_file(wav, self.tmp_dir / "x", backup_format="mka")
+
+    @unittest.skipUnless(is_mka_supported(), "mkvmerge/mkvextract not installed")
+    def test_repack_tp7_mka_fast_path_and_float_xz_roundtrip(self) -> None:
+        import hashlib
+
+        from stlipseven import collect_repack_sources, repack_backup
+
+        wav = generate_demo_tp7_wav(self.tmp_dir / "fast_take.wav", duration_seconds=0.5, active_pairs=(1, 3))
+        orig_sha = hashlib.sha256(wav.read_bytes()).hexdigest()
+
+        bkp = backup_wav_file(wav, self.tmp_dir / "bkp", backup_format="flac", include_silent=True)
+        res_mka = repack_backup(bkp.backup_path, "mka", self.tmp_dir / "mka_out")
+        self.assertTrue(res_mka.fast_path)
+        self.assertFalse(res_mka.skipped)
+        self.assertTrue(res_mka.target_path.is_file())
+
+        res_tp7 = repack_backup(res_mka.target_path, "flac", self.tmp_dir / "tp7_out")
+        self.assertTrue(res_tp7.fast_path)
+        self.assertTrue((res_tp7.target_path / "manifest.json").is_file())
+
+        restored = restore_backup(res_tp7.target_path, self.tmp_dir / "restored.wav")
+        self.assertEqual(hashlib.sha256(restored.restored_wav_path.read_bytes()).hexdigest(), orig_sha)
+
+        # .wav.xz <-> raw .wav PCM stem fast-path using 24-bit PCM forced to .wav.xz
+        with mock.patch("stlipseven.backup.find_audio_binary", return_value=None):
+            bkp_xz = backup_wav_file(wav, self.tmp_dir / "xz_bkp", backup_format="flac", include_silent=True)
+        xz_stems = list(bkp_xz.backup_path.glob("*.wav.xz"))
+        self.assertGreater(len(xz_stems), 0)
+
+        mka_xz = repack_backup(bkp_xz.backup_path, "mka", self.tmp_dir / "xz_mka")
+        self.assertTrue(mka_xz.fast_path)
+        tp7_xz = repack_backup(mka_xz.target_path, "flac", self.tmp_dir / "xz_tp7")
+        self.assertTrue(tp7_xz.fast_path)
+        self.assertGreater(len(list(tp7_xz.target_path.glob("*.wav.xz"))), 0)
+        restored_xz = restore_backup(tp7_xz.target_path, self.tmp_dir / "xz_restored.wav")
+        self.assertEqual(hashlib.sha256(restored_xz.restored_wav_path.read_bytes()).hexdigest(), orig_sha)
+        self.assertGreater(len(collect_repack_sources(self.tmp_dir / "xz_tp7")), 0)
+
+        # 32-bit IEEE float .tp7/ -> .mka raises BackupError and leaves source intact
+        import struct
+        import wave
+
+        float_wav = self.tmp_dir / "float32_take.wav"
+        n_frames = 2400
+        n_ch = 6
+        samples = [0.25 if (i % n_ch) in (0, 1) else 0.0 for i in range(n_frames * n_ch)]
+        pcm_bytes = struct.pack(f"<{len(samples)}f", *samples)
+        with wave.open(str(float_wav), "wb") as wf:
+            wf.setnchannels(n_ch)
+            wf.setsampwidth(4)
+            wf.setframerate(48000)
+            wf.writeframes(pcm_bytes)
+        raw = bytearray(float_wav.read_bytes())
+        raw[20:22] = struct.pack("<H", 3)
+        float_wav.write_bytes(bytes(raw))
+
+        bkp_f = backup_wav_file(float_wav, self.tmp_dir / "f_bkp", backup_format="flac")
+        with self.assertRaises(BackupError):
+            repack_backup(bkp_f.backup_path, "mka", self.tmp_dir / "f_mka", delete_source=True)
+        self.assertTrue(bkp_f.backup_path.is_dir())
+
+    def test_repack_wav_tp7_roundtrip_and_batch_delete_safety(self) -> None:
+        from stlipseven import collect_repack_sources, repack_backup
+
+        batch_dir = self.tmp_dir / "batch"
+        nested_dir = batch_dir / "nested"
+        nested_dir.mkdir(parents=True, exist_ok=True)
+        # Create a .logicx dir that must be pruned
+        (batch_dir / "Ignore.logicx").mkdir(parents=True, exist_ok=True)
+        (batch_dir / "Ignore.logicx" / "dummy.wav").write_bytes(b"RIFF")
+
+        wav1 = generate_demo_tp7_wav(batch_dir / "take1.wav", duration_seconds=0.4, active_pairs=(1,))
+        wav2 = generate_demo_tp7_wav(nested_dir / "take2.wav", duration_seconds=0.4, active_pairs=(2,))
+
+        # .wav -> .tp7/ -> .wav
+        r_tp7 = repack_backup(wav1, "flac")
+        self.assertFalse(r_tp7.fast_path)
+        self.assertTrue((batch_dir / "take1.tp7" / "manifest.json").is_file())
+
+        # Same-format skip never deletes source
+        r_skip = repack_backup(r_tp7.target_path, "flac", delete_source=True)
+        self.assertTrue(r_skip.skipped)
+        self.assertFalse(r_skip.deleted_source)
+        self.assertTrue(r_tp7.target_path.is_dir())
+
+        # collect_repack_sources prunes .tp7/ inner stems and .logicx/
+        found = collect_repack_sources(batch_dir)
+        found_names = sorted(p.name for p, _ in found)
+        self.assertEqual(found_names, ["take1.tp7", "take1.wav", "take2.wav"])
+
+        # CLI batch repack --from flac --to wav --delete-source
+        out_dir = self.tmp_dir / "batch_out"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main([
+                "repack", str(batch_dir), "--from", "flac", "--to", "wav",
+                "-o", str(out_dir), "--delete-source", "--force", "--json",
+            ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["repacked"], 1)
+        self.assertEqual(payload["deleted"], 1)
+        self.assertFalse((batch_dir / "take1.tp7").exists())
+        self.assertTrue((out_dir / "take1.wav").is_file())
+        self.assertTrue(wav2.is_file())
+
+        # All-silent .tp7/ -> .mka raises BackupError and leaves source intact
+        silent_wav = generate_demo_tp7_wav(self.tmp_dir / "silent.wav", duration_seconds=0.3, active_pairs=())
+        silent_bkp = backup_wav_file(silent_wav, self.tmp_dir / "silent_bkp", backup_format="flac")
+        if is_mka_supported():
+            with self.assertRaises(BackupError):
+                repack_backup(silent_bkp.backup_path, "mka", delete_source=True)
+            self.assertTrue(silent_bkp.backup_path.is_dir())
+
+    def test_repack_ui_controller_and_offscreen_widgets(self) -> None:
+        from stlipseven.ui.controller import UIController
+
+        wav = generate_demo_tp7_wav(self.tmp_dir / "ui_repack.wav", duration_seconds=0.4, active_pairs=(1,))
+        ctrl = UIController()
+        events: list[dict[str, object]] = []
+        res_ev = ctrl.dispatch(
+            {"operation": "repack_backup", "params": {"source_path": str(wav), "to_format": "flac"}},
+            on_event=events.append,
+        )
+        self.assertEqual(res_ev["event"], "result", res_ev)
+        self.assertEqual(res_ev["data"]["target_format"], "flac")
+        self.assertTrue(Path(res_ev["data"]["target_path"]).is_dir())
 
 
 if __name__ == "__main__":

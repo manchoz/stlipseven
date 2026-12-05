@@ -22,6 +22,7 @@ OperationType = Literal[
     "convert_wav",
     "backup_wav",
     "restore_backup",
+    "repack_backup",
     "tp7_status",
     "tp7_list",
     "tp7_inspect",

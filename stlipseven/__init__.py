@@ -4,6 +4,11 @@
 
 __version__ = "0.1.0"
 
+from .backup import (
+    collect_repack_sources,
+    repack_backup,
+    resolve_repack_source,
+)
 from .core import (
     BackupError,
     analyze_tp7_wav,
@@ -21,6 +26,8 @@ from .models import (
     CueMarker,
     ProjectConfig,
     ProjectResult,
+    RepackFormat,
+    RepackResult,
     RestoreResult,
     StereoPairInfo,
     TP7DeviceFile,
@@ -37,6 +44,8 @@ __all__ = [
     "CueMarker",
     "ProjectConfig",
     "ProjectResult",
+    "RepackFormat",
+    "RepackResult",
     "RestoreResult",
     "StereoPairInfo",
     "TP7DeviceFile",
@@ -45,8 +54,11 @@ __all__ = [
     "analyze_tp7_wav",
     "backup_tp7_recordings",
     "backup_wav_file",
+    "collect_repack_sources",
     "create_projects_from_tp7",
     "create_projects_from_wav",
     "extract_active_stereo_pairs",
+    "repack_backup",
+    "resolve_repack_source",
     "restore_backup",
 ]

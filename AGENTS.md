@@ -2,85 +2,114 @@
 
 **StlipSeven** is a Python CLI and library converting Teenage Engineering TP-7 multitrack WAV recordings (12-channel 48 kHz = 6 stereo pairs, or 6-channel 96 kHz = 3 stereo pairs) into **Ableton Live (`.als`)** and **Apple Logic Pro (`.logicx`, `.fcpxml`, `.tl`)** projects containing only active stereo tracks.
 
-## Hard Constraints
+## 1. Operational & Token-Efficiency Rules
 
-1. **Zero external core dependencies**: `pyproject.toml` `dependencies = []`. Use only the Python standard library (>= 3.10) plus optional macOS system frameworks (`Accelerate.framework` for SIMD audio stats, `libSystem.dylib` `clonefile` for APFS copy-on-write cloning, and `CoreMIDI`/`CoreFoundation` via `ctypes` for TP-7 SysEx mode switching) and `libmtp` (`libmtp.dylib` via `ctypes` for single-session MTP, with `mtp-files`/`mtp-getfile` CLI fallback). Desktop UI dependencies live strictly under `[project.optional-dependencies] ui = ["PyQt6>=6.6"]` with bundled OFL fonts under `[tool.setuptools.package-data]`.
-2. **Lint & test before finishing**: Always run Ruff and the full test suite inside the synced `uv` environment (`uv sync --extra ui` so headless `QT_QPA_PLATFORM=offscreen` `PyQt6` tests run instead of skipping):
-   ```bash
-   uv run --no-sync ruff check .
-   uv run --no-sync python3 -m unittest discover -s tests -v
-   ```
-3. **Never commit audio recordings or generated DAW projects**: Keep `.wav`, `.als`, `.logicx/`, `* Project/`, and `* Logic Project/` untracked (enforced by `.gitignore`).
-4. **Search before reading**: Use `rg -n` for fast text/symbol lookup, and `ast-grep -l python -p '<pattern>'` (use `ast-grep` rather than `sg`) for structural Python AST queries before reading large files.
+### Scope & File Reading Discipline
+- **Search before reading:** Always locate symbols/patterns first via `rg -n` or `ast-grep -l python -p '<pattern>'` (never `sg`) before opening files.
+- **Targeted & line-range reads:** Read ONLY files explicitly referenced in the prompt, traceback, or relevant Codebase Map entry. For files > 250 lines, read targeted line ranges around symbols instead of dumping the full file.
+- **Plan before editing:** For multi-file changes, output a 3-bullet action plan first. Never reformat or rewrite untouched functions outside the target diff.
 
-## Codebase Map
+### Lazy-Loaded Context & Skills (Progressive Disclosure)
+Do NOT preload `ARCHITECTURE.md`, `CONTRIBUTING.md`, `docs/*`, or `.agents/skills/*/SKILL.md` at session start. Load a file ONLY when the task touches its trigger:
 
-- `stlipseven/models.py` — Dataclasses (`WavAnalysis`, `StereoPairInfo`, `ProjectConfig`, `ProjectResult`, `CueMarker`, `BwfMetadata`, `TP7UsbDevice`, `TP7DeviceFile`), key signature lookup tables (`LOGIC_SIGNATURE_KEYS_MAJOR`, `LOGIC_SIGNATURE_KEYS_MINOR`, `ROOT_TO_MIDI_PITCH`), and `parse_key_signature`.
-- `stlipseven/config.py` — Zero-dependency persistent JSON configuration (`StlipSevenConfig`, `get_config_path`, `load_config`, `save_config`, `reset_config`, `STLIPSEVEN_CONFIG` / `STLIPSEVEN_NO_CONFIG`) shared by CLI and Field UI with `Path.home()` defaults.
-- `stlipseven/audio.py` — Streaming/`mmap` WAV header & chunk parser (PCM/IEEE float/Extensible/RF64/BW64, `bext`, `cue `, `acid`), SIMD-accelerated stereo stats (`_analyze_chunk_vdsp`), multi-window onset tempo detection (`detect_audio_tempo`), beat-phase offset detection (`detect_beat_offset`, `estimate_wav_beat_offset`), Krumhansl-Schmuckler chromagram key detection (`detect_audio_key`), stereo stem extraction (`extract_stereo_stems`), and synthetic test generator (`generate_demo_tp7_wav`).
-- `stlipseven/core.py` — Orchestration API (`analyze_tp7_wav`, `extract_active_stereo_pairs`, `create_projects_from_wav`, `create_projects_from_tp7`) designed cleanly for CLI and GUI callers; removes stale `.wav` stems in existing Ableton `Samples/Imported` folders before re-extracting.
-- `stlipseven/backup.py` — Lossless multitrack archiving & restoration (`.tp7/` FLAC bundles + `manifest.json` `.mka` Matroska single files, and `.wv` WavPack `-h -x1` archives) with direct analysis/stem extraction from archives (`load_analysis_from_tp7_backup`, `extract_stems_from_tp7_backup`, `backup_wav_file`, `restore_backup`).
-- `stlipseven/ableton.py` — Ableton Live `.als` (gzipped XML) generator (`generate_ableton_project`), cloning `DefaultLiveSet.als` when installed or falling back to `_build_fallback_liveset_root`.
-- `stlipseven/logic.py` — Apple Logic Pro `.logicx` bundle (`generate_logic_project`), `ProjectData` binary patcher (`_patch_logic_project_data`), `.fcpxml` (`generate_logic_fcpxml`), and OpenTL (`generate_logic_opentl`) generator.
-- `stlipseven/midi.py` — macOS CoreMIDI SysEx helpers (`_run_te_midi_handshake`, `query_tp7_midi_greet`, TE 7-bit packing & greet parser) used to query TP-7 metadata and switch Audio/MIDI → MTP mode.
-- `stlipseven/mtp.py` — TP-7 USB detection & single-session uncached `libmtp.dylib` integration (`detect_te_usb_devices`, `switch_tp7_to_mtp_via_midi`, `list_tp7_wav_files`, `inspect_tp7_wav_remote`, `download_tp7_wav`, `backup_tp7_recordings`, `select_tp7_files`, with `mtp-files`/`mtp-getfile` CLI fallback).
-- `stlipseven/cli.py` — `argparse` CLI (`convert` + shorthand, `inspect`, `backup`, `restore`, `tp7` [`list` with `--sort`/`--desc`/`-l --details`, `inspect` with `--peak`, `pull`, `backup`, `status`], `demo-wav`, `config` [`show`, `path`, `reset`], `install-app`, `completions`, `help`, `examples`, `ui`) with `--profile`, `--bpm`, `--tempo-track`, `--align-grid`, `-k/--key`, `--warp`, `--no-config`, `--json`, and `--open`.
-- `stlipseven/completions.py` — Zero-dependency `bash`, `zsh`, and `fish` shell completion generators introspecting `build_parser()`.
-- `stlipseven/macos_app.py` — macOS `StlipSeven.app` bundle builder & installer (`install_macos_app`, `uninstall_macos_app`, `Info.plist`, `.icns`, compiled Mach-O `dlopen` + `Py_BytesMain` launcher, ad-hoc `codesign`).
-- `stlipseven/ui/` — Optional PyQt6 Teenage Engineering Field desktop UI (`__init__.py`, `__main__.py`, JSON/dataclass `contract.py`, worker-agnostic `controller.py`, pure-Python `theme.py`, SVG/`QPainter` `icons.py`, custom-painted `widgets.py`, `app.py`, bundled SIL OFL 1.1 `fonts/`, and generated SVG/macOS `.icns` `assets/`).
-- `tests/test_stlipseven.py` — Unit and end-to-end tests covering 12ch/6ch WAV analysis, lossless `.mka`/`.tp7/`/`.wv` backup & restore, tempo/key/grid alignment, Ableton `.als` uniqueness/tempo/key/colors, Logic `.logicx` binary invariants, MTP parsing, headless `PyQt6` Field UI widgets/AST checks, and CLI commands (including `completions`, `help`, and `examples`).
-- Documentation: `README.md` (user quick start), `ARCHITECTURE.md` (inner workings), `CONTRIBUTING.md` (developer setup, `uv`, macOS-specific implementations, release checklist).
+| File / Skill Path | Load Trigger (Read ONLY when...) |
+|---|---|
+| `ARCHITECTURE.md` | Adding modules, changing cross-module boundaries, or inspecting internal UI layout/widget specs. |
+| `.agents/skills/logicx-binary-editing/SKILL.md` | Editing `stlipseven/logic.py` or binary `ProjectData` chunks. |
+| `.agents/skills/tp7-mtp-protocol/SKILL.md` | Editing `stlipseven/mtp.py`, `stlipseven/midi.py`, or CoreMIDI/libmtp sessions. |
+| `.agents/skills/mka-backup-format/SKILL.md` (and `docs/mka-format-spec.md`) | Editing `.mka` muxing/EBML scanning in `stlipseven/backup.py`. |
 
-## Key Engineering Invariants
+- **Section-level reads:** When a doc exceeds 150 lines, run `rg -n "^## "` first and read only the matching section.
+
+### Silent Lint, Test & Log Discipline
+Always suppress verbose logs when iterating; run full verification only before finishing:
+- **Targeted Test:** `uv run --no-sync python3 -m unittest tests.test_stlipseven.TestStlipSeven.<test_name>`
+- **Final Lint & Full Suite** (requires `uv sync --extra ui` so headless `QT_QPA_PLATFORM=offscreen` `PyQt6` tests run):
+  ```bash
+  uv run --no-sync ruff check . --output-format=concise
+  uv run --no-sync python3 -m unittest discover -s tests
+  ```
+- **Log truncation:** Pipe verbose outputs through `| tail -n 30` so long tracebacks do not flood the context window.
+
+### Loop & Retry Circuit Breaker
+- **Max 2 auto-fix retries:** If lint or tests fail after applying a fix, attempt at most **2** corrective iterations.
+- **Stop & report:** If the error persists after the 2nd attempt, STOP immediately, output the exact error (max 15 lines), and ask for guidance.
+
+### Communication Style
+- Be terse. Skip filler and recaps; report completion with modified files, verification command, and pass/fail status.
+
+---
+
+## 2. Hard Constraints
+
+1. **Zero external core dependencies:** `pyproject.toml` `dependencies = []`. Use only Python stdlib (>= 3.10) plus optional macOS frameworks via `ctypes` (`Accelerate.framework`, `libSystem.dylib` `clonefile`, `CoreMIDI`/`CoreFoundation`) and `libmtp.dylib` (with `mtp-files`/`mtp-getfile` CLI fallback). UI deps live strictly under `[project.optional-dependencies] ui = ["PyQt6>=6.6"]` with bundled OFL fonts in `[tool.setuptools.package-data]`.
+2. **Never commit audio or DAW artifacts:** Keep `.wav`, `.als`, `.logicx/`, `* Project/`, and `* Logic Project/` untracked (enforced by `.gitignore`).
+
+---
+
+## 3. Codebase Map
+
+- `stlipseven/models.py` — Dataclasses (`WavAnalysis`, `StereoPairInfo`, `ProjectConfig`, `ProjectResult`, `CueMarker`, `BwfMetadata`, `TP7UsbDevice`, `TP7DeviceFile`), key tables, `parse_key_signature`.
+- `stlipseven/config.py` — Persistent JSON config (`StlipSevenConfig`, `load_config`, `save_config`, `reset_config`, `STLIPSEVEN_CONFIG` / `STLIPSEVEN_NO_CONFIG`) defaulting to `Path.home()`.
+- `stlipseven/audio.py` — Streaming/`mmap` WAV parser (PCM/IEEE float/Extensible/RF64/BW64, `bext`, `cue `, `acid`), vDSP SIMD stats, onset tempo & beat-phase offset detection, Goertzel/Krumhansl key detection, stem extraction, `generate_demo_tp7_wav`.
+- `stlipseven/core.py` — High-level orchestration (`analyze_tp7_wav`, `extract_active_stereo_pairs`, `create_projects_from_wav`, `create_projects_from_tp7`); cleans stale `.wav` stems in `Samples/Imported`.
+- `stlipseven/backup.py` — Lossless `.mka` (Matroska + EBML manifest), `.tp7/` (FLAC/WAV.XZ + `manifest.json`), and `.wv` (WavPack `-h -x1`) archiving, `repack_backup` format translation, direct inspection/conversion, and bit-exact restore.
+- `stlipseven/ableton.py` — Ableton Live `.als` (gzipped XML) generator (`generate_ableton_project`), cloning `DefaultLiveSet.als` or `_build_fallback_liveset_root`.
+- `stlipseven/logic.py` — Logic Pro `.logicx` bundle (`generate_logic_project`), `ProjectData` binary patcher (`_patch_logic_project_data`), `.fcpxml`, and OpenTL (`.tl`) generator.
+- `stlipseven/midi.py` — macOS CoreMIDI SysEx handshake (`_run_te_midi_handshake`, `query_tp7_midi_greet`, TE 7-bit packing) for TP-7 metadata & MTP switching.
+- `stlipseven/mtp.py` — TP-7 USB detection & single-session uncached `libmtp.dylib` integration (`list_tp7_wav_files`, `inspect_tp7_wav_remote`, `download_tp7_wav`, `backup_tp7_recordings`, CLI fallback).
+- `stlipseven/cli.py` — `argparse` CLI (`convert`, `inspect`, `backup`, `restore`, `repack`, `tp7`, `demo-wav`, `config`, `install-app`, `completions`, `help`, `examples`, `ui`).
+- `stlipseven/completions.py` — Zero-dependency `bash`, `zsh`, and `fish` completion generators introspecting `build_parser()`.
+- `stlipseven/macos_app.py` — macOS `StlipSeven.app` bundle builder & installer (Mach-O `dlopen` + `Py_BytesMain` launcher, `Info.plist`, `.icns`, ad-hoc `codesign`).
+- `stlipseven/ui/` — Optional PyQt6 Field desktop UI (`__init__.py`, `__main__.py`, `contract.py`, `controller.py`, `theme.py`, `icons.py`, `widgets.py`, `app.py`, `fonts/`, `assets/`).
+- `tests/test_stlipseven.py` — Unit, CLI, binary invariant, and headless `PyQt6` test suite.
+- `README.md` — User-facing quick start and system tool prerequisites (`libmtp`, `mkvtoolnix`, `wavpack`); keep internal UI pixel dimensions and widget class names strictly in `ARCHITECTURE.md`.
+
+---
+
+## 4. Key Engineering Invariants
 
 ### Audio & Multitrack Conventions
 - Active track channels remain sample-aligned when stems are extracted or grid-aligned.
 - `--profile opxy` maps Pair 1 (`Ch 1-2`) to `OP-XY Submix (Drums/Bass/Keys)`.
 - Tempo and beat-phase detection default to Track 1 (`stereo_pairs[0]`) when active, or `--tempo-track N` (`1..6`). Key detection uses Goertzel chroma across all active channels.
-- `--align-grid` applies the detected shared beat offset (`beat_offset_seconds`) non-destructively to all active clips (via XML markers in `.als` and `AuRg` start frames in `.logicx`), without trimming the extracted `.wav` files on disk.
+- `--align-grid` applies `beat_offset_seconds` non-destructively to all active clips (via XML markers in `.als` and `AuRg` start frames in `.logicx`), without trimming extracted `.wav` files on disk.
 
 ### Ableton Live (`.als`) Invariants (`stlipseven/ableton.py`)
-- **Unique List & Pointee IDs**: Every sibling XML child element with an `Id` attribute must be unique within its parent container, and all `AutomationTarget` / `ModulationTarget` / `Pointee` IDs across cloned `<AudioTrack>` elements must be remapped (`_remap_track_pointee_ids`) below `NextPointeeId` (prevents Live's `(Non-unique list ids)` load error).
-- **Tempo Updates**: Updating `<Tempo/Manual>` alone is not enough when Live's `DefaultLiveSet.als` template is cloned; you must also update `<FloatEvent>` values inside `<MainTrack>` / `<MasterTrack>`'s Tempo `<AutomationEnvelope>` (matched by `AutomationTarget[@Id]` -> `EnvelopeTarget/PointeeId`) and `<Scenes/Scene/Tempo>`.
-- **Key & Colors**: `<ScaleInformation>` (`Root` `0..11`, `Name` `0=major`/`1=minor`) and `<InKey Value="true" />` are set globally and on each `<AudioClip>`. Active tracks receive distinct randomized palette indices (`0..69`) applied symmetrically to `<AudioTrack>/<Color>` and `<AudioClip>/<Color>`.
-- **Fallback Template Parity**: `_build_fallback_liveset_root()` (used on CI and machines without Ableton Live installed) must include any global `<LiveSet>` elements (such as `<ScaleInformation>`) updated by `generate_ableton_project()` and asserted by tests.
+- **Unique List & Pointee IDs:** Every sibling XML element with `Id` must be unique within its parent; remap all `AutomationTarget` / `ModulationTarget` / `Pointee` IDs across cloned `<AudioTrack>` elements (`_remap_track_pointee_ids`) below `NextPointeeId` to prevent Live's `(Non-unique list ids)` error.
+- **Tempo Updates:** Update `<Tempo/Manual>`, `<FloatEvent>` values inside `<MainTrack>` / `<MasterTrack>` Tempo `<AutomationEnvelope>` (matched via `AutomationTarget[@Id]` -> `EnvelopeTarget/PointeeId`), and `<Scenes/Scene/Tempo>`.
+- **Key & Colors:** Set `<ScaleInformation>` (`Root` `0..11`, `Name` `0=major`/`1=minor`) and `<InKey Value="true" />` globally and per `<AudioClip>`. Apply distinct randomized palette indices (`0..69`) symmetrically to `<AudioTrack>/<Color>` and `<AudioClip>/<Color>`.
+- **Fallback Template Parity:** `_build_fallback_liveset_root()` (used when Ableton Live is not installed) must include all global `<LiveSet>` nodes (including `<ScaleInformation>`) updated by `generate_ableton_project()`.
 
 ### Logic Pro (`.logicx`) Binary `ProjectData` Invariants (`stlipseven/logic.py`)
-Refer to `.agents/skills/logicx-binary-editing/SKILL.md` for byte-level chunk layouts before editing `stlipseven/logic.py`. Critical rules:
-- `ProjectData` starts with a 24-byte header whose bytes `16..24` (`<Q`) must equal `len(body)` (`len(data) - 24`).
-- Chunk tags are stored reversed (`gnoS` -> `Song`, `OCuA` -> `AuCO`, `UCuA` -> `AuCU`, `ivnE` -> `Envi`, `qeSM` -> `MSeq`, `karT` -> `Trak`, `qSvE` -> `EvSq`, `lFuA` -> `AuFl`, `gRuA` -> `AuRg`).
-- Never erase the trailing 16-byte instance UUID in `Envi` (`payload[-16:]`) or the UUID trailer (`[-48:]`) in `AuCO` — `AuCO[-48:-32]` binds to `Envi[-16:]` and `AuCO[-32:-16]` routes to `Output 1-2`.
-- Keep `AuCO` length consistent with `flag_words` at `+26` (`201 + 4 * flag_words` bytes), sync the flag words (`+132 + 4 * k`) with surviving `AuCU` keys, set `No Input` (`0xFFFF` at `+94`), stereo width `(215, 0, 2)` at `+78/+86/+123`, and preserve unity fixed-point fader (`90 << 24` at `+116..119`).
-- Place `AuRg` UUID at `tail[86:102]`, `-1` sentinel at `tail[102:106]`, start frame at `head[6]` (`<Q`), frame length at `head[22]` (`<Q`), and keep `0x24` `CEvLaunchAudio` flags clean (`ev[12:16] = 0`, `ev[56:60] = 0`).
-- **No-DAW CI Test Guard**: `Alternatives/000/ProjectData` is only generated when Logic Pro is installed locally; tests inspecting `ProjectData` must guard on `pdata_path.is_file()` and verify `.logicx`/`.fcpxml` outputs in the fallback path.
+- 24-byte header: bytes `16..24` (`<Q`) must equal `len(body)` (`len(data) - 24`).
+- Chunk tags are reversed (`gnoS`->`Song`, `OCuA`->`AuCO`, `UCuA`->`AuCU`, `ivnE`->`Envi`, `qeSM`->`MSeq`, `karT`->`Trak`, `qSvE`->`EvSq`, `lFuA`->`AuFl`, `gRuA`->`AuRg`).
+- Preserve trailing 16-byte instance UUID in `Envi` (`payload[-16:]`) and UUID trailer (`[-48:]`) in `AuCO` (`AuCO[-48:-32]` binds to `Envi[-16:]`; `AuCO[-32:-16]` routes to `Output 1-2`).
+- Keep `AuCO` length equal to `201 + 4 * flag_words` (`+26`), sync flag words (`+132 + 4 * k`) with surviving `AuCU` keys, set `No Input` (`0xFFFF` at `+94`), stereo width `(215, 0, 2)` at `+78/+86/+123`, and unity fader (`90 << 24` at `+116..119`).
+- Set `AuRg` UUID at `tail[86:102]`, `-1` sentinel at `tail[102:106]`, start frame at `head[6]` (`<Q`), frame length at `head[22]` (`<Q`), and zero `0x24` `CEvLaunchAudio` flags (`ev[12:16] = 0`, `ev[56:60] = 0`).
+- **No-DAW CI Guard:** `Alternatives/000/ProjectData` is generated only when Logic Pro is installed; tests inspecting `ProjectData` must guard on `pdata_path.is_file()`.
 
 ### TP-7 CoreMIDI SysEx & MTP Invariants (`stlipseven/mtp.py`)
-Refer to `.agents/skills/tp7-mtp-protocol/SKILL.md` before editing `stlipseven/mtp.py`. Critical rules:
-- TP-7 exits MTP mode as soon as an MTP session closes; perform discovery + storage/header/partial-read/download in **one open `libmtp` session**.
-- Load macOS `CoreMIDI`/`CoreFoundation` directly via `ctypes.CDLL` (never check `os.path.exists` — frameworks live in the dyld shared cache).
-- Open `libmtp` uncached (`LIBMTP_Open_Raw_Device_Uncached`) and walk via `LIBMTP_Get_Children` + `LIBMTP_Get_Filemetadata` so all files (not just object #1) are visible and `LIBMTP_GetPartialObject` / `LIBMTP_Get_File_To_File` have object info.
-- Prefer 1 MiB `LIBMTP_GetPartialObject` chunked reads (`_read_mtp_partial_bytes`) for downloads so `Ctrl-C` stops between transactions and `LIBMTP_Release_Device` sends `CloseSession` cleanly; **never** return non-zero from `LIBMTP_progressfunc_t` (`libmtp` segfaults in `ptp_usb_event` at `0x8` — see `docs/libmtp-cancel-segfault-issue.md`), and use `_ACTIVE_CANCELLED_WORKER` (`os._exit(130)` in `cli.py`) if a fallback `LIBMTP_Get_File_To_File` daemon thread is still blocked in C on interrupt.
+- TP-7 exits MTP mode when an MTP session closes; perform discovery + metadata + chunked download in **one open `libmtp` session**.
+- Load macOS `CoreMIDI`/`CoreFoundation` directly via `ctypes.CDLL` without `os.path.exists` checks (dyld shared cache).
+- Open `libmtp` uncached (`LIBMTP_Open_Raw_Device_Uncached`) and enumerate via `LIBMTP_Get_Children` + `LIBMTP_Get_Filemetadata`.
+- Use 1 MiB `LIBMTP_GetPartialObject` reads (`_read_mtp_partial_bytes`) so `Ctrl-C` stops between transactions and `LIBMTP_Release_Device` sends `CloseSession` cleanly. **Never** return non-zero from `LIBMTP_progressfunc_t` (`libmtp` segfaults in `ptp_usb_event` at `0x8` — see `docs/libmtp-cancel-segfault-issue.md`); use `_ACTIVE_CANCELLED_WORKER` (`os._exit(130)` in `cli.py`) if a fallback `LIBMTP_Get_File_To_File` thread is blocked in C.
 
-### Persistent Configuration & `Path.home()` Defaults (`stlipseven/config.py`)
-- **Home-directory default (never CWD `"."` or `source.parent`)**: `convert`, `backup`, `tp7 pull`, `tp7 backup`, `UIStateSnapshot`, `UIController`, and Field UI output/browse dialogs default to `Path.home()` so Finder-launched `StlipSeven.app` (where `cwd == "/"`) always targets a writable user folder. CLI `restore` retains its next-to-archive default.
-- **Precedence & atomic writes**: `Built-in Defaults < config.json < Explicit CLI Flags` (`--no-config` or `STLIPSEVEN_NO_CONFIG=1` bypasses `config.json`; `STLIPSEVEN_CONFIG` overrides the path and is isolated to `self.tmp_dir / "config.json"` in `TestStlipSeven.setUp`). `save_config()` writes via `NamedTemporaryFile` + `os.replace()`; `load_config()` recovers silently from missing/corrupt JSON or invalid field values.
-- **Session vs. persisted boundary**: Persist shared/UI preferences (`output_dir`, `backup_output_dir`, `daw`, `profile`, `threshold_db`, `backup_format`, `last_browse_dir`, `restore_output_dir`, `theme`, `compact`, `source_mode`, `tp7_extended_view`, `align_grid`, `warp_clips`, `include_silent`, `open_after`, `bkp_include_silent`, `bkp_flat`); **never** persist transient per-session state (`wav_path`, `analysis`, `last_result`, `project_name`, `bpm_override`, `key_override`, `track_names`, `bkp_force`). `_resolve_browse_start_dir` falls back from `current.parent` -> `last_browse_dir` (only if `.is_dir()`) -> `Path.home()`.
+### Persistent Configuration (`stlipseven/config.py`)
+- **Home-directory default (never CWD `"."` or `source.parent`):** `convert`, `backup`, `tp7 pull`, `tp7 backup`, `UIStateSnapshot`, `UIController`, and UI dialogs default to `Path.home()` so Finder-launched `StlipSeven.app` (`cwd == "/"`) targets a writable folder. CLI `restore` retains its next-to-archive default.
+- **Precedence & atomic writes:** `Built-in Defaults < config.json < Explicit CLI Flags` (`--no-config` or `STLIPSEVEN_NO_CONFIG=1` bypasses `config.json`; `STLIPSEVEN_CONFIG` overrides path and is isolated in `TestStlipSeven.setUp`). Save via `NamedTemporaryFile` + `os.replace()`.
+- **Persisted vs. transient:** Persist user preferences (`output_dir`, `backup_output_dir`, `daw`, `profile`, `threshold_db`, `backup_format`, `last_browse_dir`, `restore_output_dir`, `theme`, `compact`, `source_mode`, `tp7_extended_view`, `align_grid`, `warp_clips`, `include_silent`, `open_after`, `bkp_include_silent`, `bkp_flat`); **never** persist session state (`wav_path`, `analysis`, `last_result`, `project_name`, `bpm_override`, `key_override`, `track_names`, `bkp_force`). `_resolve_browse_start_dir` falls back `current.parent` -> `last_browse_dir` (if `.is_dir()`) -> `Path.home()`.
 
 ### Lossless Backup & Restore Invariants (`stlipseven/backup.py`)
-Refer to `.agents/skills/mka-backup-format/SKILL.md` (and `docs/mka-format-spec.md`) before editing `.mka` support in `stlipseven/backup.py`.
-- **Tri-format contract**: Default `.tp7/` bundles store `manifest.json` + base64 pre/post-`data` RIFF slices (`riff_header_b64`, `riff_trailer_b64`) + active stereo stems (`.flac` or `.wav.xz`) for bit-exact WAV reconstruction; `.mka` (default when `mkvmerge`/`mkvextract` are installed; `default_backup_format()`) muxes the same stems (`.flac`, or raw `.wav` PCM) in `pair_index` order plus the unchanged `manifest.json` as an attachment — the manifest is read by a stdlib EBML scan (`_read_mka_attachment`) and stems are mapped by track order via `_unpack_mka_stems`; an all-silent recording falls back to `.tp7/`. `.wv` delegates single-file lossless archiving/decoding to `wavpack -y -q -h -x1` / `wvunpack`.
-- **Safe FLAC bit-depth & codec fallback**: `encode_stem_lossless` verifies `_flac_streaminfo_bit_depth(flac_out) == bit_depth` after `afconvert -f flac -d flac` (since macOS `afconvert` truncates 32-bit PCM to 24-bit), falls back to `flac --best`, and uses `lzma`-compressed `.wav.xz` for 32-bit float, 32-bit PCM without `flac 1.4+`, or environments without codecs.
-- **Direct conversion & incremental safety**: `resolve_backup_path()` accepts `.tp7/` directories, inner `manifest.json` files, `.mka` files, or `.wv` files so `inspect` and `convert` operate directly via `load_analysis_from_tp7_backup` / `extract_stems_from_tp7_backup` without restoring first. Validate existing targets via `check_existing_backup()` (`original_size_bytes` / `_read_wv_original_riff_size` + `include_silent` + stem presence) and write to temp staging paths before atomic rename/replace.
-- **Manifest confinement & streaming `.wav.xz`**: Resolve `manifest.json` `flac_filename` entries strictly inside the `.tp7/` directory via `_resolve_manifest_stem_path()` (rejecting `/`, `\`, and `..`) and sanitize `source_filename` via `sanitize_path_component()` in `restore_backup()`. Stream `.wav.xz` compression/decompression in `1 MB` chunks (`lzma.open` + `shutil.copyfileobj`) rather than buffering entire stems in memory.
+- **Tri-format contract:** `.tp7/` bundles store `manifest.json` + base64 RIFF slices (`riff_header_b64`, `riff_trailer_b64`) + active stems (`.flac` or `.wav.xz`) for bit-exact WAV reconstruction; `.mka` (default when `mkvmerge`/`mkvextract` exist) muxes stems in `pair_index` order + `manifest.json` attachment (read via stdlib EBML `_read_mka_attachment`, unpacked via `_unpack_mka_stems`; all-silent recordings fall back to `.tp7/`); `.wv` uses `wavpack -y -q -h -x1` / `wvunpack`.
+- **Safe FLAC bit-depth & fallback:** `encode_stem_lossless` checks `_flac_streaminfo_bit_depth(flac_out) == bit_depth` after `afconvert` (which truncates 32-bit PCM to 24-bit), falls back to `flac --best`, and uses streaming `1 MB` chunked `lzma` `.wav.xz` for 32-bit float or missing codecs.
+- **Direct conversion & path safety:** `resolve_backup_path()` accepts `.tp7/`, `manifest.json`, `.mka`, or `.wv` for direct `inspect`/`convert`. Validate existing targets via `check_existing_backup()` and write atomically via temp staging paths. Confine `flac_filename` inside `.tp7/` via `_resolve_manifest_stem_path()` (rejecting `/`, `\`, `..`) and sanitize `source_filename` via `sanitize_path_component()`.
 
 ### Field Desktop UI Invariants (`stlipseven/ui/`)
-- **Zero-PyQt6 `theme.py` & safe font loading**: `stlipseven/ui/theme.py` must import cleanly with zero `PyQt6` dependency; `MONO_FONT_STACK` must only reference installed fallback families (`"Menlo"`, `"Monaco"`, `"Consolas"`, `"DejaVu Sans Mono"`). Register bundled `stlipseven/ui/fonts/*.ttf` and macOS `Terminal.app` `SF-Mono-*.otf` via `QFontDatabase.addApplicationFont` in `ensure_field_fonts_loaded()` and filter `FIELD_FONT_CANDIDATES` strictly against `set(QFontDatabase.families())` before building QSS/QFont to avoid Qt's missing-font alias warning/latency.
-- **Widget initialization order & live headless test**: Populate signals/tables (e.g. `_populate_tp7_table()`) only after all dependent controls (`tp7_inspect_btn`, `tp7_pull_convert_btn`) are constructed, and keep `test_ui_live_pyqt6_offscreen_widgets_fonts_and_tp7_table` (`QT_QPA_PLATFORM=offscreen`) passing under `uv run --no-sync`.
-- **Thread & `SIGINT` lifecycle safety**: Never destroy a running `QThread` (`ControllerWorker`) inside `QWidget::~QWidget()` or worker replacement (`QThread: Destroyed while thread '' is still running` -> `abort()`); detach (`setParent(None)`) and hold unfinished workers in `_LINGERING_WORKERS` until `finished`, wire `closeEvent` + `app.aboutToQuit` to `_shutdown_worker()`, and in `run_ui_app()` pair a periodic `QTimer` with a `signal.SIGINT` handler (`_on_sigint`) that cleanly closes/quits and returns `130`.
-- **TP-7 tables & Qt protected-method rule**: Use `_SortableTableItem` for numeric/typed sorting, set `QHeaderView.ResizeMode.Stretch` on `RECORDING` in both normal (`col 1`) and `EXT` (`col 2`) views, style `QHeaderView` and `QTableCornerButton::section` with `background-color: {p.panel}` to avoid black uncovered header bands on macOS, and never call protected C++ methods (`resizeSections()`, `updateGeometries()`) on non-subclassed PyQt6 `QHeaderView` instances.
-- **Window sizing & fullscreen layout sync**: Keep default dimensions spacious (`CONSOLE_WINDOW_SIZE = (1120, 650)`, `1400x650` in `EXT`; `COMPACT_WINDOW_SIZE = (500, 780)`, `740x780` in `EXT`). While `isFullScreen()` or `isMaximized()` (`_is_fullscreen_or_maximized()`), skip `self.resize(...)`, set `setMinimumSize(0, 0)` and `QLayout.SizeConstraint.SetNoConstraint` on `self.layout()` and `_root_layout` (note Qt's `offscreen` virtual `QScreen` is `800x800`), and explicitly invalidate/activate deck layouts (`_activate_body_layouts()`) on mode switches and `WindowStateChange`.
-- **Quiet USB polling & scan/transfer feedback**: Suppress transient `stage`/`progress`/`error` noise during background `tp7_status` polling (`_quiet_status_poll`), queue user commands behind an active `tp7_status` poll via `_queued_command`, and emit granular `on_stage`/`on_progress`/`on_file_progress` updates alongside `usb_led` blink / `MiniTP7ReelWidget` rotation during transfers.
-- **3-way view separation (`CONVERT` | `TP-7 USB` | `BACKUP`) & Backup UX**: Keep `CONVERT` (`local_mode_btn`) and `TP-7 USB` decks uncluttered for DAW conversion while housing batch/local archiving and restoration in `BACKUP` mode (`_backup_deck` + `_restore_deck`, swapped via `_arrange_body_decks()`). Synchronize `_tp7_files` rows, selections, device headers, and notices across `tp7_table` and `bkp_tp7_table`, and use `scan_tp7(switch_mode=False)` when scanning from `BACKUP` so the view stays put. Default `ALIGN GRID` (`align_grid`) to `True` in both `UIStateSnapshot` and `align_grid_btn`; keep `backup_format_btn` colorized via `_sync_backup_format_button()` (`blue` for `FMT: MKA`, `green` for `FMT: FLAC`, `orange` for `FMT: WV`; skipping `MKA` when MKVToolNix is absent); provide `SHOW IN FINDER` (`bkp_reveal_finder_btn` -> `_resolved_backup_reveal_target()`) to reveal the backed-up archive or open `ARCHIVE DIR`; and forward `track_names` on `tp7_backup` just like `backup_local_wav`.
-- **User-facing `README.md` scope**: Keep `README.md` focused on user workflows and optional system installs (`brew install libmtp`, `brew install mkvtoolnix`, `brew install wavpack`); omit internal UI pixel dimensions and internal widget class names (document those in `ARCHITECTURE.md` instead).
-- **AST `_DummyWin`, `run_ui_app` signature & single-`QApplication` test invariants**: Preserve `run_ui_app` parameter names `["wav_path", "theme", "compact", "from_tp7", "profile", "threshold_db", "daw", "output_dir"]`. `test_ui_cli_packaging_completions_and_frontend_ast` compiles and runs `_set_busy`, `_poll_tp7_status_if_idle`, `_dispatch_async`, `_on_worker_finished`, and `_on_worker_event` in an isolated namespace (`ns_win = {"uuid": uuid, "ControllerWorker": _DummyWorker}`) against `_DummyWin` — guard any UI widget/attribute touched inside those 5 methods with `hasattr`/`getattr`, avoid external globals (keep `_save_preferences()` out of those 5 methods and gated on `self._ui_ready`), and never create/destroy a separate `QApplication([])` before `test_ui_live_pyqt6_offscreen_widgets_fonts_and_tp7_table` (GC unregisters `QFontDatabase` fonts while `_LOADED_FONT_CHOICES` stays cached).
-- **macOS `.app` bundle & native menu bar invariants (`stlipseven/macos_app.py`, `stlipseven/ui/__main__.py`)**: Keep `stlipseven/ui/__main__.py` present so `python -m stlipseven.ui` (invoked by `StlipSeven.app`'s Mach-O `dlopen` + `Py_BytesMain` launcher) executes cleanly. Guard `_setup_macos_menubar()` on `qapp.platformName() == "cocoa"` (unless `force=True` in tests) so `QT_QPA_PLATFORM=offscreen` does not render an in-window 21 px menu bar that breaks fullscreen `cw.size() == fs_size` assertions, and mock `QFileOpenEvent` in tests since PyQt6 forbids instantiating it directly.
+- **Zero-PyQt6 `theme.py` & font loading:** `theme.py` must import with zero `PyQt6` dependency; `MONO_FONT_STACK` uses only installed fallback families (`"Menlo"`, `"Monaco"`, `"Consolas"`, `"DejaVu Sans Mono"`). Register bundled `fonts/*.ttf` and macOS `SF-Mono-*.otf` in `ensure_field_fonts_loaded()` and filter `FIELD_FONT_CANDIDATES` against `set(QFontDatabase.families())`.
+- **Init order & thread/SIGINT safety:** Populate signals/tables only after dependent buttons exist. Never destroy a running `QThread` (`ControllerWorker`) inside `QWidget::~QWidget()` or worker replacement — detach (`setParent(None)`) and hold in `_LINGERING_WORKERS` until `finished`, wire `closeEvent` + `app.aboutToQuit` to `_shutdown_worker()`, and pair a periodic `QTimer` with `signal.SIGINT` (`_on_sigint` -> exit `130`).
+- **Tables & sizing:** Use `_SortableTableItem`, `QHeaderView.ResizeMode.Stretch` on `RECORDING` (`col 1` normal, `col 2` EXT), style `QHeaderView` and `QTableCornerButton::section` with `background-color: {p.panel}`, and never call protected C++ methods (`resizeSections()`, `updateGeometries()`) on non-subclassed `QHeaderView`. Skip `self.resize(...)` and use `SetNoConstraint` while `isFullScreen()` or `isMaximized()`, and call `_activate_body_layouts()` on mode switches and `WindowStateChange`.
+- **3-way view separation (`CONVERT` | `TP-7 USB` | `BACKUP`):** Keep `CONVERT` and `TP-7 USB` uncluttered for DAW conversion; house archiving/restoration in `BACKUP` (`_backup_deck` + `_restore_deck`). Sync `_tp7_files` across `tp7_table` and `bkp_tp7_table`, use `scan_tp7(switch_mode=False)` from `BACKUP`, default `align_grid` to `True`, colorize `backup_format_btn` (`blue` MKA, `green` FLAC, `orange` WV; skip MKA without MKVToolNix), provide `SHOW IN FINDER`, and forward `track_names` on `tp7_backup`.
+- **AST `_DummyWin`, `run_ui_app` & single-`QApplication` invariants:** Preserve `run_ui_app` parameters `["wav_path", "theme", "compact", "from_tp7", "profile", "threshold_db", "daw", "output_dir"]`. `test_ui_cli_packaging_completions_and_frontend_ast` executes `_set_busy`, `_poll_tp7_status_if_idle`, `_dispatch_async`, `_on_worker_finished`, and `_on_worker_event` against `_DummyWin` in an isolated namespace — guard all widget/attribute accesses in those 5 methods with `hasattr`/`getattr`, keep `_save_preferences()` out of them (gated on `self._ui_ready`), and never instantiate/destroy a separate `QApplication([])` before `test_ui_live_pyqt6_offscreen_widgets_fonts_and_tp7_table`.
+- **macOS `.app` & menubar (`stlipseven/macos_app.py`, `stlipseven/ui/__main__.py`):** Keep `stlipseven/ui/__main__.py` intact for `python -m stlipseven.ui`. Guard `_setup_macos_menubar()` on `qapp.platformName() == "cocoa"` (unless `force=True`) so `offscreen` fullscreen tests pass, and mock `QFileOpenEvent` in tests.
+- **`FieldButton` & `UIController` contracts:** `FieldButton.set_variant()` accepts only `("default", "orange", "blue", "pill")`; use `set_variant("default")` + `set_active_accent(p.green)` for green buttons. `UIController.dispatch(cmd, on_event=...)` returns dicts keyed by `"event"` (`"result"` / `"error"`), and `_resolve_callable(module, ...)` must point to the defining module (`_backup` for `repack_backup`).

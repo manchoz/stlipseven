@@ -45,6 +45,7 @@ from ..backup import (
     _read_wv_original_riff_size,
     is_mka_supported,
     resolve_backup_path,
+    resolve_repack_source,
 )
 from ..config import StlipSevenConfig, load_config, save_config
 from .controller import UIController
@@ -113,7 +114,7 @@ class _BackupDropPanel(QFrame):
     def _extract_backup_path(urls: Any) -> str | None:
         for url in urls:
             if url.isLocalFile():
-                resolved = resolve_backup_path(url.toLocalFile())
+                resolved = resolve_repack_source(url.toLocalFile())
                 if resolved is not None:
                     return str(resolved[0])
         return None
@@ -250,6 +251,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self._controller.state.open_after = self._open_after
         self._current_wav_path: Path | None = Path(wav_path).expanduser() if wav_path else None
         init_bkp = resolve_backup_path(self._current_wav_path) if self._current_wav_path is not None else None
+        self._repack_format: str = "mka" if is_mka_supported() else "flac"
         self._backup_local_wav_path: Path | None = (
             self._current_wav_path if (self._current_wav_path is not None and init_bkp is None) else None
         )
@@ -790,6 +792,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self.backup_format_btn.setToolTip("Cycle lossless backup format: MKA (Matroska file, needs MKVToolNix), FLAC (.tp7/ bundle) or WV (WavPack archive)")
         self.backup_format_btn.clicked.connect(self.toggle_backup_format)
         self._sync_backup_format_button()
+        self._sync_repack_format_button()
 
         self.bkp_include_silent_btn = FieldButton("INCLUDE SILENT", variant="pill", parent=self._backup_deck, palette=self._palette)
         self.bkp_include_silent_btn.setCheckable(True)
@@ -839,7 +842,7 @@ class StlipSevenFieldWindow(QMainWindow):
         rest_layout.setContentsMargins(8, 8, 8, 8)
         rest_layout.setSpacing(6)
 
-        restore_hdr = QLabel("RESTORE ARCHIVE // .TP7 / .WV -> .WAV", self._restore_deck)
+        restore_hdr = QLabel("RESTORE & REPACK // .MKA / .TP7 / .WV / .WAV", self._restore_deck)
         restore_hdr.setObjectName("FieldSectionLabel")
         rest_layout.addWidget(restore_hdr)
 
@@ -895,6 +898,17 @@ class StlipSevenFieldWindow(QMainWindow):
         restore_act_row.addWidget(self.restore_btn, 1)
         restore_act_row.addWidget(self.open_in_converter_btn, 1)
         rest_layout.addLayout(restore_act_row)
+
+        repack_act_row = QHBoxLayout()
+        repack_act_row.setSpacing(4)
+        self.repack_format_btn = FieldButton("", variant="default", parent=self._restore_deck, palette=self._palette)
+        self.repack_format_btn.clicked.connect(self._cycle_repack_format)
+        self.repack_btn = FieldButton("REPACK ARCHIVE", variant="default", parent=self._restore_deck, palette=self._palette)
+        self.repack_btn.clicked.connect(self.repack_selected_backup)
+        repack_act_row.addWidget(self.repack_format_btn, 0)
+        repack_act_row.addWidget(self.repack_btn, 1)
+        rest_layout.addLayout(repack_act_row)
+        self._sync_repack_format_button()
 
         self._backup_deck.setVisible(False)
         self._restore_deck.setVisible(False)
@@ -1171,6 +1185,8 @@ class StlipSevenFieldWindow(QMainWindow):
             self.restore_output_choose_btn,
             self.restore_btn,
             self.open_in_converter_btn,
+            self.repack_format_btn,
+            self.repack_btn,
             self.profile_btn,
             self.align_grid_btn,
             self.warp_btn,
@@ -1187,6 +1203,7 @@ class StlipSevenFieldWindow(QMainWindow):
             btn.set_palette(self._palette)
         self.theme_toggle_btn.setText("◐ BLACK" if self._palette.name == "white" else "◐ WHITE")
         self._sync_backup_format_button()
+        self._sync_repack_format_button()
         self._style_tp7_notice()
         if self._busy and not self._quiet_status_poll:
             self._update_led_blink_state()
@@ -1295,6 +1312,7 @@ class StlipSevenFieldWindow(QMainWindow):
         current = cycle.index(self._backup_format) if self._backup_format in cycle else -1
         self._backup_format = cycle[(current + 1) % len(cycle)]
         self._sync_backup_format_button()
+        self._sync_repack_format_button()
         self._save_preferences()
 
     def _resolved_backup_reveal_target(self) -> tuple[Path, bool] | None:
@@ -1314,7 +1332,13 @@ class StlipSevenFieldWindow(QMainWindow):
         if hasattr(self, "bkp_reveal_finder_btn"):
             self.bkp_reveal_finder_btn.setEnabled((not self._busy) and (self._resolved_backup_reveal_target() is not None))
         if hasattr(self, "restore_btn"):
-            self.restore_btn.setEnabled((not self._busy) and (self._restore_backup_path is not None))
+            self.restore_btn.setEnabled(
+                (not self._busy) and (self._restore_backup_path is not None) and (resolve_backup_path(self._restore_backup_path) is not None)
+            )
+        if hasattr(self, "repack_btn"):
+            self.repack_btn.setEnabled(
+                (not self._busy) and (self._restore_backup_path is not None) and (resolve_repack_source(self._restore_backup_path) is not None)
+            )
         if hasattr(self, "open_in_converter_btn"):
             has_open = (
                 self._last_restored_wav_path is not None and self._last_restored_wav_path.is_file()
@@ -1514,7 +1538,11 @@ class StlipSevenFieldWindow(QMainWindow):
         if hasattr(self, "tp7_backup_all_btn"):
             self.tp7_backup_all_btn.setEnabled((not self._busy) and bool(self._tp7_files))
         if hasattr(self, "restore_btn"):
-            self.restore_btn.setEnabled((not self._busy) and (getattr(self, "_restore_backup_path", None) is not None))
+            bkp_sel = getattr(self, "_restore_backup_path", None)
+            self.restore_btn.setEnabled((not self._busy) and (bkp_sel is not None) and (resolve_backup_path(bkp_sel) is not None))
+        if hasattr(self, "repack_btn"):
+            bkp_sel = getattr(self, "_restore_backup_path", None)
+            self.repack_btn.setEnabled((not self._busy) and (bkp_sel is not None) and (resolve_repack_source(bkp_sel) is not None))
         if hasattr(self, "bkp_reveal_finder_btn"):
             self.bkp_reveal_finder_btn.setEnabled((not self._busy) and (self._resolved_backup_reveal_target() is not None))
         if hasattr(self, "open_in_converter_btn"):
@@ -1702,6 +1730,19 @@ class StlipSevenFieldWindow(QMainWindow):
             self._sync_backup_buttons()
             self.oled.set_stage(f"RESTORE OK // {out_name}", progress=1.0, accent="green")
             self.reel.set_progress(1.0)
+        elif op == "repack_backup":
+            tgt_raw = str(data.get("target_path") or "")
+            out_name = Path(tgt_raw or "repacked").name
+            if tgt_raw:
+                self._last_backup_path = Path(tgt_raw)
+                self.load_backup_target(tgt_raw)
+            else:
+                if hasattr(self, "_refresh_restore_summary"):
+                    self._refresh_restore_summary()
+                if hasattr(self, "_sync_backup_buttons"):
+                    self._sync_backup_buttons()
+            self.oled.set_stage(f"REPACK OK // {out_name}", progress=1.0, accent="green")
+            self.reel.set_progress(1.0)
         elif op == "tp7_backup":
             self._clear_tp7_notice()
             backed = int(data.get("backed_up") or 0)
@@ -1884,9 +1925,9 @@ class StlipSevenFieldWindow(QMainWindow):
         )
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select .mka/.wv Archive or .tp7 manifest.json",
+            "Select .mka/.wv/.wav or .tp7 manifest.json",
             start_dir,
-            "TP-7 Backups (*.wv *.WV *.mka *.MKA manifest.json);;WavPack (*.wv *.WV);;Matroska (*.mka *.MKA);;All Files (*)",
+            "TP-7 Backups & WAV (*.wv *.WV *.mka *.MKA *.wav *.WAV manifest.json);;WavPack (*.wv *.WV);;Matroska (*.mka *.MKA);;WAV (*.wav *.WAV);;All Files (*)",
         )
         if path:
             self.load_backup_target(path)
@@ -1902,7 +1943,7 @@ class StlipSevenFieldWindow(QMainWindow):
             self._save_preferences()
 
     def load_backup_target(self, target_path: str | Path) -> None:
-        resolved = resolve_backup_path(target_path)
+        resolved = resolve_repack_source(target_path)
         self._restore_backup_path = resolved[0] if resolved is not None else Path(target_path).expanduser()
         self._last_restored_wav_path = None
         if hasattr(self, "restore_path_edit"):
@@ -1920,14 +1961,22 @@ class StlipSevenFieldWindow(QMainWindow):
                 "or use PICK .TP7 DIR / PICK .WV above."
             )
             return
-        resolved = resolve_backup_path(self._restore_backup_path)
+        resolved = resolve_repack_source(self._restore_backup_path)
         if resolved is None:
             self.restore_summary_label.setText(
                 f"INVALID OR UNRECOGNIZED ARCHIVE\n\nPath: {self._restore_backup_path}"
             )
             return
         bkp_path, fmt = resolved
-        if fmt in ("flac", "mka"):
+        if fmt == "wav":
+            wav_bytes = bkp_path.stat().st_size if bkp_path.is_file() else 0
+            lines = [
+                f"SOURCE:  {bkp_path.name}",
+                "FORMAT:  MULTITRACK .WAV",
+                f"SIZE:    {wav_bytes / (1024 * 1024):.1f} MB",
+                "ACTION:  Select TO: MKA/FLAC/WV and click REPACK ARCHIVE.",
+            ]
+        elif fmt in ("flac", "mka"):
             try:
                 manifest = _load_manifest(bkp_path)
             except Exception as exc:  # noqa: BLE001
@@ -1991,6 +2040,47 @@ class StlipSevenFieldWindow(QMainWindow):
                 "track_names": dict(self._track_names),
             },
         )
+
+    def _sync_repack_format_button(self) -> None:
+        if not hasattr(self, "repack_format_btn"):
+            return
+        if self._repack_format == "wv":
+            self.repack_format_btn.setText("TO: WV")
+            self.repack_format_btn.set_variant("orange")
+        elif self._repack_format == "mka":
+            self.repack_format_btn.setText("TO: MKA")
+            self.repack_format_btn.set_variant("blue")
+        elif self._repack_format == "wav":
+            self.repack_format_btn.setText("TO: WAV")
+            self.repack_format_btn.set_variant("default")
+        else:
+            self.repack_format_btn.setText("TO: FLAC")
+            self.repack_format_btn.set_variant("default")
+            self.repack_format_btn.set_active_accent(self._palette.green)
+
+    def _cycle_repack_format(self) -> None:
+        cycle = ["mka", "flac", "wv", "wav"] if is_mka_supported() else ["flac", "wv", "wav"]
+        if self._repack_format not in cycle:
+            self._repack_format = cycle[0]
+        else:
+            self._repack_format = cycle[(cycle.index(self._repack_format) + 1) % len(cycle)]
+        self._sync_repack_format_button()
+
+    def repack_selected_backup(self) -> None:
+        if self._restore_backup_path is None or self._busy:
+            return
+        params: dict[str, Any] = {
+            "source_path": str(self._restore_backup_path),
+            "to_format": self._repack_format,
+            "threshold_db": self._threshold_db,
+            "profile": self._profile,
+            "track_names": dict(self._track_names),
+        }
+        out_raw = self.restore_output_edit.text().strip()
+        if out_raw:
+            out_p = Path(out_raw).expanduser()
+            params["output_dir"] = str(out_p.parent if out_p.suffix.lower() == ".wav" else out_p)
+        self._dispatch_async("repack_backup", params)
 
     def restore_selected_backup(self) -> None:
         if self._restore_backup_path is None or self._busy:

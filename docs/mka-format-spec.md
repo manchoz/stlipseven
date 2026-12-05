@@ -19,7 +19,7 @@ It is a plain, standard Matroska Audio file. Any Matroska tool can open it. No c
 - **Doctype:** `matroska`, as written by `mkvmerge` (v104 tested). Extension `.mka`.
 - **Audio tracks:** one per present pair, no other track types.
   - Codec `A_FLAC` (default). The FLAC stream is 2 channels with the original sample rate and bit depth (16, 24 or 32 bit).
-  - Codec `A_PCM/INT/LIT` or `A_PCM/FLOAT/IEEE` when FLAC cannot be used (32-bit float, or 32-bit PCM when the encoder lacks FLAC 32-bit support). The track holds raw little-endian samples.
+  - Codec `A_PCM/INT/LIT` or `A_PCM/FLOAT/IEEE` when FLAC cannot be used (32-bit float, or 32-bit PCM when the encoder lacks FLAC 32-bit support). The track holds raw little-endian samples. Note: `mkvextract` does not support extracting `A_PCM/FLOAT/IEEE` tracks, so 32-bit float `.tp7/` bundles cannot be repacked to `.mka`.
 - **Track order:** ascending `pair_index`. This is the only normative link between tracks and pairs (section 5).
 - **Track name (`Name` element):** the pair's display name (manifest `name`). It is informational and can be a user-defined label such as "Drums". Never use it to identify a pair.
 - **Attachment:** exactly one attachment named `manifest.json`, media type `application/json`.
@@ -158,7 +158,7 @@ If your tool also writes `.mka` backups:
 
 ## 10. Compatibility
 - The manifest schema equals the legacy `.tp7/` folder format (`manifest.json` + stems named by `flac_filename`). A tool that already reads `.tp7/` folders can support `.mka` by unpacking tracks to a temp folder and reusing that code. This is what StlipSeven does.
-- The legacy format may also contain `.wav.xz` stems. `.mka` never does.
+- The legacy format may also contain `.wav.xz` stems. `.mka` never does; `stlipseven repack` translates `.wav.xz` ↔ raw `.wav` on the fly without re-encoding `.flac` stems.
 - `.wv` (WavPack) backups are a different format with no manifest.
 
 ## 11. Edge cases
@@ -171,6 +171,7 @@ If your tool also writes `.mka` backups:
 | Non-TP-7 WAV in a manifest | Handle any `num_channels` with even pairing; channel indices come from the manifest. |
 | User renames a track in a player | Ignore; mapping is by order. |
 | File re-muxed by another tool that reorders or drops tracks | Out of scope; reject if the count differs. |
+| 32-bit IEEE float `.tp7/` → `.mka` repack | Reject with `BackupError` (`mkvextract` cannot extract `A_PCM/FLOAT/IEEE`). |
 
 ## 12. Conformance tests
 Provide these checks in the new tool. Fixtures can be generated with StlipSeven (`stlipseven demo-wav` then `stlipseven backup demo.wav --format mka --include-silent`).
