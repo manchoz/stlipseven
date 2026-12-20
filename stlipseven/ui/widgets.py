@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 StlipSeven Contributors
-"""Custom PyQt6 Teenage Engineering Field hardware widgets for StlipSeven."""
+"""Custom PyQt6 Field hardware-inspired widgets for StlipSeven."""
 
 from __future__ import annotations
 
@@ -121,7 +121,7 @@ def format_duration_ms(seconds: float) -> str:
 
 
 class FieldButton(QPushButton):
-    """Chamfered Teenage Engineering Field hardware key with variant & theme support."""
+    """Chamfered Field hardware-inspired key with variant & theme support."""
 
     def __init__(
         self,
@@ -766,7 +766,7 @@ def _build_metronome_qicon(color_hex: str, size: int = 12) -> Any:
 
 
 class TX6StereoMeterStrip(QFrame):
-    """TX-6 style stereo pair meter strip supporting vertical Console & horizontal Compact layouts."""
+    """Stereo pair meter strip supporting vertical Console & horizontal Compact layouts."""
 
     name_changed = pyqtSignal(int, str)
     tempo_anchor_clicked = pyqtSignal(int)

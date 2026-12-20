@@ -117,7 +117,7 @@ StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integ
   - **VS Code / Cursor / Antigravity IDE**: Install the **Python** and **Ruff** (`charliermarsh.ruff`) extensions and select `.venv/bin/python` (created by `uv sync`) as the interpreter so in-editor diagnostics match `uv run ruff check .`.
   - **Zed**: Select `.venv/bin/python` as the Python toolchain and install the **Ruff** extension (Zed picks up `[tool.ruff]` from [`pyproject.toml`](pyproject.toml) automatically).
 - **Hardware & DAW Rig (optional, for end-to-end verification)**:
-  - **TP-7**: Connect directly via USB-C (avoid unpowered hubs) and close Teenage Engineering Field Kit or Android File Transfer so nothing else claims the USB MTP interface.
+  - **TP-7**: Connect directly via USB-C (avoid unpowered hubs) and close Field Kit or Android File Transfer so nothing else claims the USB MTP interface.
   - **DAWs**: Ableton Live 11/12 and/or Apple Logic Pro in `/Applications/` to verify template discovery (`DefaultLiveSet.als`, `05 Multi-Track Stereo Production.logicx`) and real DAW loading.
 - **AI Coding Agents & Harnesses (Pi.dev, Codex, Claude Code, etc.)**:
   - [`AGENTS.md`](AGENTS.md) at the repo root and `.agents/skills/` ([`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md), [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md)) are the single source of truth — avoid duplicating instructions into harness-specific files.

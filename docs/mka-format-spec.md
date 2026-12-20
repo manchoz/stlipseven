@@ -3,7 +3,7 @@
 Audience: an implementer building read (and optionally write) support in another tool, with no access to the StlipSeven source. The reference implementation is [`stlipseven/backup.py`](../stlipseven/backup.py) (`_mux_mka`, `_unpack_mka_stems`, `_read_mka_attachment`, `restore_backup`). Where this spec and the reference disagree, treat it as a spec bug and tell the maintainer.
 
 ## 1. Purpose
-A `.mka` file is a lossless, single-file archive of one Teenage Engineering TP-7 multitrack WAV recording (12 channels at 48 kHz = 6 stereo pairs, or 6 channels at 96 kHz = 3 stereo pairs). It keeps only the stereo pairs that contain audio (optionally all of them) and enough metadata to rebuild the original WAV bit-for-bit.
+A `.mka` file is a lossless, single-file archive of one TP-7 multitrack WAV recording (12 channels at 48 kHz = 6 stereo pairs, or 6 channels at 96 kHz = 3 stereo pairs). It keeps only the stereo pairs that contain audio (optionally all of them) and enough metadata to rebuild the original WAV bit-for-bit.
 
 It is a plain, standard Matroska Audio file. Any Matroska tool can open it. No custom EBML elements are used.
 

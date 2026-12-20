@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Lossless multitrack archiving & bit-exact restoration (`stlipseven backup`, `stlipseven tp7 backup`, `stlipseven restore`) supporting `.tp7/` per-pair FLAC bundles (`afconvert` / `flac` / `.wav.xz` fallback) and single-file `.wv` WavPack (`-h -x1`) archives, plus direct `inspect` and `convert` from `.tp7/` and `.wv` archives.
-- Optional `PyQt6` Teenage Engineering Field desktop application (`stlipseven ui` / `stlipseven-ui`, `stlipseven[ui]`) with Field White & Field Black themes, Console & Compact layouts, `CONVERT` / `TP-7 USB` / `BACKUP` views, TX-6 stereo Peak/RMS meters, motorized TP-7 reels, Standard & `EXT` recording tables, and bundled SIL OFL 1.1 `Source Code Pro` + macOS `SF Mono` fonts.
+- Optional `PyQt6` Field desktop application (`stlipseven ui` / `stlipseven-ui`, `stlipseven[ui]`) with Field White & Field Black themes, Console & Compact layouts, `CONVERT` / `TP-7 USB` / `BACKUP` views, stereo Peak/RMS meters, motorized TP-7 reels, Standard & `EXT` recording tables, and bundled SIL OFL 1.1 `Source Code Pro` + macOS `SF Mono` fonts.
 - macOS `StlipSeven.app` bundle generator & installer (`stlipseven install-app`) with compiled Mach-O launcher (`dlopen` + `Py_BytesMain`), `.wav`/`.tp7`/`.wv` Dock drop support, and native macOS menu bar.
 - Persistent stdlib JSON configuration (`stlipseven/config.py`, `stlipseven config show|path|reset`, `--no-config`, `STLIPSEVEN_CONFIG`) shared by CLI and Field UI, with `Path.home()` default output and browse directories.
 

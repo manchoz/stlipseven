@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 StlipSeven Contributors
-"""Teenage Engineering TP-7 USB & MTP (Media Transfer Protocol) integration."""
+"""TP-7 USB & MTP (Media Transfer Protocol) integration."""
 
 from __future__ import annotations
 
@@ -549,7 +549,7 @@ def _raise_no_mtp_device_error() -> None:
             )
         raise TP7MtpError(
             f"Detected {dev.product_name} on USB, but could not open MTP session.\n"
-            "Make sure the TP-7 is turned on, unlocked, and that Teenage Engineering Field Kit, "
+            "Make sure the TP-7 is turned on, unlocked, and that Field Kit, "
             "Android File Transfer, or macOS `ptpcamerad` (`killall -9 ptpcamerad`) is not holding the USB lock."
         )
     raise TP7MtpError(

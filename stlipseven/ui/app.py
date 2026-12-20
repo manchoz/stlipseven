@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 StlipSeven Contributors
-"""PyQt6 Teenage Engineering Field desktop application for StlipSeven."""
+"""PyQt6 Field desktop application for StlipSeven."""
 
 from __future__ import annotations
 
@@ -390,7 +390,7 @@ def _format_size_compact(num_bytes: int) -> str:
 
 
 class StlipSevenFieldWindow(QMainWindow):
-    """Teenage Engineering Field console window (Console 1120x650 & Compact 500x780)."""
+    """Field console window (Console 1120x650 & Compact 500x780)."""
 
     def __init__(
         self,

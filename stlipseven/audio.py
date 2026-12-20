@@ -35,7 +35,7 @@ DEFAULT_TP7_PAIR_NAMES: dict[int, str] = {
     6: "Track 6 (Ch 11-12)",
 }
 
-# Preset naming profiles for Teenage Engineering setups
+# Preset naming profiles
 TP7_PRESET_PROFILES: dict[str, dict[int, str]] = {
     "default": DEFAULT_TP7_PAIR_NAMES,
     "opxy": {

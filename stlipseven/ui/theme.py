@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 StlipSeven Contributors
-"""Teenage Engineering Field design tokens, color palettes, and Qt stylesheet builder.
+"""Field design tokens, color palettes, and Qt stylesheet builder.
 
 This module is intentionally pure Python (zero PyQt6 imports) so tests and
 headless tools can import and validate palettes, meter math, and stylesheets
@@ -136,7 +136,7 @@ def db_to_meter_fraction(db: float | None, floor_db: float = -90.0) -> float:
 
 
 def build_stylesheet(palette: FieldPalette, font_family: str | None = None) -> str:
-    """Generate the Qt stylesheet for a Teenage Engineering Field console surface."""
+    """Generate the Qt stylesheet for a Field console surface."""
     p = palette
     font_stack = build_font_stack(font_family)
     is_dark = p.name == "black"

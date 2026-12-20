@@ -582,9 +582,9 @@ def build_parser() -> argparse.ArgumentParser:
     # 3. `tp7` subcommand (MTP device operations)
     p_tp7 = subparsers.add_parser(
         "tp7",
-        help="Interact directly with a Teenage Engineering TP-7 over USB MTP.",
+        help="Interact directly with a TP-7 recorder over USB MTP.",
         description=(
-            "Interact directly with a Teenage Engineering TP-7 over USB MTP. "
+            "Interact directly with a TP-7 recorder over USB MTP. "
             "To put the TP-7 into MTP mode, hold Stop while turning Power on (Power + Stop)."
         ),
     )
@@ -857,7 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 5. `ui` subcommand
     p_ui = subparsers.add_parser(
         "ui",
-        help="Launch the optional PyQt6 Teenage Engineering Field desktop UI.",
+        help="Launch the optional PyQt6 Field desktop UI.",
         description=(
             "Launch the StlipSeven desktop UI (requires optional PyQt6 dependency: "
             'uv tool install "stlipseven[ui]" or pip install "stlipseven[ui]").'
@@ -1161,7 +1161,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
         else:
             print(f"libmtp available: {'Yes' if libmtp_ok else 'No (run: brew install libmtp)'}")
             if usb_devs:
-                print(f"Connected Teenage Engineering USB device(s) ({len(usb_devs)}):")
+                print(f"Connected TP-7 / TE USB device(s) ({len(usb_devs)}):")
                 for d in usb_devs:
                     sn = f" (S/N: {d.serial_number})" if d.serial_number else ""
                     mode_hint = (
@@ -1187,7 +1187,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
                 elif all("mtp" not in d.product_name.lower() for d in usb_devs):
                     print("    Status: Powered off or in standby (no active MIDI or MTP interface).")
             else:
-                print("No Teenage Engineering USB devices currently detected on USB bus.")
+                print("No compatible TP-7 USB devices currently detected on USB bus.")
                 print("Tip: Connect the TP-7 via USB-C (auto-switches via MIDI, or hold Power + Stop for MTP).")
         return 0
 
@@ -1764,7 +1764,7 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
         ),
     ),
     "ui": (
-        "Teenage Engineering Field Desktop UI",
+        "Field Desktop UI",
         (
             ("Launch the Field White Archive Manager console", "stlipseven ui"),
             ("Open a local recording directly in Field Black theme", "stlipseven ui recording.mka --theme black"),

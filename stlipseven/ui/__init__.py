@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 StlipSeven Contributors
-"""Optional PyQt6 Teenage Engineering Field desktop UI entry points for StlipSeven."""
+"""Optional PyQt6 Field desktop UI entry points for StlipSeven."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def build_ui_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stlipseven-ui",
         description=(
-            "StlipSeven UI: Teenage Engineering Field desktop archive manager for inspecting "
+            "StlipSeven UI: Field desktop archive manager for inspecting "
             "multitrack recordings, repacking .mka/.tp7/.wv/.wav, and extracting roughcut stems."
         ),
     )
