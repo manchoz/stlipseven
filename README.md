@@ -147,6 +147,7 @@ stlipseven tp7 pull 2 -o ./Recordings
 stlipseven tp7 backup -o ./Backups
 stlipseven tp7 backup latest -o ./Backups
 ```
+*(`pull` / **`PULL`** downloads raw multitrack `.wav` files as-is; `backup` / **`BACKUP SELECTED`** / **`BACKUP ALL`** encodes lossless archives in `.mka`, `.tp7/`, or `.wv` — selectable via **`PACK: MKA/TP7/WV`** in the UI or `--format` on the CLI — and skips recordings already backed up.)*
 
 ### 5. DAW Export (Ableton Live & Logic Pro — Legacy)
 ```bash
