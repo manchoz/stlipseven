@@ -1,6 +1,6 @@
 cask "stlipseven" do
   version "0.3.0"
-  sha256 "REPLACE_WITH_ARM64_SHA256"
+  sha256 "ab26a2094fbbe7d6aaee69d0c27f5eafc97f8f26c2f018444d93a0a959617128"
 
   url "https://github.com/manchoz/stlipseven/releases/download/v#{version}/StlipSeven-#{version}-macos-arm64.dmg"
   name "StlipSeven Field"
