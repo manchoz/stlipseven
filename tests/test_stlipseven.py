@@ -2588,9 +2588,7 @@ File ID: 105
                 )
                 self.browse_wav_btn = _DummyToggle()
                 self.scan_tp7_btn = _DummyToggle()
-                self.convert_btn = _DummyToggle()
                 self.tp7_inspect_btn = _DummyToggle()
-                self.tp7_pull_convert_btn = _DummyToggle()
                 self.usb_status_label = types.SimpleNamespace(
                     text=lambda: self._usb_text,
                     setText=lambda t: setattr(self, "_usb_text", t),
@@ -3296,14 +3294,73 @@ File ID: 105
                 mock_front.assert_called_once()
                 mock_load_wav.assert_called_once_with(str(drop_wav))
 
+            drop_wv = self.tmp_dir / "rec.wv"
+            drop_wv.write_bytes(b"wvpk")
             self.assertEqual(
-                app_mod.TP7ReelWidget._extract_wav_path_from_drop([QUrl.fromLocalFile(str(manifest_p))]),
-                str(fake_tp7),
+                app_mod._BackupDropPanel._extract_backup_path([QUrl.fromLocalFile(str(manifest_p))]),
+                str(fake_tp7.resolve()),
             )
             self.assertEqual(
-                app_mod.TP7ReelWidget._extract_wav_path_from_drop([QUrl.fromLocalFile(str(self.tmp_dir / "rec.wv"))]),
-                str(self.tmp_dir / "rec.wv"),
+                app_mod._BackupDropPanel._extract_backup_path([QUrl.fromLocalFile(str(drop_wv))]),
+                str(drop_wv.resolve()),
             )
+
+            # #4: TP-7 backup dispatches into the active Library directory
+            with mock.patch.object(win, "_dispatch_async") as mock_disp:
+                win.backup_selected_tp7()
+                mock_disp.assert_called_once()
+                self.assertEqual(mock_disp.call_args[0][0], "tp7_backup")
+                self.assertEqual(mock_disp.call_args[0][1]["output_dir"], win._resolved_library_dir())
+
+            # #3: batch_repack completion while busy queues scan_library (and preserves failure OLED override)
+            win._source_mode = "library"
+            win._busy = True
+            win._active_operation = "batch_repack"
+            win._queued_command = None
+            win._on_worker_event(
+                {
+                    "event": "result",
+                    "operation": "batch_repack",
+                    "data": {
+                        "to_format": "mka",
+                        "completed_count": 1,
+                        "error_count": 1,
+                        "results": [],
+                        "errors": [{"path": "bad.wav", "error": "boom"}],
+                    },
+                }
+            )
+            self.assertIsNotNone(win._queued_command)
+            assert win._queued_command is not None
+            self.assertEqual(win._queued_command[0], "scan_library")
+            self.assertEqual(win._post_scan_oled_override, ("BATCH REPACK MKA // 1 OK, 1 FAILED", "amber"))
+            win._on_worker_event(
+                {
+                    "event": "result",
+                    "operation": "scan_library",
+                    "data": {"library_dir": win._resolved_library_dir(), "items": [], "cancelled": False},
+                }
+            )
+            self.assertIsNone(win._post_scan_oled_override)
+            self.assertEqual(win.oled._stage_text, "BATCH REPACK MKA // 1 OK, 1 FAILED")
+            win._queued_command = None
+            win._busy = False
+            win._active_operation = None
+
+            # #7: _reveal_target follows latest extraction or newly loaded recording
+            ext_folder = self.tmp_dir / "ext_reveal_dir"
+            ext_folder.mkdir(exist_ok=True)
+            win._on_worker_event(
+                {
+                    "event": "result",
+                    "operation": "extract_stems",
+                    "data": {"output_dir": str(ext_folder), "extracted_stems": []},
+                }
+            )
+            self.assertEqual(win._reveal_target, (ext_folder, False))
+            with mock.patch.object(win, "_dispatch_async"):
+                win.load_wav(drop_wv)
+            self.assertEqual(win._reveal_target, (drop_wv.resolve(), True))
         finally:
             try:
                 if win is not None:
@@ -3384,6 +3441,18 @@ File ID: 105
                 ):
                     w2._browse_wav_file()
                 self.assertEqual(restored_browse_starts, [str(browse_sub)])
+
+                # #5: opening a one-off wav_path does not overwrite saved library_dir
+                w_cli = app_mod.StlipSevenFieldWindow(wav_path=str(browsed_wav))
+                w_cli._usb_poll_timer.stop()
+                try:
+                    self.assertEqual(w_cli._current_wav_path, browsed_wav)
+                    self.assertEqual(w_cli._library_dir, persisted_bkp)
+                    self.assertEqual(w_cli.library_dir_edit.text(), str(persisted_bkp))
+                finally:
+                    w_cli.close()
+                    app.processEvents()
+                self.assertEqual(json.loads(ui_cfg_path.read_text(encoding="utf-8"))["library_dir"], str(persisted_bkp))
 
                 # If last_browse_dir is removed from disk, browsing falls back to Path.home()
                 browsed_wav.unlink()
@@ -4192,6 +4261,113 @@ File ID: 105
         self.assertEqual(batch_ext_ev["event"], "result", batch_ext_ev)
         self.assertEqual(batch_ext_ev["data"]["completed_count"], 1)
         self.assertEqual(batch_ext_ev["data"]["error_count"], 0)
+
+        # 3. In-place stem extraction safety (#1) & stem-folder pruning (#2)
+        from stlipseven.backup import collect_repack_sources
+        from stlipseven.core import extract_stems_with_sidecar
+
+        inplace_lib = self.tmp_dir / "inplace_lib"
+        jam_dir = inplace_lib / "Jam01"
+        jam_dir.mkdir(parents=True)
+        jam_wav = generate_demo_tp7_wav(jam_dir / "Jam01.wav", duration_seconds=0.4, active_pairs=(1, 3))
+        sibling_wav = generate_demo_tp7_wav(jam_dir / "other.wav", duration_seconds=0.2, active_pairs=(1,))
+        inplace_res = extract_stems_with_sidecar(jam_wav, output_dir=inplace_lib, threshold_db=-70.0)
+        self.assertEqual(inplace_res.output_dir, (inplace_lib / "Jam01_stems").resolve())
+        self.assertTrue(jam_wav.is_file())
+        self.assertTrue(sibling_wav.is_file())
+
+        # Re-extracting removes stale stems listed in stems.json while keeping unrelated .wav files
+        unrelated_stem = inplace_res.output_dir / "keep_me.wav"
+        unrelated_stem.write_bytes(b"keep")
+        prior_stems = {p.stem_filename for p in inplace_res.extracted_stems}
+        self.assertEqual(len(prior_stems), 2)
+        reext_res = extract_stems_with_sidecar(
+            jam_wav,
+            output_dir=inplace_lib,
+            threshold_db=-70.0,
+            track_names={1: "RenamedOne"},
+            include_silent=False,
+        )
+        self.assertTrue(unrelated_stem.is_file())
+        self.assertTrue(jam_wav.is_file())
+        new_stems = {p.stem_filename for p in reext_res.extracted_stems}
+        for stale_name in prior_stems - new_stems:
+            self.assertFalse((reext_res.output_dir / stale_name).exists())
+
+        # Folders containing stems.json are pruned by collect_repack_sources & scan_library_folder
+        repack_paths = {p.resolve() for p, _fmt in collect_repack_sources(inplace_lib)}
+        self.assertIn(jam_wav.resolve(), repack_paths)
+        self.assertIn(sibling_wav.resolve(), repack_paths)
+        for stem_file in reext_res.output_dir.glob("*.wav"):
+            self.assertNotIn(stem_file.resolve(), repack_paths)
+        lib_paths = {it.path.resolve() for it in scan_library_folder(inplace_lib)}
+        self.assertEqual(lib_paths, repack_paths)
+
+        # 4. Manifest-backed .tp7/ & WavPack binary header scanning (#10)
+        import struct
+
+        tp7_item = next(it for it in scan_library_folder(lib_dir) if it.format == "flac")
+        self.assertEqual(tp7_item.active_pairs, 2)
+        self.assertEqual(tp7_item.total_pairs, 6)
+        self.assertIsNotNone(tp7_item.bpm)
+        self.assertTrue(bool(tp7_item.key))
+
+        wv_file = lib_dir / "header_only.wv"
+        # 32-byte wvpk header: total_samples=48000 @ offset 12, flags sr_idx=10 (48 kHz) @ offset 24
+        wv_hdr = bytearray(32)
+        wv_hdr[0:4] = b"wvpk"
+        struct.pack_into("<I", wv_hdr, 12, 48000)
+        struct.pack_into("<I", wv_hdr, 24, 10 << 23)
+        wv_file.write_bytes(bytes(wv_hdr))
+        wv_item = next(it for it in scan_library_folder(lib_dir) if it.path.name == "header_only.wv")
+        self.assertEqual(wv_item.format, "wv")
+        self.assertAlmostEqual(wv_item.duration_seconds or 0.0, 1.0, places=4)
+
+        # 5. Single .wv decode during extract_stems_with_sidecar (#8)
+        import shutil
+
+        def _fake_decode(_src_wv: Path, dst_wav: Path) -> None:
+            shutil.copy2(wav, dst_wav)
+
+        with mock.patch("stlipseven.core.decode_wv_to_wav", side_effect=_fake_decode) as mock_dec:
+            wv_ext = extract_stems_with_sidecar(wv_file, output_dir=self.tmp_dir / "wv_stems")
+        self.assertEqual(mock_dec.call_count, 1)
+        wv_sidecar = json.loads(wv_ext.sidecar_path.read_text(encoding="utf-8"))
+        self.assertEqual(wv_sidecar["source"]["format"], "wv")
+
+        # 6. Cooperative batch cancellation (#6)
+        import types
+
+        wav2 = generate_demo_tp7_wav(lib_dir / "session_take_2.wav", duration_seconds=0.3, active_pairs=(1,))
+        repack_calls: list[str] = []
+
+        def _cancelling_repack(**kwargs: object) -> object:
+            repack_calls.append(str(kwargs["source_path"]))
+            ctrl._cancel_event.set()
+            return types.SimpleNamespace(to_dict=lambda: {"source_path": str(kwargs["source_path"])})
+
+        with mock.patch("stlipseven.ui.controller.repack_backup", side_effect=_cancelling_repack):
+            c_repack = ctrl.dispatch(
+                {"operation": "batch_repack", "params": {"paths": [str(wav), str(wav2)], "to_format": "flac"}}
+            )
+        self.assertEqual(c_repack["event"], "result", c_repack)
+        self.assertTrue(c_repack["data"]["cancelled"])
+        self.assertEqual(len(repack_calls), 1)
+
+        extract_calls: list[str] = []
+
+        def _cancelling_extract(**kwargs: object) -> object:
+            extract_calls.append(str(kwargs["source_path"]))
+            ctrl._cancel_event.set()
+            return types.SimpleNamespace(to_dict=lambda: {"source_path": str(kwargs["source_path"])})
+
+        with mock.patch("stlipseven.ui.controller.extract_stems_with_sidecar", side_effect=_cancelling_extract):
+            c_ext = ctrl.dispatch(
+                {"operation": "batch_extract", "params": {"paths": [str(wav), str(wav2)], "output_dir": str(stems_out)}}
+            )
+        self.assertEqual(c_ext["event"], "result", c_ext)
+        self.assertTrue(c_ext["data"]["cancelled"])
+        self.assertEqual(len(extract_calls), 1)
 
 
 if __name__ == "__main__":

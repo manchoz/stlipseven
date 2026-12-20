@@ -465,50 +465,78 @@ def extract_stems_with_sidecar(
     if on_stage:
         on_stage(f"Analyzing {src_path.name}...")
 
-    analysis = analyze_tp7_wav(
-        wav_path=src_path,
-        threshold_db=threshold_db,
-        track_names=track_names,
-        profile=profile,
-        tempo_track=tempo_track,
-        on_progress=(lambda p: on_progress(0.45 * max(0.0, min(1.0, p)))) if on_progress else None,
-    )
-    analysis.source_path = src_path
+    tmp_wv_dir: tempfile.TemporaryDirectory[str] | None = None
+    working_source = src_path
+    try:
+        if source_format == "wv":
+            if on_stage:
+                on_stage(f"Unpacking WavPack archive: {src_path.name}")
+            tmp_wv_dir = tempfile.TemporaryDirectory(prefix="stlipseven_wv_extract_")
+            unpacked_wav = Path(tmp_wv_dir.name) / f"{src_path.stem}.wav"
+            decode_wv_to_wav(src_path, unpacked_wav)
+            working_source = unpacked_wav
 
-    target_pairs = analysis.stereo_pairs if include_silent else analysis.active_pairs
-    if not target_pairs:
-        raise NoActiveAudioTracksError(
-            f"No stereo pairs in '{src_path.name}' exceeded the silence threshold "
-            f"of {threshold_db:.1f} dBFS. Try lowering --threshold-db (e.g. -90) "
-            "or pass --include-silent."
+        analysis = analyze_tp7_wav(
+            wav_path=working_source,
+            threshold_db=threshold_db,
+            track_names=track_names,
+            profile=profile,
+            tempo_track=tempo_track,
+            on_progress=(lambda p: on_progress(0.45 * max(0.0, min(1.0, p)))) if on_progress else None,
         )
 
-    raw_name = (project_name or "").strip() or (
-        src_path.stem if src_path.suffix.lower() in (".wav", ".mka", ".wv", ".tp7") else src_path.name
-    )
-    resolved_name = sanitize_path_component(raw_name, fallback="TP7_Recording")
-    session_dir = Path(output_dir).expanduser().resolve() / resolved_name
-    session_dir.mkdir(parents=True, exist_ok=True)
-    for old_wav in session_dir.iterdir():
-        if old_wav.is_file() and old_wav.suffix.lower() == ".wav":
-            old_wav.unlink(missing_ok=True)
+        target_pairs = analysis.stereo_pairs if include_silent else analysis.active_pairs
+        if not target_pairs:
+            raise NoActiveAudioTracksError(
+                f"No stereo pairs in '{src_path.name}' exceeded the silence threshold "
+                f"of {threshold_db:.1f} dBFS. Try lowering --threshold-db (e.g. -90) "
+                "or pass --include-silent."
+            )
 
-    if on_stage:
-        on_stage(
-            f"Extracting {len(target_pairs)} stereo stem(s) "
-            f"(out of {len(analysis.stereo_pairs)} total pairs)"
+        raw_name = (project_name or "").strip() or (
+            src_path.stem if src_path.suffix.lower() in (".wav", ".mka", ".wv", ".tp7") else src_path.name
         )
+        resolved_name = sanitize_path_component(raw_name, fallback="TP7_Recording")
+        out_root = Path(output_dir).expanduser().resolve()
+        session_dir = out_root / resolved_name
+        if session_dir == src_path.parent:
+            session_dir = out_root / f"{resolved_name}_stems"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        sidecar_path = session_dir / "stems.json"
+        if sidecar_path.is_file():
+            try:
+                prev_meta = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                prev_tracks = prev_meta.get("tracks") if isinstance(prev_meta, dict) else None
+            except (OSError, ValueError):
+                prev_tracks = None
+            if isinstance(prev_tracks, list):
+                for entry in prev_tracks:
+                    fname = entry.get("filename") if isinstance(entry, dict) else None
+                    if isinstance(fname, str) and fname == Path(fname).name and fname.lower().endswith(".wav"):
+                        cand = (session_dir / fname).resolve()
+                        if cand != src_path and cand.parent == session_dir and cand.is_file():
+                            cand.unlink(missing_ok=True)
 
-    extracted = extract_active_stereo_pairs(
-        analysis=analysis,
-        stems_dir=session_dir,
-        include_silent=include_silent,
-        on_progress=(
-            (lambda p: on_progress(0.45 + 0.50 * max(0.0, min(1.0, p))))
-            if on_progress
-            else None
-        ),
-    )
+        if on_stage:
+            on_stage(
+                f"Extracting {len(target_pairs)} stereo stem(s) "
+                f"(out of {len(analysis.stereo_pairs)} total pairs)"
+            )
+
+        extracted = extract_active_stereo_pairs(
+            analysis=analysis,
+            stems_dir=session_dir,
+            include_silent=include_silent,
+            on_progress=(
+                (lambda p: on_progress(0.45 + 0.50 * max(0.0, min(1.0, p))))
+                if on_progress
+                else None
+            ),
+        )
+        analysis.source_path = src_path
+    finally:
+        if tmp_wv_dir is not None:
+            tmp_wv_dir.cleanup()
 
     resolved_bpm = float(bpm) if bpm is not None and bpm > 0 else analysis.estimated_bpm
     if key and key.strip().lower() not in ("auto", "none"):

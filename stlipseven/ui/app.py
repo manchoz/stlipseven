@@ -61,7 +61,6 @@ from .widgets import (
     FieldButton,
     MiniTP7ReelWidget,
     OLEDStatusWidget,
-    TP7ReelWidget,  # noqa: F401
     TX6StereoMeterStrip,
     _mono_font,
     ensure_field_fonts_loaded,
@@ -455,14 +454,14 @@ class StlipSevenFieldWindow(QMainWindow):
         self._controller.state.library_dir = str(self._library_dir)
         self._controller.state.stems_output_dir = str(self._stems_output_dir)
         self._current_wav_path: Path | None = Path(wav_path).expanduser() if wav_path else None
-        if self._current_wav_path is not None and self._current_wav_path.parent.is_dir():
-            self._library_dir = self._current_wav_path.parent
         self._repack_format: str = "mka" if is_mka_supported() else "flac"
         self._delete_source: bool = False
         self._library_items: list[dict[str, Any]] = []
-        self._last_extract_dir: Path | None = None
+        self._reveal_target: tuple[Path, bool] | None = (
+            (self._current_wav_path, True) if self._current_wav_path is not None else None
+        )
+        self._post_scan_oled_override: tuple[str, str] | None = None
         self._last_sidecar_path: Path | None = None
-        self._last_backup_path: Path | None = None
         self._last_daw_result: dict[str, Any] | None = None
         self._legacy_dialog: _LegacyDawExportDialog | None = None
         self._tempo_track: int | None = None
@@ -1072,7 +1071,6 @@ class StlipSevenFieldWindow(QMainWindow):
             self._params_grid.setColumnStretch(1, 1)
 
         self.oled.set_compact(compact)
-        self.reel.set_compact(True)
         for strip in self.meter_strips:
             strip.set_compact(compact)
 
@@ -1317,20 +1315,16 @@ class StlipSevenFieldWindow(QMainWindow):
 
     def _sync_repack_format_buttons(self) -> None:
         if self._repack_format == "wv":
-            lbl, batch_lbl, variant, green_fill = "TO: WV", "REPACK TO: WV", "orange", False
+            batch_lbl, variant, green_fill = "REPACK TO: WV", "orange", False
         elif self._repack_format == "mka":
-            lbl, batch_lbl, variant, green_fill = "TO: MKA", "REPACK TO: MKA", "blue", False
+            batch_lbl, variant, green_fill = "REPACK TO: MKA", "blue", False
         elif self._repack_format == "wav":
-            lbl, batch_lbl, variant, green_fill = "TO: WAV", "REPACK TO: WAV", "default", False
+            batch_lbl, variant, green_fill = "REPACK TO: WAV", "default", False
         else:
-            lbl, batch_lbl, variant, green_fill = "TO: TP7", "REPACK TO: TP7", "default", True
-        for btn, text in (
-            (getattr(self, "repack_format_btn", None), lbl),
-            (getattr(self, "batch_repack_fmt_btn", None), batch_lbl),
-        ):
-            if btn is None:
-                continue
-            btn.setText(text)
+            batch_lbl, variant, green_fill = "REPACK TO: TP7", "default", True
+        btn = getattr(self, "batch_repack_fmt_btn", None)
+        if btn is not None:
+            btn.setText(batch_lbl)
             btn.set_active_accent(None)
             btn.set_variant(variant)
             if green_fill:
@@ -1536,12 +1530,8 @@ class StlipSevenFieldWindow(QMainWindow):
                 self.library_scan_btn.set_variant("orange" if is_lib_scan else "blue")
         self.scan_tp7_btn.setEnabled((not self._busy) or (self._active_operation == "tp7_status"))
         has_cur = self._current_wav_path is not None
-        if hasattr(self, "convert_btn"):
-            self.convert_btn.setEnabled((not self._busy) and has_cur)
         if hasattr(self, "extract_btn"):
             self.extract_btn.setEnabled((not self._busy) and has_cur)
-        if hasattr(self, "repack_btn"):
-            self.repack_btn.setEnabled((not self._busy) and has_cur and (resolve_repack_source(self._current_wav_path) is not None))
         has_lib_sel = bool(self._selected_library_paths()) if hasattr(self, "_selected_library_paths") else False
         if hasattr(self, "batch_repack_btn"):
             self.batch_repack_btn.setEnabled((not self._busy) and has_lib_sel)
@@ -1551,8 +1541,6 @@ class StlipSevenFieldWindow(QMainWindow):
             self.library_reveal_btn.setEnabled((not self._busy) and has_lib_sel)
         has_tp7_sel = self._selected_tp7_file_id() is not None
         self.tp7_inspect_btn.setEnabled((not self._busy) and has_tp7_sel)
-        if hasattr(self, "tp7_pull_convert_btn"):
-            self.tp7_pull_convert_btn.setEnabled((not self._busy) and (has_tp7_sel or bool(self._tp7_files)))
         if hasattr(self, "tp7_pull_btn"):
             self.tp7_pull_btn.setEnabled((not self._busy) and has_tp7_sel)
         if hasattr(self, "tp7_backup_btn"):
@@ -1611,8 +1599,6 @@ class StlipSevenFieldWindow(QMainWindow):
                     self.oled.set_indeterminate(False)
                 if hasattr(self.scan_tp7_btn, "setText"):
                     self.scan_tp7_btn.setText("SCAN TP-7")
-                if hasattr(self, "bkp_scan_tp7_btn") and hasattr(self.bkp_scan_tp7_btn, "setText"):
-                    self.bkp_scan_tp7_btn.setText("SCAN TP-7")
             self._dispatch_async(queued[0], queued[1])
             return
         self._set_busy(False)
@@ -1620,8 +1606,6 @@ class StlipSevenFieldWindow(QMainWindow):
             self.oled.set_indeterminate(False)
         if hasattr(self.scan_tp7_btn, "setText"):
             self.scan_tp7_btn.setText("SCAN TP-7")
-        if hasattr(self, "bkp_scan_tp7_btn") and hasattr(self.bkp_scan_tp7_btn, "setText"):
-            self.bkp_scan_tp7_btn.setText("SCAN TP-7")
 
     def _on_worker_event(self, payload: dict[str, Any]) -> None:
         kind = payload.get("event")
@@ -1643,8 +1627,6 @@ class StlipSevenFieldWindow(QMainWindow):
             self.reel.set_progress(overall)
             if hasattr(self, "tp7_mini_reel"):
                 self.tp7_mini_reel.set_progress(overall)
-            if hasattr(self, "bkp_mini_reel"):
-                self.bkp_mini_reel.set_progress(overall)
             if payload.get("bytes_done") is not None and hasattr(self, "_format_progress_stage_with_bytes"):
                 stage_text = self._format_progress_stage_with_bytes(payload)
                 if stage_text:
@@ -1660,8 +1642,6 @@ class StlipSevenFieldWindow(QMainWindow):
             if is_standby:
                 self.usb_status_label.setText("TP-7 OFF / STANDBY")
                 self.tp7_device_label.setText("TP-7 // POWERED OFF")
-                if hasattr(self, "bkp_device_label"):
-                    self.bkp_device_label.setText("TP-7 // POWERED OFF")
                 self._refresh_usb_led_color()
                 self._show_tp7_notice(banner_text, kind="amber")
             elif op.startswith("tp7"):
@@ -1684,15 +1664,20 @@ class StlipSevenFieldWindow(QMainWindow):
             if self._source_mode == "library":
                 self._populate_library_table()
             cancelled = bool(data.get("cancelled"))
-            self.oled.set_stage(
-                (
-                    f"LIBRARY SCAN STOPPED // {len(self._library_items)} ITEM(S)"
-                    if cancelled
-                    else f"LIBRARY // {len(self._library_items)} ITEM(S)"
-                ),
-                progress=1.0 if self._library_items else 0.0,
-                accent="amber" if cancelled else "green",
-            )
+            override = getattr(self, "_post_scan_oled_override", None)
+            self._post_scan_oled_override = None
+            if override is not None and not cancelled:
+                self.oled.set_stage(override[0], progress=1.0, accent=override[1])
+            else:
+                self.oled.set_stage(
+                    (
+                        f"LIBRARY SCAN STOPPED // {len(self._library_items)} ITEM(S)"
+                        if cancelled
+                        else f"LIBRARY // {len(self._library_items)} ITEM(S)"
+                    ),
+                    progress=1.0 if self._library_items else 0.0,
+                    accent="amber" if cancelled else "green",
+                )
             if hasattr(self, "library_scan_btn"):
                 self.library_scan_btn.setText("RESCAN" if self._library_items else "SCAN")
                 self.library_scan_btn.set_variant("blue")
@@ -1701,7 +1686,7 @@ class StlipSevenFieldWindow(QMainWindow):
             out_dir = data.get("output_dir")
             sidecar = data.get("sidecar_path")
             if out_dir:
-                self._last_extract_dir = Path(str(out_dir))
+                self._reveal_target = (Path(str(out_dir)), False)
             if sidecar:
                 self._last_sidecar_path = Path(str(sidecar))
             stems = data.get("extracted_stems") or []
@@ -1717,8 +1702,39 @@ class StlipSevenFieldWindow(QMainWindow):
             err = int(data.get("error_count") or 0)
             fmt = str(data.get("to_format") or "").upper()
             accent = "green" if err == 0 else "amber"
-            self.oled.set_stage(f"BATCH REPACK {fmt} // {ok} OK, {err} FAILED", progress=1.0, accent=accent)
-            self.scan_library()
+            stage_msg = f"BATCH REPACK {fmt} // {ok} OK, {err} FAILED"
+            self.oled.set_stage(stage_msg, progress=1.0, accent=accent)
+            batch_results = data.get("results") or []
+            if isinstance(batch_results, list):
+                cur_resolved = self._current_wav_path.resolve() if self._current_wav_path is not None else None
+                for entry in batch_results:
+                    if not isinstance(entry, dict):
+                        continue
+                    tgt_raw = str(entry.get("target_path") or "")
+                    if tgt_raw:
+                        self._reveal_target = (Path(tgt_raw), True)
+                    src_raw = str(entry.get("source_path") or "")
+                    if (
+                        cur_resolved is not None
+                        and src_raw
+                        and Path(src_raw).resolve() == cur_resolved
+                        and (bool(entry.get("deleted_source")) or not cur_resolved.exists())
+                    ):
+                        if tgt_raw and Path(tgt_raw).exists():
+                            self._current_wav_path = Path(tgt_raw)
+                            self.wav_path_edit.setText(self._current_wav_path.name)
+                            self.wav_path_edit.setToolTip(tgt_raw)
+                            self.wav_path_edit.setCursorPosition(0)
+                        else:
+                            self._current_wav_path = None
+                            self.wav_path_edit.clear()
+                            self.wav_path_edit.setToolTip("")
+                        cur_resolved = None
+            self._update_post_export_buttons()
+            if self._source_mode == "library":
+                if err > 0:
+                    self._post_scan_oled_override = (stage_msg, accent)
+                self._queued_command = ("scan_library", {"library_dir": self._resolved_library_dir()})
         elif op == "batch_extract":
             ok = int(data.get("completed_count") or 0)
             err = int(data.get("error_count") or 0)
@@ -1726,7 +1742,7 @@ class StlipSevenFieldWindow(QMainWindow):
             self.oled.set_stage(f"BATCH EXTRACT // {ok} OK, {err} FAILED", progress=1.0, accent=accent)
             out_dir = data.get("output_dir")
             if out_dir:
-                self._last_extract_dir = Path(str(out_dir))
+                self._reveal_target = (Path(str(out_dir)), False)
             self._update_post_export_buttons()
         elif op in ("inspect_wav", "reapply_analysis"):
             analysis = data.get("analysis") if isinstance(data.get("analysis"), dict) else data
@@ -1786,19 +1802,22 @@ class StlipSevenFieldWindow(QMainWindow):
             self.oled.set_stage(f"{prefix} // {bkp_name}", progress=1.0, accent="green")
             self.reel.set_progress(1.0)
             if bkp_raw:
-                self._last_backup_path = Path(bkp_raw)
+                self._reveal_target = (Path(bkp_raw), True)
+            self._update_post_export_buttons()
         elif op == "repack_backup":
             tgt_raw = str(data.get("target_path") or "")
             out_name = Path(tgt_raw or "repacked").name
             if tgt_raw:
-                self._last_backup_path = Path(tgt_raw)
+                self._reveal_target = (Path(tgt_raw), True)
                 self._current_wav_path = Path(tgt_raw)
-                self.wav_path_edit.setText(tgt_raw)
+                self.wav_path_edit.setText(self._current_wav_path.name)
+                self.wav_path_edit.setToolTip(tgt_raw)
+                self.wav_path_edit.setCursorPosition(0)
             self.oled.set_stage(f"REPACK OK // {out_name}", progress=1.0, accent="green")
             self.reel.set_progress(1.0)
             self._update_post_export_buttons()
             if self._source_mode == "library":
-                self.scan_library()
+                self._queued_command = ("scan_library", {"library_dir": self._resolved_library_dir()})
         elif op == "tp7_backup":
             self._clear_tp7_notice()
             backed = int(data.get("backed_up") or 0)
@@ -1808,13 +1827,14 @@ class StlipSevenFieldWindow(QMainWindow):
             if isinstance(backups, list) and backups:
                 chosen = next((b for b in backups if isinstance(b, dict) and not b.get("skipped")), backups[0])
                 if isinstance(chosen, dict) and chosen.get("backup_path"):
-                    self._last_backup_path = Path(str(chosen["backup_path"]))
+                    self._reveal_target = (Path(str(chosen["backup_path"])), True)
             self.oled.set_stage(
                 f"TP-7 BACKUP // {backed} BACKED UP, {skipped} SKIPPED (-{pct:.1f}%)",
                 progress=1.0,
                 accent="green",
             )
             self.reel.set_progress(1.0)
+            self._update_post_export_buttons()
 
     # ------------------------------------------------------------------
     # Analysis & Result Rendering
@@ -1855,9 +1875,6 @@ class StlipSevenFieldWindow(QMainWindow):
             self.wav_path_edit.setText(self._current_wav_path.name)
             self.wav_path_edit.setToolTip(src)
             self.wav_path_edit.setCursorPosition(0)
-            self.reel.set_label(self._current_wav_path.name)
-        self.reel.set_duration(float(analysis.get("duration_seconds") or 0.0))
-        self.reel.set_cues(analysis.get("cue_markers") or [])
         self.reel.set_progress(progress)
 
         tempo_idx = analysis.get("tempo_pair_index")
@@ -1883,12 +1900,6 @@ class StlipSevenFieldWindow(QMainWindow):
             self._backfill_library_item_from_analysis(self._current_wav_path, analysis)
         if hasattr(self, "extract_btn"):
             self.extract_btn.setEnabled(not self._busy and self._current_wav_path is not None)
-        if hasattr(self, "repack_btn"):
-            self.repack_btn.setEnabled(
-                not self._busy
-                and self._current_wav_path is not None
-                and resolve_repack_source(self._current_wav_path) is not None
-            )
 
     def _browse_wav_file(self) -> None:
         if self._busy:
@@ -1911,10 +1922,11 @@ class StlipSevenFieldWindow(QMainWindow):
         resolved = resolve_backup_path(wav_path)
         path_obj = resolved[0] if resolved is not None else Path(wav_path).expanduser()
         self._current_wav_path = path_obj
+        self._reveal_target = (path_obj, True)
         self.wav_path_edit.setText(path_obj.name)
         self.wav_path_edit.setToolTip(str(path_obj))
         self.wav_path_edit.setCursorPosition(0)
-        self.reel.set_label(path_obj.name)
+        self._update_post_export_buttons()
         self._dispatch_async(
             "inspect_wav",
             {
@@ -2205,22 +2217,6 @@ class StlipSevenFieldWindow(QMainWindow):
             },
         )
 
-    def repack_current_item(self) -> None:
-        if self._current_wav_path is None or self._busy:
-            return
-        self._dispatch_async(
-            "repack_backup",
-            {
-                "source_path": str(self._current_wav_path),
-                "to_format": self._repack_format,
-                "delete_source": bool(self.delete_source_btn.isChecked()),
-                "include_silent": bool(self.include_silent_btn.isChecked()),
-                "threshold_db": self._threshold_db,
-                "profile": self._profile,
-                "track_names": dict(self._track_names),
-            },
-        )
-
     def open_legacy_daw_dialog(self) -> None:
         if self._legacy_dialog is None:
             self._legacy_dialog = _LegacyDawExportDialog(self)
@@ -2265,8 +2261,6 @@ class StlipSevenFieldWindow(QMainWindow):
         if self._busy and self._active_operation != "tp7_status":
             return
         self.scan_tp7_btn.setText("SCANNING...")
-        if hasattr(self, "bkp_scan_tp7_btn"):
-            self.bkp_scan_tp7_btn.setText("SCANNING...")
         self._set_tp7_device_text("TP-7 // SCANNING RECORDINGS...")
         self.oled.set_stage("CONNECTING TO TP-7 & SCANNING RECORDINGS...", progress=0.0, accent="blue")
         self.oled.set_indeterminate(True)
@@ -2368,7 +2362,7 @@ class StlipSevenFieldWindow(QMainWindow):
             "tp7_pull",
             {
                 "selector": str(fid),
-                "output_dir": str(self._library_dir),
+                "output_dir": self._resolved_library_dir(),
             },
         )
 
@@ -2377,12 +2371,13 @@ class StlipSevenFieldWindow(QMainWindow):
             return
         fids = self._selected_tp7_file_ids()
         selector = ",".join(str(fid) for fid in fids) if fids else "latest"
+        bkp_fmt = self._repack_format if self._repack_format in ("mka", "flac", "wv") else self._backup_format
         self._dispatch_async(
             "tp7_backup",
             {
                 "selector": selector,
-                "output_dir": str(self._backup_output_dir),
-                "backup_format": self._backup_format,
+                "output_dir": self._resolved_library_dir(),
+                "backup_format": bkp_fmt,
                 "threshold_db": self._threshold_db,
                 "include_silent": bool(self.include_silent_btn.isChecked()),
                 "preserve_subfolders": True,
@@ -2395,12 +2390,13 @@ class StlipSevenFieldWindow(QMainWindow):
     def backup_all_tp7(self) -> None:
         if self._busy:
             return
+        bkp_fmt = self._repack_format if self._repack_format in ("mka", "flac", "wv") else self._backup_format
         self._dispatch_async(
             "tp7_backup",
             {
                 "selector": "all",
-                "output_dir": str(self._backup_output_dir),
-                "backup_format": self._backup_format,
+                "output_dir": self._resolved_library_dir(),
+                "backup_format": bkp_fmt,
                 "threshold_db": self._threshold_db,
                 "include_silent": bool(self.include_silent_btn.isChecked()),
                 "preserve_subfolders": True,
@@ -2414,8 +2410,6 @@ class StlipSevenFieldWindow(QMainWindow):
 
     def _set_tp7_device_text(self, text: str) -> None:
         self.tp7_device_label.setText(text)
-        if hasattr(self, "bkp_device_label"):
-            self.bkp_device_label.setText(text)
 
     def _style_tp7_notice(self) -> None:
         p = self._palette
@@ -2755,7 +2749,6 @@ class StlipSevenFieldWindow(QMainWindow):
     def _apply_tp7_inspect(self, data: dict[str, Any]) -> None:
         f_info = data.get("file") or {}
         h_info = data.get("header") or {}
-        cues = data.get("cue_markers") or []
         peak_info = data.get("peak") or {}
         pairs = peak_info.get("pairs") or []
 
@@ -2778,8 +2771,6 @@ class StlipSevenFieldWindow(QMainWindow):
             progress=1.0,
             accent="blue",
         )
-        self.reel.set_duration(float(h_info.get("duration_seconds") or 0.0))
-        self.reel.set_cues(cues)
 
         if pairs:
             for idx, strip in enumerate(self.meter_strips):
@@ -2813,8 +2804,7 @@ class StlipSevenFieldWindow(QMainWindow):
 
     def _update_post_export_buttons(self) -> None:
         has_reveal = bool(
-            (self._last_extract_dir is not None and self._last_extract_dir.exists())
-            or (self._last_backup_path is not None and self._last_backup_path.exists())
+            (self._reveal_target is not None and self._reveal_target[0].exists())
             or (self._current_wav_path is not None and self._current_wav_path.exists())
         )
         if hasattr(self, "reveal_finder_btn"):
@@ -2851,12 +2841,13 @@ class StlipSevenFieldWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
 
     def _reveal_in_finder(self) -> None:
-        for cand, is_file in (
-            (self._last_extract_dir, False),
-            (self._last_backup_path, True),
-            (self._current_wav_path, True),
-        ):
-            if cand is not None and cand.exists():
+        candidates: list[tuple[Path, bool]] = []
+        if self._reveal_target is not None:
+            candidates.append(self._reveal_target)
+        if self._current_wav_path is not None:
+            candidates.append((self._current_wav_path, True))
+        for cand, is_file in candidates:
+            if cand.exists():
                 self._reveal_path_in_finder(cand, reveal_item=is_file)
                 return
 

@@ -805,6 +805,8 @@ class UIController:
         errors: list[dict[str, str]] = []
         total = len(raw_paths)
         for idx, raw_p in enumerate(raw_paths, start=1):
+            if self._cancel_event.is_set():
+                break
             src = Path(str(raw_p)).expanduser().resolve()
             emit(
                 UIStageEvent(
@@ -838,11 +840,16 @@ class UIController:
                 ).to_dict()
             )
 
+        cancelled = self._cancel_event.is_set()
         emit(
             UIStageEvent(
                 operation="batch_repack",
                 stage="done",
-                message=f"Batch repack complete: {len(results)} ok, {len(errors)} failed",
+                message=(
+                    f"Batch repack cancelled: {len(results)} ok, {len(errors)} failed"
+                    if cancelled
+                    else f"Batch repack complete: {len(results)} ok, {len(errors)} failed"
+                ),
                 request_id=req_id,
             ).to_dict()
         )
@@ -852,6 +859,7 @@ class UIController:
             "errors": errors,
             "completed_count": len(results),
             "error_count": len(errors),
+            "cancelled": cancelled,
         }
 
     def _handle_batch_extract(
@@ -884,6 +892,8 @@ class UIController:
         errors: list[dict[str, str]] = []
         total = len(raw_paths)
         for idx, raw_p in enumerate(raw_paths, start=1):
+            if self._cancel_event.is_set():
+                break
             src = Path(str(raw_p)).expanduser().resolve()
             emit(
                 UIStageEvent(
@@ -914,11 +924,16 @@ class UIController:
                 ).to_dict()
             )
 
+        cancelled = self._cancel_event.is_set()
         emit(
             UIStageEvent(
                 operation="batch_extract",
                 stage="done",
-                message=f"Batch extract complete: {len(results)} ok, {len(errors)} failed",
+                message=(
+                    f"Batch extract cancelled: {len(results)} ok, {len(errors)} failed"
+                    if cancelled
+                    else f"Batch extract complete: {len(results)} ok, {len(errors)} failed"
+                ),
                 request_id=req_id,
             ).to_dict()
         )
@@ -928,6 +943,7 @@ class UIController:
             "errors": errors,
             "completed_count": len(results),
             "error_count": len(errors),
+            "cancelled": cancelled,
         }
 
     def _handle_inspect_wav(

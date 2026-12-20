@@ -1956,6 +1956,8 @@ def collect_repack_sources(
                 continue
             if low.endswith(skip_bundle_suffixes):
                 continue
+            if ((root_p / d) / "stems.json").is_file():
+                continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
