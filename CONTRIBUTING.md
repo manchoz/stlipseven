@@ -23,6 +23,10 @@ For user documentation, see [`README.md`](README.md). For architecture and inner
   ```zsh
   brew install wavpack
   ```
+- **flac** *(optional, used for 32-bit PCM `.tp7/` fallback and bundled by `packaging/build_macos.py`)*:
+  ```zsh
+  brew install flac
+  ```
 - **ripgrep (`rg`)** *(optional, fast `.gitignore`-aware code search for humans and agents)*:
   ```zsh
   brew install ripgrep
@@ -39,6 +43,8 @@ git clone <repo-url> && cd StlipSeven
 
 # Create .venv/ and install dev dependencies + PyQt6 UI extra (recommended so offscreen UI tests run)
 uv sync --extra ui
+# Add standalone macOS packaging tools (PyInstaller) when building StlipSeven.app / .dmg:
+# uv sync --extra ui --group packaging
 # Or CLI/dev-only without PyQt6:
 # uv sync
 
@@ -120,8 +126,8 @@ StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integ
   - **TP-7**: Connect directly via USB-C (avoid unpowered hubs) and close Field Kit or Android File Transfer so nothing else claims the USB MTP interface.
   - **DAWs**: Ableton Live 11/12 and/or Apple Logic Pro in `/Applications/` to verify template discovery (`DefaultLiveSet.als`, `05 Multi-Track Stereo Production.logicx`) and real DAW loading.
 - **AI Coding Agents & Harnesses (Pi.dev, Codex, Claude Code, etc.)**:
-  - [`AGENTS.md`](AGENTS.md) at the repo root and `.agents/skills/` ([`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md), [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md)) are the single source of truth — avoid duplicating instructions into harness-specific files.
-  - **Recommended harness workflow (e.g. Pi.dev)**: Start in the repo root so [`AGENTS.md`](AGENTS.md) is loaded, have the agent read the relevant `.agents/skills/*/SKILL.md` before editing `logic.py` or `mtp.py`, sync `uv sync --extra ui` once, write scratch `.wav`/DAW outputs to `/tmp` (never commit them), and verify every change with `uv run --no-sync ruff check .` and `uv run --no-sync python3 -m unittest discover -s tests -v`.
+  - [`AGENTS.md`](AGENTS.md) at the repo root and `.agents/skills/` ([`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md), [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md), [`mka-backup-format`](.agents/skills/mka-backup-format/SKILL.md), [`macos-native-packaging`](.agents/skills/macos-native-packaging/SKILL.md)) are the single source of truth — avoid duplicating instructions into harness-specific files.
+  - **Recommended harness workflow (e.g. Pi.dev)**: Start in the repo root so [`AGENTS.md`](AGENTS.md) is loaded, have the agent read the relevant `.agents/skills/*/SKILL.md` before editing `logic.py`, `mtp.py`, `backup.py`, or `packaging/`, sync `uv sync --extra ui` once, write scratch `.wav`/DAW outputs to `/tmp` (never commit them), and verify every change with `uv run --no-sync ruff check .` and `uv run --no-sync python3 -m unittest discover -s tests -v`.
   - **Context & token efficiency**: Scope each agent session to one milestone (use `/compact` or a new session after committing), use `rg -n` (or `ast-grep` / IDE LSP go-to-references for structural Python queries) before reading large modules ([`stlipseven/audio.py`](stlipseven/audio.py), [`stlipseven/mtp.py`](stlipseven/mtp.py)), and run targeted `unittest` cases while iterating before running the full suite.
 
 ## Hardware & DAW Smoke-Test Checklist
@@ -137,17 +143,42 @@ stlipseven tp7 backup latest -o /tmp/tp7_smoke_backups
 ```
 Open the generated `.als` in Ableton Live and `.logicx` in Apple Logic Pro to confirm track names, colors, BPM, key, and Bar 1 Beat 1 alignment.
 
-## Release Checklist (PyPI)
+## Building the Standalone macOS App & DMG
 
-1. Bump `__version__` in `stlipseven/__init__.py` (read dynamically by `pyproject.toml`) and update [`CHANGELOG.md`](CHANGELOG.md).
+Unlike `stlipseven install-app` (which wraps your local Python environment for dev use), `packaging/build_macos.py` builds a self-contained `StlipSeven.app` bundling Python, `PyQt6`, `libmtp`, `mkvmerge`/`mkvextract`, `wavpack`/`wvunpack`, and `flac`, then packages a compressed `.dmg`:
+
+```zsh
+brew install libmtp mkvtoolnix wavpack flac
+uv sync --extra ui --group packaging
+
+# Build app, relocate dylibs, ad-hoc sign, run stripped-PATH smoke tests, and create DMG
+PYINSTALLER_CONFIG_DIR=/tmp/pyinstaller_cache uv run --no-sync python3 packaging/build_macos.py
+# Useful flags: --skip-dmg, --skip-sign, --skip-smoke-tests, --arch arm64|x86_64
+```
+
+Verify zero external dylib leaks and signature integrity:
+```zsh
+otool -L dist/StlipSeven.app/Contents/Resources/bin/* dist/StlipSeven.app/Contents/Frameworks/libmtp*.dylib
+codesign --verify --deep --strict dist/StlipSeven.app
+```
+
+## Release Checklist (macOS DMG, Homebrew Cask & PyPI)
+
+1. Bump `__version__` in `stlipseven/__init__.py` (read dynamically by `pyproject.toml`) and update `version` in [`Casks/stlipseven.rb`](Casks/stlipseven.rb) and [`CHANGELOG.md`](CHANGELOG.md).
 2. Verify lint and tests:
    ```zsh
    uv run --no-sync ruff check .
    uv run --no-sync python3 -m unittest discover -s tests -v
    ```
-3. Tag, build, and publish:
+3. Tag and push to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) (builds `arm64` and `x86_64` DMGs and uploads them + `.sha256` files to GitHub Releases):
    ```zsh
    git tag -a "v$(python3 -c 'import stlipseven; print(stlipseven.__version__)')" -m "Release v..."
+   git push origin main --tags
+   ```
+   *(Optional Developer ID signing/notarization uses GitHub secrets `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID`.)*
+4. Update `sha256` (`arm:` and `intel:`) in [`Casks/stlipseven.rb`](Casks/stlipseven.rb) with the published checksums from the release job.
+5. Optional PyPI publish:
+   ```zsh
    rm -rf dist/
    uv build
    uv publish

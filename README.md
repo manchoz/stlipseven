@@ -47,7 +47,7 @@ brew tap manchoz/stlipseven https://github.com/manchoz/stlipseven
 brew install --cask stlipseven
 ```
 
-The standalone app bundles Python, PyQt6, `libmtp`, `mkvmerge`/`mkvextract`, `wavpack`/`wvunpack`, and `flac` inside `StlipSeven.app`, and shares one runtime for both the GUI and the `stlipseven` CLI (also installable from the app menu via **Install 'stlipseven' Command Line Tool…**).
+The standalone app bundles Python, PyQt6, `libmtp`, `mkvmerge`/`mkvextract`, `wavpack`/`wvunpack`, and `flac` inside `StlipSeven.app`, and shares one runtime for both the GUI and the `stlipseven` CLI (also installable from the app menu via **Install 'stlipseven' Command Line Tool…**). On macOS it stays alive when the window is closed (`Cmd+Q` to quit), prevents idle sleep during TP-7 transfers and batch repacks, sends native completion notifications, and includes **Check for Updates…** in the app menu.
 
 > **Note:** Until Developer ID notarization is enabled, first-time DMG launches may require right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/StlipSeven.app`).
 
@@ -62,23 +62,23 @@ uv tool install -e ".[ui]"
 # or: pipx install -e ".[ui]"
 ```
 
-### Optional: TP-7 USB MTP Support (macOS)
+### Optional: TP-7 USB MTP Support (macOS, source/`uv` installs)
 ```bash
 brew install libmtp
 ```
-*(Only needed when using `stlipseven tp7 ...` or `--from-tp7`.)*
+*(Already bundled in the `.dmg`/Cask. Only needed for source/`uv` installs when using `stlipseven tp7 ...` or `--from-tp7`.)*
 
-### Optional: Matroska Single-File Backups (`.mka`, default when installed)
+### Optional: Matroska Single-File Backups (`.mka`, default when installed; source/`uv` installs)
 ```bash
 brew install mkvtoolnix
 ```
-*(Provides `mkvmerge` and `mkvextract`. When installed, `stlipseven backup` writes one `<name>.mka` file per recording—FLAC tracks plus `manifest.json`—which syncs cleanly through iCloud Drive. Without it the default falls back to `.tp7/` FLAC folder bundles. See [`docs/mka-format-spec.md`](docs/mka-format-spec.md) for the container specification.)*
+*(Already bundled in the `.dmg`/Cask. Provides `mkvmerge` and `mkvextract`. When installed, `stlipseven backup` writes one `<name>.mka` file per recording—FLAC tracks plus `manifest.json`—which syncs cleanly through iCloud Drive. Without it the default falls back to `.tp7/` FLAC folder bundles. See [`docs/mka-format-spec.md`](docs/mka-format-spec.md) for the container specification.)*
 
-### Optional: WavPack Lossless Archive Support (`.wv`)
+### Optional: WavPack Lossless Archive Support (`.wv`, source/`uv` installs)
 ```bash
 brew install wavpack
 ```
-*(Provides `wavpack` and `wvunpack` for `.wv` archives (`--format wv`). Zero-dependency `.tp7/` FLAC bundles work out of the box on macOS via built-in `afconvert`.)*
+*(Already bundled in the `.dmg`/Cask. Provides `wavpack` and `wvunpack` for `.wv` archives (`--format wv`). Zero-dependency `.tp7/` FLAC bundles work out of the box on macOS via built-in `afconvert`.)*
 
 ---
 

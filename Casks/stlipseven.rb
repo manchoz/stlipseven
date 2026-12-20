@@ -16,7 +16,7 @@ cask "stlipseven" do
   binary "#{appdir}/StlipSeven.app/Contents/MacOS/stlipseven-cli", target: "stlipseven"
 
   zap trash: [
-    "~/.config/stlipseven",
+    "~/Library/Application Support/StlipSeven",
     "~/Library/Preferences/com.stlipseven.field.plist",
   ]
 end

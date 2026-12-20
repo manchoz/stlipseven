@@ -1,0 +1,39 @@
+---
+name: macos-native-packaging
+description: Build, dylib-relocation, signing, DMG, Homebrew Cask, and GitHub Actions invariants for StlipSeven's standalone PyInstaller macOS app (`packaging/`, `stlipseven/launcher.py`, `stlipseven/runtime.py`, `.github/workflows/release.yml`).
+---
+
+# StlipSeven Standalone macOS Packaging (`packaging/`)
+
+Read this before modifying `packaging/build_macos.py`, `packaging/stlipseven.spec`, `packaging/entitlements.plist`, `stlipseven/launcher.py`, `stlipseven/runtime.py`, `Casks/stlipseven.rb`, or `.github/workflows/release.yml`.
+
+## 1. Two App Build Paths (Do Not Confuse)
+- **Local dev install (`stlipseven install-app`, `stlipseven/macos_app.py`)**: Lightweight `.app` with a Mach-O launcher invoking the local Python environment. Requires Python + `PyQt6` on the host.
+- **Standalone public release (`packaging/build_macos.py`)**: Self-contained PyInstaller `--onedir` `.app` bundling Python, `PyQt6`, `libmtp.dylib`, `mkvmerge`, `mkvextract`, `wavpack`, `wvunpack`, and `flac`, packaged into a compressed `.dmg`. Build deps live in `[dependency-groups] packaging` (runtime `pyproject.toml` `dependencies = []` stays empty).
+
+## 2. Launcher & Case-Insensitive Filesystem Invariants
+- **APFS/NTFS case collision**: `StlipSeven` (GUI) and `stlipseven` (CLI) cannot coexist in `Contents/MacOS/`. Bundle the CLI shim as `Contents/MacOS/stlipseven-cli` (POSIX symlink-resolving script exporting `STLIPSEVEN_CLI_MODE=1`) and expose it as `stlipseven` via `install_cli_symlink()` and Homebrew Cask `binary ..., target: "stlipseven"`.
+- **Case-sensitive dispatch & env pop**: `should_dispatch_cli()` matches `("stlipseven", "stlipseven-cli", "stlipseven-cli.exe")` case-sensitively. `launcher.main()` pops `STLIPSEVEN_CLI_MODE` immediately on read so `stlipseven ui` launches the GUI instead of recursing.
+- **Absolute imports only in `stlipseven/launcher.py`**: PyInstaller executes entry-point scripts top-level with no parent package; relative imports (`from .cli import main`) crash inside the frozen bundle with `ImportError`. Always use `from stlipseven.cli import main` / `from stlipseven.ui import main`.
+- **Strip LaunchServices `-psn_*` args** before handing args to `argparse` or UI code.
+
+## 3. Build, Relocation & Signing Pipeline
+```bash
+uv sync --extra ui --group packaging
+PYINSTALLER_CONFIG_DIR=/tmp/pyinstaller_cache uv run --no-sync python3 packaging/build_macos.py
+```
+- **PyInstaller sandbox cache**: Set `PYINSTALLER_CONFIG_DIR=/tmp/pyinstaller_cache` when `~/Library/Application Support/pyinstaller` is not writable.
+- **DMG creation (`hdiutil create`)**: Fails inside restricted sandboxes with `Device not configured`. Keep build/relocation/smoke steps sandboxed and run only DMG creation outside the sandbox if needed.
+- **Dylib relocation & zero-leak check**: Relocate every non-system dylib via `otool -L` / `install_name_tool` into `Contents/Frameworks/` and assert zero `/opt/homebrew`, `/usr/local`, or `/opt/local` references remain on `Contents/Resources/bin/*` and `Contents/Frameworks/libmtp*.dylib`.
+- **Signing**: Sign bottom-up (nested dylibs/binaries/frameworks before `.app`). Ad-hoc (`-`) is default; Developer ID signing uses `packaging/entitlements.plist` (`allow-unsigned-executable-memory`, `disable-library-validation`, `device.usb`) plus optional `notarytool` + `stapler`.
+- **Stripped-`PATH` smoke tests**: Always verify the built bundle with `PATH=/usr/bin:/bin` (`--version`, `demo-wav`, `.mka` & `.wv` round-trips, offscreen GUI launch).
+
+## 4. Verification Checklist
+- `otool -L dist/StlipSeven.app/Contents/Resources/bin/* dist/StlipSeven.app/Contents/Frameworks/libmtp*.dylib` shows zero Homebrew/MacPorts paths.
+- `codesign --verify --deep --strict dist/StlipSeven.app` exits `0`.
+- `dist/StlipSeven-<version>-macos-<arch>.dmg.sha256` matches the built DMG.
+
+## 5. GitHub Actions Gotcha (`.github/workflows/release.yml`)
+- Step-level `env:` is not populated when evaluating that same step's `if:` expression. Guard optional Developer ID secrets inside the shell step (`if [ -z "$APPLE_CERTIFICATE_BASE64" ]; then ...`).
+- Required secrets for notarized builds: `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`.
+- After a `v*` tag release finishes, replace `REPLACE_WITH_ARM64_SHA256` and `REPLACE_WITH_X86_64_SHA256` in `Casks/stlipseven.rb` with the published `.sha256` values.
