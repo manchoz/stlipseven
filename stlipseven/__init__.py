@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 StlipSeven Contributors
-"""StlipSeven: TP-7 12-Track WAV to Ableton Live & Apple Logic Pro Project Generator."""
+"""StlipSeven: Field-recorder multitrack archive manager and roughcut stem extractor."""
 
 __version__ = "0.1.0"
 
@@ -17,13 +17,17 @@ from .core import (
     create_projects_from_tp7,
     create_projects_from_wav,
     extract_active_stereo_pairs,
+    extract_stems_with_sidecar,
     restore_backup,
+    scan_library_folder,
 )
 from .models import (
     BackupFormat,
     BackupResult,
     BwfMetadata,
     CueMarker,
+    ExtractResult,
+    LibraryItem,
     ProjectConfig,
     ProjectResult,
     RepackFormat,
@@ -42,6 +46,8 @@ __all__ = [
     "BackupResult",
     "BwfMetadata",
     "CueMarker",
+    "ExtractResult",
+    "LibraryItem",
     "ProjectConfig",
     "ProjectResult",
     "RepackFormat",
@@ -58,7 +64,9 @@ __all__ = [
     "create_projects_from_tp7",
     "create_projects_from_wav",
     "extract_active_stereo_pairs",
+    "extract_stems_with_sidecar",
     "repack_backup",
     "resolve_repack_source",
     "restore_backup",
+    "scan_library_folder",
 ]

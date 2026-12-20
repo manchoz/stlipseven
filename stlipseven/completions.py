@@ -61,6 +61,24 @@ def _collect_parser_spec(
         for action in subparser._actions:
             if action.option_strings:
                 opts.append(_action_to_option_spec(action))
+            elif isinstance(action, argparse._SubParsersAction):
+                choices = tuple(action.choices.keys())
+                pos.append(
+                    _PositionalSpec(
+                        dest=action.dest,
+                        choices=choices,
+                        help_text=_clean_help(action.help) or "subcommand",
+                        is_wav=False,
+                    )
+                )
+                seen_flags = {o.flags for o in opts}
+                for nested in action.choices.values():
+                    for nested_act in nested._actions:
+                        if nested_act.option_strings:
+                            spec = _action_to_option_spec(nested_act)
+                            if spec.flags not in seen_flags:
+                                opts.append(spec)
+                                seen_flags.add(spec.flags)
             else:
                 choices = tuple(str(c) for c in action.choices) if action.choices else ()
                 pos.append(

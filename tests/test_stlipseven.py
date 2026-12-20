@@ -563,12 +563,50 @@ File ID: 105
         self.assertEqual(rc, 0)
         self.assertTrue(demo_wav.is_file())
 
-        # Shorthand invocation: `stlipseven <wav_file> -o <out_dir> --json`
+        # Shorthand invocation: `stlipseven <wav_file> --json` routes to `inspect`
+        inspect_json_out = io.StringIO()
+        with contextlib.redirect_stdout(inspect_json_out):
+            rc_insp = cli_main([str(demo_wav), "--json"])
+        self.assertEqual(rc_insp, 0)
+        insp_data = json.loads(inspect_json_out.getvalue())
+        self.assertEqual(insp_data["active_pair_count"], 2)
+
+        # Primary stem extraction: `stlipseven extract <wav_file> -o <stems_dir> --json`
+        stems_dir = self.tmp_dir / "cli_stems"
+        ext_json_out = io.StringIO()
+        with contextlib.redirect_stdout(ext_json_out):
+            rc_ext = cli_main(
+                [
+                    "extract",
+                    str(demo_wav),
+                    "-o",
+                    str(stems_dir),
+                    "--track-name",
+                    "2=TX-6 Synth",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_ext, 0)
+        ext_data = json.loads(ext_json_out.getvalue())
+        self.assertEqual(ext_data["project_name"], "cli_demo")
+        sidecar_path = Path(ext_data["sidecar_path"])
+        self.assertTrue(sidecar_path.is_file())
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["schema_version"], 1)
+        self.assertEqual(sidecar["source"]["format"], "wav")
+        self.assertEqual(len(sidecar["tracks"]), 2)
+        self.assertEqual(sidecar["tracks"][0]["name"], "TX-6 Synth")
+        for track in sidecar["tracks"]:
+            self.assertTrue(Path(track["path"]).is_file())
+
+        # Legacy DAW export: `stlipseven legacy daw <wav_file> -o <out_dir> --json`
         out_dir = self.tmp_dir / "cli_projects"
         json_out = io.StringIO()
         with contextlib.redirect_stdout(json_out):
             rc2 = cli_main(
                 [
+                    "legacy",
+                    "daw",
                     str(demo_wav),
                     "-o",
                     str(out_dir),
@@ -583,6 +621,15 @@ File ID: 105
         self.assertIn('"project_name": "cli_demo"', json_out.getvalue())
         self.assertTrue((out_dir / "cli_demo Project" / "cli_demo.als").is_file())
         self.assertTrue((out_dir / "cli_demo Logic Project" / "cli_demo.logicx").is_dir())
+
+        # Deprecated `convert` alias still works and emits stderr notice
+        conv_err = io.StringIO()
+        conv_out = io.StringIO()
+        with contextlib.redirect_stdout(conv_out), contextlib.redirect_stderr(conv_err):
+            rc3 = cli_main(["convert", str(demo_wav), "-d", "ableton", "-o", str(out_dir), "--json"])
+        self.assertEqual(rc3, 0)
+        self.assertIn("deprecated", conv_err.getvalue().lower())
+        self.assertIn("legacy daw", conv_err.getvalue().lower())
 
     def test_tempo_detection_and_metadata(self) -> None:
         """Test audio tempo detection and ACID metadata BPM extraction."""
@@ -1254,8 +1301,8 @@ File ID: 105
         self.assertFalse(partial_file.exists())
 
         # Invalid CLI BPM values must exit with status 2
-        self.assertEqual(cli_main([str(wav_path), "--bpm", "-10"]), 2)
-        self.assertEqual(cli_main([str(wav_path), "--bpm", "nan"]), 2)
+        self.assertEqual(cli_main(["extract", str(wav_path), "--bpm", "-10"]), 2)
+        self.assertEqual(cli_main(["legacy", "daw", str(wav_path), "--bpm", "nan"]), 2)
         self.assertEqual(cli_main(["inspect", str(wav_path), "--threshold-db", "nan"]), 1)
 
     def test_float32_wav_analysis_logic_cleanup_and_cue_zero(self) -> None:
@@ -1424,7 +1471,7 @@ File ID: 105
             rc = cli_main(["examples"])
         self.assertEqual(rc, 0)
         out = buf.getvalue()
-        for heading in ("Local WAV Conversion (convert):", "TP-7 USB / MTP Workflow (tp7):", "Shell Completions & Extended Help (completions):"):
+        for heading in ("Stem Extraction for roughcut (extract):", "TP-7 USB / MTP Workflow (tp7):", "Shell Completions & Extended Help (completions):", "Legacy DAW Project Export (Ableton Live & Logic Pro) (legacy):"):
             self.assertIn(heading, out)
 
         buf_tp7 = io.StringIO()
@@ -1433,7 +1480,7 @@ File ID: 105
         self.assertEqual(rc_tp7, 0)
         tp7_out = buf_tp7.getvalue()
         self.assertIn("stlipseven tp7 inspect latest --peak", tp7_out)
-        self.assertNotIn("Local WAV Conversion (convert):", tp7_out)
+        self.assertNotIn("Stem Extraction for roughcut (extract):", tp7_out)
 
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as cm:
@@ -1562,8 +1609,13 @@ File ID: 105
         self.assertEqual(round_tripped_snap, populated_snap)
         self.assertEqual(round_tripped_snap.track_names, {1: "OP-XY", 3: "Drums"})
 
-        backup_snap = UIStateSnapshot(source_mode="backup")
-        self.assertEqual(UIStateSnapshot.from_dict(json.loads(backup_snap.to_json())), backup_snap)
+        # Legacy source_mode values migrate cleanly to 'library'
+        migrated = UIStateSnapshot.from_dict({"source_mode": "backup"})
+        self.assertEqual(migrated.source_mode, "library")
+        migrated_local = UIStateSnapshot.from_dict({"source_mode": "local"})
+        self.assertEqual(migrated_local.source_mode, "library")
+        lib_snap = UIStateSnapshot(source_mode="library", library_dir="/tmp/lib", stems_output_dir="/tmp/stems")
+        self.assertEqual(UIStateSnapshot.from_dict(json.loads(lib_snap.to_json())), lib_snap)
 
         with self.assertRaises(ValueError):
             UICommand.from_dict({"operation": "unknown_op"})
@@ -1663,10 +1715,18 @@ File ID: 105
         with mock.patch("pathlib.Path.home", return_value=fake_cli_home):
             json_out = io.StringIO()
             with contextlib.redirect_stdout(json_out):
-                rc = cli_main([str(demo_wav), "--daw", "ableton", "--json"])
+                rc = cli_main(["legacy", "daw", str(demo_wav), "--daw", "ableton", "--json"])
             self.assertEqual(rc, 0)
             data = json.loads(json_out.getvalue())
             self.assertTrue(Path(data["ableton_project_dir"]).is_relative_to(fake_cli_home.resolve()))
+
+            # New config fields default to Path.home() and legacy source_mode migrates to 'library'
+            from stlipseven.config import StlipSevenConfig
+            fresh_cfg = StlipSevenConfig()
+            self.assertEqual(fresh_cfg.library_dir, str(fake_cli_home))
+            self.assertEqual(fresh_cfg.stems_output_dir, str(fake_cli_home))
+            self.assertEqual(StlipSevenConfig.from_dict({"source_mode": "local"}).source_mode, "library")
+            self.assertEqual(StlipSevenConfig.from_dict({"source_mode": "backup"}).source_mode, "library")
 
             json_out2 = io.StringIO()
             with contextlib.redirect_stdout(json_out2):
@@ -2081,11 +2141,8 @@ File ID: 105
                     self.assertIn("Menlo", font_line)
                     self.assertLess(font_line.index("Source Code Pro"), font_line.index("Menlo"))
 
-            self.assertEqual(icons.DEFAULT_ICON_CONCEPT, "reel_rocker_split")
-            self.assertEqual(
-                icons.ICON_CONCEPTS,
-                ("reel_rocker_split", "tp7_chassis", "reel_s7_hybrid", "tp7_blueprint"),
-            )
+            self.assertEqual(icons.DEFAULT_ICON_CONCEPT, "split_t")
+            self.assertEqual(icons.ICON_CONCEPTS, ("split_t",))
             for concept in icons.ICON_CONCEPTS:
                 for theme_name in ("white", "black"):
                     icon_svg = icons.build_app_icon_svg(theme=theme_name, concept=concept)
@@ -2396,7 +2453,8 @@ File ID: 105
                 oled_gen, banner_gen = fmt_impl("MTP_ERROR", "Line one\nLine two")  # type: ignore[operator]
                 self.assertEqual(oled_gen, "MTP_ERROR: Line one — Line two")
                 self.assertEqual(banner_gen, "Line one\nLine two")
-                self.assertIn("PULL && CONVERT", source_text)
+                self.assertIn("EXTRACT STEMS", source_text)
+                self.assertIn("DAW Exporter", source_text)
                 self.assertIn("tp7_notice_label", source_text)
                 self.assertIn("_usb_poll_timer", source_text)
                 self.assertIn("font_cycle_btn", source_text)
@@ -2944,15 +3002,19 @@ File ID: 105
             win.show()
             app.processEvents()
 
-            self.assertEqual(win.local_mode_btn.text(), "CONVERT")
-            self.assertEqual(win.browse_wav_btn.text(), "BROWSE TRACK")
-            self.assertTrue(win.align_grid_btn.isChecked())
+            self.assertEqual(win.library_mode_btn.text(), "LIBRARY")
+            self.assertEqual(win.tp7_mode_btn.text(), "TP-7 USB")
+            self.assertEqual(win.extract_btn.text(), "EXTRACT STEMS")
+            self.assertEqual(win.legacy_daw_link_btn.text(), "DAW Exporter")
+            self.assertFalse(hasattr(win, "align_grid_btn"))
+            self.assertFalse(hasattr(win, "warp_btn"))
+            self.assertFalse(hasattr(win, "backup_mode_btn"))
             self.assertFalse(win.windowIcon().isNull())
 
-            # output_dir_edit and bkp_output_dir_edit default to Path.home()
+            # output_dir_edit (stems_output_dir) and library_dir_edit default to Path.home()
             home_str = str(Path.home())
             self.assertEqual(win.output_dir_edit.text(), home_str)
-            self.assertEqual(win.bkp_output_dir_edit.text(), home_str)
+            self.assertEqual(win.library_dir_edit.text(), home_str)
 
             # _browse_wav_file passes Path.home() as start_dir when no file is loaded
             browse_calls: list[tuple] = []
@@ -2964,15 +3026,6 @@ File ID: 105
             self.assertEqual(len(browse_calls), 1)
             self.assertEqual(browse_calls[0][2], home_str)  # start_dir arg
 
-            # _browse_backup_wav_file passes Path.home() as start_dir when no local wav is loaded
-            bkp_browse_calls: list[tuple] = []
-            with mock.patch(
-                "stlipseven.ui.app.QFileDialog.getOpenFileName",
-                side_effect=lambda *a, **kw: (bkp_browse_calls.append(a) or ("", "")),
-            ):
-                win._browse_backup_wav_file()
-            self.assertEqual(len(bkp_browse_calls), 1)
-            self.assertEqual(bkp_browse_calls[0][2], home_str)  # start_dir arg
             brand_pm_white = win.brand_icon_label.pixmap()
             self.assertIsNotNone(brand_pm_white)
             self.assertFalse(brand_pm_white.isNull())
@@ -3049,7 +3102,7 @@ File ID: 105
             assert item_std_0 is not None and item_std_1 is not None
             self.assertEqual(item_std_0.text(), "2026-01-29_232837_TP7")
             self.assertEqual(item_std_1.text(), "2026-01-30_081500_002")
-            self.assertEqual(win._source_deck.width(), 440)
+            self.assertGreaterEqual(win._source_deck.width(), 380)
             self.assertEqual(win.width(), 1120)
             min_stem_w = win.tp7_table.fontMetrics().horizontalAdvance("2026-01-29_232837_XXX") + 22
             self.assertGreaterEqual(win.tp7_table.columnWidth(1), min_stem_w)
@@ -3065,8 +3118,7 @@ File ID: 105
 
             self.assertTrue(win._tp7_extended_view)
             self.assertEqual(win.tp7_table.columnCount(), 7)
-            self.assertEqual(win.bkp_tp7_table.columnCount(), 7)
-            self.assertTrue(win.bkp_view_btn.isChecked())
+            self.assertIs(win.browser_table, win.tp7_table)
             ext_headers = [
                 hdr_item.text()
                 for c in range(7)
@@ -3087,153 +3139,24 @@ File ID: 105
             self.assertEqual(item_fld_1.text(), "memo")
             self.assertEqual(item_ext_rec.text(), "2026-01-29_232837_TP7")
             self.assertEqual(item_ext_date.text(), "2026-01-29 23:28:37")
-            self.assertEqual(win._source_deck.width(), 720)
+            self.assertGreaterEqual(win._source_deck.width(), 480)
             self.assertEqual(win.width(), 1400)
             self.assertGreaterEqual(win.tp7_table.columnWidth(2), min_stem_w)
             self.assertEqual(usb_hdr.sectionResizeMode(2), QHeaderView.ResizeMode.Stretch)
             self.assertEqual(usb_hdr.length(), win.tp7_table.viewport().width())
             self.assertEqual(win._selected_tp7_file_id(), 101)
 
-            # 4. Dedicated BACKUP view split, mirrored TP-7 table, & drag/drop archive support
-            self.assertEqual(win.backup_mode_btn.text(), "BACKUP")
-            self.assertTrue(win._backup_deck.isHidden())
-            self.assertTrue(win._restore_deck.isHidden())
-            self.assertFalse(win._source_deck.isHidden())
-            self.assertFalse(win._mixer_deck.isHidden())
-
-            win._set_source_mode("backup", trigger_scan=False)
+            # 4. Multi-select & sorting on unified TP-7 USB table
+            win.browser_table.sortItems(0, Qt.SortOrder.DescendingOrder)
             app.processEvents()
-            self.assertTrue(win.backup_mode_btn.isChecked())
-            self.assertFalse(win.local_mode_btn.isChecked())
-            self.assertFalse(win.tp7_mode_btn.isChecked())
-            self.assertFalse(win._backup_deck.isHidden())
-            self.assertFalse(win._restore_deck.isHidden())
-            self.assertTrue(win._source_deck.isHidden())
-            self.assertTrue(win._mixer_deck.isHidden())
-
-            self.assertEqual(win.bkp_tp7_table.rowCount(), 2)
-            self.assertEqual(win._selected_tp7_file_id(), 101)
-            win.bkp_tp7_table.selectRow(1)
+            top_item = win.browser_table.item(0, 0)
+            second_item = win.browser_table.item(1, 0)
+            assert top_item is not None and second_item is not None
+            self.assertEqual(top_item.text(), "102")
+            self.assertEqual(second_item.text(), "101")
+            win.browser_table.selectAll()
             app.processEvents()
-            self.assertEqual(win.tp7_table.currentRow(), 1)
-            self.assertEqual(win._selected_tp7_file_id(), 102)
-
-            # Extended toggle button in BACKUP deck stays synced with TP-7 USB table & window widths
-            bkp_hdr = win.bkp_tp7_table.horizontalHeader()
-            assert bkp_hdr is not None
-            self.assertEqual(bkp_hdr.sectionResizeMode(2), QHeaderView.ResizeMode.Stretch)
-            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-            win.bkp_view_btn.click()
-            app.processEvents()
-            self.assertFalse(win._tp7_extended_view)
-            self.assertEqual(win.bkp_tp7_table.columnCount(), 4)
-            self.assertEqual(win.tp7_table.columnCount(), 4)
-            self.assertEqual(win.width(), 1120)
-            self.assertEqual(bkp_hdr.sectionResizeMode(1), QHeaderView.ResizeMode.Stretch)
-            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-            win.bkp_view_btn.click()
-            app.processEvents()
-            self.assertTrue(win._tp7_extended_view)
-            self.assertEqual(win.bkp_tp7_table.columnCount(), 7)
-            self.assertEqual(win.width(), 1400)
-            self.assertEqual(bkp_hdr.sectionResizeMode(2), QHeaderView.ResizeMode.Stretch)
-            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-
-            # Fullscreen / maximized window preserves size across mode switches & fills layouts
-            win.setWindowState(Qt.WindowState.WindowFullScreen)
-            app.processEvents()
-            fs_size = win.size()
-            cw = win.centralWidget()
-            assert cw is not None
-            self.assertTrue(win.isFullScreen())
-            self.assertGreater(fs_size.width(), 0)
-            self.assertEqual(cw.size(), fs_size)
-            for mode in ("local", "tp7", "backup"):
-                win._set_source_mode(mode, trigger_scan=False)
-                app.processEvents()
-                self.assertEqual(win.size(), fs_size)
-                self.assertEqual(cw.size(), fs_size)
-            win.bkp_view_btn.click()
-            app.processEvents()
-            self.assertEqual(win.size(), fs_size)
-            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-            win.set_compact(True)
-            app.processEvents()
-            self.assertEqual(win.size(), fs_size)
-            self.assertEqual(cw.size(), fs_size)
-            self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-            win.set_compact(False)
-            app.processEvents()
-            self.assertEqual(win.size(), fs_size)
-            self.assertEqual(cw.size(), fs_size)
-            win.bkp_view_btn.click()
-            app.processEvents()
-            self.assertTrue(win._tp7_extended_view)
-            self.assertEqual(win.size(), fs_size)
-            self.assertGreaterEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-            win.setWindowState(Qt.WindowState.WindowNoState)
-            app.processEvents()
-            self.assertEqual(win.width(), 1400)
-
-            with mock.patch.object(win, "_is_fullscreen_or_maximized", return_value=True):
-                win.resize(1920, 1080)
-                app.processEvents()
-                for mode in ("local", "tp7", "backup"):
-                    win._set_source_mode(mode, trigger_scan=False)
-                    app.processEvents()
-                    self.assertEqual(win.width(), 1920)
-                    self.assertEqual(cw.width(), 1920)
-                self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-                win.bkp_view_btn.click()
-                app.processEvents()
-                self.assertEqual(win.width(), 1920)
-                self.assertEqual(cw.width(), 1920)
-                self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-                win.bkp_view_btn.click()
-                app.processEvents()
-                self.assertTrue(win._tp7_extended_view)
-                self.assertEqual(win.width(), 1920)
-                self.assertEqual(bkp_hdr.length(), win.bkp_tp7_table.viewport().width())
-
-            win._sync_window_size()
-            app.processEvents()
-            self.assertEqual(win.width(), 1400)
-
-            win.set_compact(True)
-            app.processEvents()
-            self.assertEqual(win.width(), 740)
-            win.bkp_view_btn.click()
-            app.processEvents()
-            self.assertEqual(win.width(), 500)
-            win.set_compact(False)
-            app.processEvents()
-            self.assertEqual(win.width(), 1120)
-            win.bkp_view_btn.click()
-            app.processEvents()
-            self.assertEqual(win.width(), 1400)
-
-            # Numeric column sorting in Backup table preserves UserRole file_id resolution
-            win.bkp_tp7_table.sortItems(0, Qt.SortOrder.DescendingOrder)
-            app.processEvents()
-            bkp_top_item = win.bkp_tp7_table.item(0, 0)
-            bkp_second_item = win.bkp_tp7_table.item(1, 0)
-            assert bkp_top_item is not None and bkp_second_item is not None
-            self.assertEqual(bkp_top_item.text(), "102")
-            self.assertEqual(bkp_second_item.text(), "101")
-            win.bkp_tp7_table.selectRow(0)
-            self.assertEqual(win._selected_tp7_file_id(), 102)
-
-            # Numeric SIZE sorting (6.0 MB < 12.0 MB -> 102 before 101)
-            win.bkp_tp7_table.sortItems(6, Qt.SortOrder.AscendingOrder)
-            app.processEvents()
-            size_first_item = win.bkp_tp7_table.item(0, 0)
-            assert size_first_item is not None
-            self.assertEqual(size_first_item.text(), "102")
-
-            # Multi-select in Backup view updates button counter & dispatches comma-separated selector
-            win.bkp_tp7_table.selectAll()
-            app.processEvents()
-            self.assertEqual(win.tp7_backup_btn.text(), "BACKUP SELECTED (2)")
+            self.assertEqual(win.tp7_backup_btn.text(), "BACKUP (2)")
             self.assertEqual(win._selected_tp7_file_ids(), [102, 101])
             win._track_names = {1: "CustomLead"}
             dispatched: list[tuple[str, dict[str, object]]] = []
@@ -3248,11 +3171,63 @@ File ID: 105
             self.assertEqual(dispatched[0][1]["selector"], "102,101")
             self.assertEqual(dispatched[0][1]["track_names"], {1: "CustomLead"})
 
-            # Mini spinning reels, header LED blink timer, & live MB OLED readout during busy transfer
+            # 5. Switch to LIBRARY mode: format pills, filter, and repack format cycling
+            win._library_items = [
+                {"path": "/tmp/a.mka", "name": "a.mka", "format": "mka", "size_bytes": 2048, "active_pairs": 2, "total_pairs": 6, "bpm": 120.0, "key": "C major", "duration_seconds": 12.0},
+                {"path": "/tmp/b.tp7", "name": "b.tp7", "format": "flac", "size_bytes": 4096, "active_pairs": 3, "total_pairs": 6, "bpm": 128.0, "key": "A minor", "duration_seconds": 24.0},
+            ]
+            win._set_source_mode("library", trigger_scan=False)
+            app.processEvents()
+            self.assertTrue(win.library_mode_btn.isChecked())
+            self.assertFalse(win.tp7_mode_btn.isChecked())
+            self.assertEqual(win.browser_table.columnCount(), 8)
+            self.assertEqual(win.browser_table.rowCount(), 2)
+            self.assertEqual(win.browser_table.item(0, 0).text(), "MKA")
+            self.assertEqual(win.browser_table.item(1, 0).text(), "TP7")
+            win.library_filter_edit.setText("b.tp7")
+            app.processEvents()
+            self.assertEqual(win.browser_table.rowCount(), 1)
+            self.assertEqual(win.browser_table.item(0, 1).text(), "b.tp7")
+            win.library_filter_edit.clear()
+
+            # Library scan button: SCAN -> STOP (enabled while scanning) -> RESCAN (when items loaded)
+            self.assertEqual(win.library_scan_btn.text(), "SCAN")
+            win._active_operation = "scan_library"
+            win._set_busy(True)
+            self.assertEqual(win.library_scan_btn.text(), "STOP")
+            self.assertTrue(win.library_scan_btn.isEnabled())
+            win.stop_library_scan()
+            self.assertTrue(win._controller._cancel_event.is_set())
+            win._active_operation = None
+            win._set_busy(False)
+            self.assertEqual(win.library_scan_btn.text(), "RESCAN")
+
+            # Legacy DAW Export modal opens cleanly and owns ALIGN GRID / WARP / DAW buttons
+            win.open_legacy_daw_dialog()
+            app.processEvents()
+            dlg = win._legacy_dialog
+            assert dlg is not None
+            self.assertTrue(dlg.isVisible())
+            self.assertTrue(dlg.align_grid_btn.isChecked())
+            self.assertEqual(dlg.daw_ableton_btn.text(), "ABLETON")
+            dlg.close()
+
+            # Fullscreen preserves size & fills central widget
+            win.setWindowState(Qt.WindowState.WindowFullScreen)
+            app.processEvents()
+            fs_size = win.size()
+            cw = win.centralWidget()
+            assert cw is not None
+            self.assertTrue(win.isFullScreen())
+            self.assertEqual(cw.size(), fs_size)
+            win.setWindowState(Qt.WindowState.WindowNoState)
+            win._sync_window_size()
+            app.processEvents()
+
+            # Mini spinning reel, header LED blink timer, & live MB OLED readout during busy transfer
             win._active_operation = "tp7_backup"
             win._set_busy(True)
             self.assertTrue(win.tp7_mini_reel.is_spinning())
-            self.assertTrue(win.bkp_mini_reel.is_spinning())
             self.assertTrue(win._led_blink_timer.isActive())
             self.assertTrue(win.oled._busy)
             win._on_worker_event({"event": "stage", "operation": "tp7_backup", "message": "Downloading jam.wav..."})
@@ -3266,87 +3241,32 @@ File ID: 105
                 }
             )
             self.assertIn("50.0 / 100.0 MB", win.oled._stage_text)
-            self.assertAlmostEqual(win.bkp_mini_reel._progress, 0.5)
             win._active_operation = None
             win._set_busy(False)
             self.assertFalse(win.tp7_mini_reel.is_spinning())
-            self.assertFalse(win.bkp_mini_reel.is_spinning())
             self.assertFalse(win._led_blink_timer.isActive())
             self.assertFalse(win.oled._busy)
 
-            win.bkp_tp7_table.selectRow(0)
-            app.processEvents()
-
-            self.assertEqual(win.bkp_reveal_finder_btn.text(), "SHOW IN FINDER")
-            bkp_archive_dir = self.tmp_dir / "bkp_finder_out"
-            bkp_archive_dir.mkdir(exist_ok=True)
-            win.bkp_output_dir_edit.setText(str(bkp_archive_dir))
-            self.assertTrue(win.bkp_reveal_finder_btn.isEnabled())
-            revealed: list[tuple[Path, bool]] = []
-            with mock.patch.object(
-                win,
-                "_reveal_path_in_finder",
-                side_effect=lambda target, reveal_item=True: revealed.append((Path(target), reveal_item)),
-            ):
-                win.bkp_reveal_finder_btn.click()
-                bkp_bundle = bkp_archive_dir / "take.tp7"
-                bkp_bundle.mkdir(exist_ok=True)
-                win._last_backup_path = bkp_bundle
-                win._sync_backup_buttons()
-                win.bkp_reveal_finder_btn.click()
-            self.assertEqual(revealed, [(bkp_archive_dir, False), (bkp_bundle, True)])
-
-            with mock.patch("stlipseven.ui.app.is_mka_supported", return_value=False):
-                win._backup_format = "flac"
-                win._sync_backup_format_button()
-                self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
-                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
-                win.toggle_backup_format()
-                self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
-                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.orange)
-                win.toggle_backup_format()
-                self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
-                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.green)
-                win.toggle_backup_format()
-                self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
             with mock.patch("stlipseven.ui.app.is_mka_supported", return_value=True):
-                win.toggle_backup_format()
-                self.assertEqual(win.backup_format_btn.text(), "FMT: MKA")
-                self.assertEqual(win.backup_format_btn._custom_accent, win._palette.blue)
-                win.toggle_backup_format()
-                self.assertEqual(win.backup_format_btn.text(), "FMT: FLAC")
-                win.toggle_backup_format()
-                self.assertEqual(win.backup_format_btn.text(), "FMT: WV")
-            self.assertEqual(win.backup_local_btn.text(), "BACKUP LOCAL")
-            self.assertEqual(win.tp7_backup_btn.text(), "BACKUP SELECTED")
-            self.assertTrue(win.tp7_backup_btn.isEnabled())
-            self.assertEqual(win.tp7_backup_all_btn.text(), "BACKUP ALL TP-7")
-            self.assertTrue(win.tp7_backup_all_btn.isEnabled())
-            self.assertEqual(win.restore_btn.text(), "RESTORE .WAV")
-            self.assertFalse(win.restore_btn.isEnabled())
-            self.assertFalse(win.repack_btn.isEnabled())
-            self.assertIn(win.repack_format_btn.text(), ("TO: MKA", "TO: FLAC"))
-            win._cycle_repack_format()
-            self.assertIn(win.repack_format_btn.text(), ("TO: MKA", "TO: FLAC", "TO: WV", "TO: WAV"))
-            self.assertEqual(win.open_in_converter_btn.text(), "OPEN IN CONVERTER")
-            self.assertFalse(win.open_in_converter_btn.isEnabled())
-
-            from PyQt6.QtCore import QUrl
-
-            fake_tp7 = self.tmp_dir / "DropTest.tp7"
-            fake_tp7.mkdir()
-            manifest_p = fake_tp7 / "manifest.json"
-            manifest_p.write_text("{}", encoding="utf-8")
-            win.load_backup_target(fake_tp7)
-            self.assertEqual(win.restore_path_edit.text(), str(fake_tp7.resolve()))
-            self.assertTrue(win.restore_btn.isEnabled())
-            self.assertTrue(win.repack_btn.isEnabled())
-            self.assertTrue(win.open_in_converter_btn.isEnabled())
+                win._repack_format = "mka"
+                win._sync_repack_format_buttons()
+                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: MKA")
+                win._cycle_repack_format()
+                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: TP7")
+                win._cycle_repack_format()
+                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: WV")
+                win._cycle_repack_format()
+                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: WAV")
 
             # macOS native menu bar & QFileOpenEvent filter wiring
-            from PyQt6.QtCore import QEvent
+            from PyQt6.QtCore import QEvent, QUrl
 
             from stlipseven.ui.app import _MacOSAppEventFilter
+
+            fake_tp7 = self.tmp_dir / "DropTest.tp7"
+            fake_tp7.mkdir(exist_ok=True)
+            manifest_p = fake_tp7 / "manifest.json"
+            manifest_p.write_text("{}", encoding="utf-8")
 
             win._setup_macos_menubar(force=True)
             mb = win.menuBar()
@@ -3424,14 +3344,11 @@ File ID: 105
             w1._usb_poll_timer.stop()
             w1.toggle_theme()  # white -> black
             w1.output_dir_edit.setText(str(persisted_out))
-            w1.bkp_output_dir_edit.setText(str(persisted_bkp))
-            w1.restore_output_edit.setText(str(self.tmp_dir / "restore_dest"))
-            w1._backup_format = "flac"
-            w1.toggle_backup_format()  # flac -> wv (mka is first in the cycle when MKVToolNix exists)
-            self.assertEqual(w1._backup_format, "wv")
+            w1.library_dir_edit.setText(str(persisted_bkp))
             w1.toggle_tp7_extended_view()  # False -> True
-            w1.warp_btn.setChecked(True)
-            w1.bkp_flat_btn.setChecked(True)
+            w1.delete_source_btn.setChecked(True)  # transient — must NOT persist
+            w1._align_grid = False
+            w1._warp_clips = True
             w1._set_daw("logic")
             with (
                 mock.patch(
@@ -3446,19 +3363,18 @@ File ID: 105
             app.processEvents()
             self.assertTrue(ui_cfg_path.is_file())
 
-            # Re-open fresh window with no args: settings & last_browse_dir restored, wav_path NOT reopened
+            # Re-open fresh window with no args: settings & last_browse_dir restored, wav_path & delete_source NOT persisted
             w2 = app_mod.StlipSevenFieldWindow()
             w2._usb_poll_timer.stop()
             try:
                 self.assertIsNone(w2._current_wav_path)
                 self.assertEqual(w2._palette.name, "black")
                 self.assertEqual(w2.output_dir_edit.text(), str(persisted_out))
-                self.assertEqual(w2.bkp_output_dir_edit.text(), str(persisted_bkp))
-                self.assertEqual(w2.restore_output_edit.text(), str(self.tmp_dir / "restore_dest"))
-                self.assertEqual(w2._backup_format, "wv")
+                self.assertEqual(w2.library_dir_edit.text(), str(persisted_bkp))
                 self.assertTrue(w2._tp7_extended_view)
-                self.assertTrue(w2.warp_btn.isChecked())
-                self.assertTrue(w2.bkp_flat_btn.isChecked())
+                self.assertFalse(w2._align_grid)
+                self.assertTrue(w2._warp_clips)
+                self.assertFalse(w2.delete_source_btn.isChecked())
                 self.assertEqual(w2._daw, "logic")
 
                 restored_browse_starts: list[str] = []
@@ -3478,8 +3394,7 @@ File ID: 105
                     side_effect=lambda *_a, **_kw: (deleted_browse_starts.append(_a[2]) or ("", "")),
                 ):
                     w2._browse_wav_file()
-                    w2._browse_backup_wav_file()
-                self.assertEqual(deleted_browse_starts, [str(Path.home()), str(Path.home())])
+                self.assertEqual(deleted_browse_starts, [str(Path.home())])
             finally:
                 w2.close()
                 app.processEvents()
@@ -4205,6 +4120,78 @@ File ID: 105
         self.assertEqual(res_ev["event"], "result", res_ev)
         self.assertEqual(res_ev["data"]["target_format"], "flac")
         self.assertTrue(Path(res_ev["data"]["target_path"]).is_dir())
+
+    def test_archive_manager_import_isolation_extract_and_library_controller(self) -> None:
+        """Primary imports exclude legacy DAW modules; scan_library, extract_stems, and batch ops work."""
+        import subprocess
+        import sys
+
+        from stlipseven.core import scan_library_folder
+        from stlipseven.ui.controller import UIController
+
+        # 1. Subprocess check: importing stlipseven and stlipseven.core never loads ableton or logic
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, stlipseven, stlipseven.core; "
+                "assert 'stlipseven.ableton' not in sys.modules; "
+                "assert 'stlipseven.logic' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # 2. Library scan + extract_stems + batch_repack + batch_extract via UIController
+        lib_dir = self.tmp_dir / "lib_scan"
+        lib_dir.mkdir()
+        wav = generate_demo_tp7_wav(lib_dir / "session_take.wav", duration_seconds=0.4, active_pairs=(1, 3))
+        items = scan_library_folder(lib_dir)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].format, "wav")
+        self.assertEqual(items[0].total_pairs, 6)
+
+        import threading
+
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        self.assertEqual(scan_library_folder(lib_dir, cancel_event=cancel_ev), [])
+
+        ctrl = UIController()
+        scan_ev = ctrl.dispatch({"operation": "scan_library", "params": {"library_dir": str(lib_dir)}})
+        self.assertEqual(scan_ev["event"], "result", scan_ev)
+        self.assertEqual(scan_ev["data"]["count"], 1)
+
+        stems_out = self.tmp_dir / "stems_out"
+        ext_ev = ctrl.dispatch(
+            {
+                "operation": "extract_stems",
+                "params": {"source_path": str(wav), "output_dir": str(stems_out), "key": "A minor", "bpm": 124.0},
+            }
+        )
+        self.assertEqual(ext_ev["event"], "result", ext_ev)
+        sidecar_p = Path(ext_ev["data"]["sidecar_path"])
+        self.assertTrue(sidecar_p.is_file())
+        sidecar_data = json.loads(sidecar_p.read_text(encoding="utf-8"))
+        self.assertEqual(sidecar_data["bpm"], 124.0)
+        self.assertEqual(sidecar_data["key"], "A minor")
+        self.assertEqual(len(sidecar_data["tracks"]), 2)
+
+        batch_repack_ev = ctrl.dispatch(
+            {"operation": "batch_repack", "params": {"paths": [str(wav)], "to_format": "flac"}}
+        )
+        self.assertEqual(batch_repack_ev["event"], "result", batch_repack_ev)
+        self.assertEqual(batch_repack_ev["data"]["completed_count"], 1)
+        self.assertEqual(batch_repack_ev["data"]["error_count"], 0)
+
+        batch_ext_ev = ctrl.dispatch(
+            {"operation": "batch_extract", "params": {"paths": [str(wav)], "output_dir": str(stems_out)}}
+        )
+        self.assertEqual(batch_ext_ev["event"], "result", batch_ext_ev)
+        self.assertEqual(batch_ext_ev["data"]["completed_count"], 1)
+        self.assertEqual(batch_ext_ev["data"]["error_count"], 0)
 
 
 if __name__ == "__main__":

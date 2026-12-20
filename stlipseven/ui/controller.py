@@ -9,6 +9,7 @@ import math
 import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,7 +26,9 @@ from ..core import (
     backup_wav_file,
     create_projects_from_tp7,
     create_projects_from_wav,
+    extract_stems_with_sidecar,
     restore_backup,
+    scan_library_folder,
 )
 from ..models import BackupFormat, DawTarget, ProjectConfig, ProjectResult, TP7DeviceFile, WavAnalysis
 from ..mtp import (
@@ -57,6 +60,8 @@ _ORIG_ANALYZE_TP7_WAV = analyze_tp7_wav
 _ORIG_BACKUP_WAV_FILE = backup_wav_file
 _ORIG_RESTORE_BACKUP = restore_backup
 _ORIG_REPACK_BACKUP = repack_backup
+_ORIG_EXTRACT_STEMS_WITH_SIDECAR = extract_stems_with_sidecar
+_ORIG_SCAN_LIBRARY_FOLDER = scan_library_folder
 _ORIG_CREATE_PROJECTS_FROM_WAV = create_projects_from_wav
 _ORIG_CREATE_PROJECTS_FROM_TP7 = create_projects_from_tp7
 _ORIG_BACKUP_TP7_RECORDINGS = backup_tp7_recordings
@@ -437,6 +442,11 @@ class UIController:
         self.cached_analysis: WavAnalysis | None = None
         self.last_result: ProjectResult | None = None
         self.cached_tp7_files: list[TP7DeviceFile] = []
+        self._cancel_event = threading.Event()
+
+    def cancel_current(self) -> None:
+        """Signal cooperative cancellation for the currently running operation (e.g. library scan)."""
+        self._cancel_event.set()
 
     @property
     def analysis(self) -> WavAnalysis | None:
@@ -592,9 +602,18 @@ class UIController:
         req_id = cmd.request_id
         op = cmd.operation
         params = cmd.params
+        self._cancel_event.clear()
 
         try:
-            if op == "inspect_wav":
+            if op == "scan_library":
+                data = self._handle_scan_library(params, req_id=req_id, emit=_emit)
+            elif op == "extract_stems":
+                data = self._handle_extract_stems(params, req_id=req_id, emit=_emit)
+            elif op == "batch_repack":
+                data = self._handle_batch_repack(params, req_id=req_id, emit=_emit)
+            elif op == "batch_extract":
+                data = self._handle_batch_extract(params, req_id=req_id, emit=_emit)
+            elif op == "inspect_wav":
                 data = self._handle_inspect_wav(params, req_id=req_id, emit=_emit)
             elif op == "reapply_analysis":
                 data = self._handle_reapply_analysis(params)
@@ -635,6 +654,281 @@ class UIController:
             return _emit(UIErrorEvent(operation=op, code="INVALID_ARGUMENT", message=str(exc), request_id=req_id).to_dict())
         except Exception as exc:  # noqa: BLE001
             return _emit(UIErrorEvent(operation=op, code="INTERNAL_ERROR", message=str(exc), request_id=req_id).to_dict())
+
+    def _handle_scan_library(
+        self,
+        params: Mapping[str, Any],
+        *,
+        req_id: str,
+        emit: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        raw_dir = _param_lookup(params, "library_dir", "directory", "path", default=self.state.library_dir)
+        lib_dir = Path(str(raw_dir)).expanduser().resolve() if (raw_dir and str(raw_dir).strip()) else Path.home()
+        if not lib_dir.is_dir():
+            raise FileNotFoundError(f"Library folder not found: '{lib_dir}'")
+        emit(
+            UIStageEvent(
+                operation="scan_library",
+                stage="analyze",
+                message=f"Scanning library '{lib_dir.name or lib_dir}'...",
+                request_id=req_id,
+            ).to_dict()
+        )
+        scan_fn = _resolve_callable(_core, "scan_library_folder", scan_library_folder, _ORIG_SCAN_LIBRARY_FOLDER)
+        scan_kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(scan_fn, "cancel_event"):
+            scan_kwargs["cancel_event"] = self._cancel_event
+        items = scan_fn(lib_dir, **scan_kwargs)
+        cancelled = self._cancel_event.is_set()
+        item_dicts = [item.to_dict() if hasattr(item, "to_dict") else dict(item) for item in items]
+        self.state.library_dir = str(lib_dir)
+        self.state.library_items = item_dicts
+        self.state.source_mode = "library"
+        emit(
+            UIStageEvent(
+                operation="scan_library",
+                stage="done",
+                message=(
+                    f"Scan stopped ({len(item_dicts)} item(s) found so far)"
+                    if cancelled
+                    else f"Found {len(item_dicts)} recording(s) / archive(s)"
+                ),
+                request_id=req_id,
+            ).to_dict()
+        )
+        return {
+            "library_dir": str(lib_dir),
+            "items": item_dicts,
+            "count": len(item_dicts),
+            "cancelled": cancelled,
+        }
+
+    def _handle_extract_stems(
+        self,
+        params: Mapping[str, Any],
+        *,
+        req_id: str,
+        emit: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        raw_src = _param_lookup(params, "source_path", "wav_path", "path", default=self.state.wav_path)
+        if raw_src is None or not str(raw_src).strip():
+            raise ValueError("Missing required parameter: source_path.")
+        source_path = Path(str(raw_src)).expanduser().resolve()
+
+        raw_out = _param_lookup(params, "output_dir", "stems_output_dir", default=self.state.stems_output_dir)
+        output_dir = Path(str(raw_out)).expanduser().resolve() if (raw_out and str(raw_out).strip()) else Path.home()
+
+        threshold_db = _parse_threshold_db(_param_lookup(params, "threshold_db", default=self.state.threshold_db))
+        profile = _parse_profile(_param_lookup(params, "profile", default=self.state.profile))
+        tempo_track = _parse_tempo_track(_param_lookup(params, "tempo_track", default=self.state.tempo_track))
+        bpm = _parse_bpm(_param_lookup(params, "bpm", default=self.state.bpm_override))
+        key = _parse_optional_text(_param_lookup(params, "key", default=self.state.key_override))
+        project_name = _parse_optional_text(_param_lookup(params, "project_name", "name", default=self.state.project_name))
+        include_silent = _parse_bool(
+            _param_lookup(params, "include_silent", default=self.state.include_silent),
+            default=self.state.include_silent,
+            field_name="include_silent",
+        )
+        raw_names = _param_lookup(params, "track_names", default=self.state.track_names)
+        track_names = _normalize_track_names(raw_names)
+
+        tracker = _StageProgressTracker("extract_stems", req_id=req_id, emit=emit, default_stage="extract")
+        emit(
+            UIStageEvent(
+                operation="extract_stems",
+                stage="extract",
+                message=f"Extracting stems from '{source_path.name}'...",
+                request_id=req_id,
+            ).to_dict()
+        )
+        extract_fn = _resolve_callable(
+            _core,
+            "extract_stems_with_sidecar",
+            extract_stems_with_sidecar,
+            _ORIG_EXTRACT_STEMS_WITH_SIDECAR,
+        )
+        kwargs: dict[str, Any] = {
+            "source_path": source_path,
+            "output_dir": output_dir,
+            "project_name": project_name,
+            "threshold_db": threshold_db,
+            "bpm": bpm,
+            "key": key,
+            "profile": profile,
+            "tempo_track": tempo_track,
+            "track_names": track_names,
+            "include_silent": include_silent,
+        }
+        if _accepts_kwarg(extract_fn, "on_stage"):
+            kwargs["on_stage"] = tracker.on_stage
+        if _accepts_kwarg(extract_fn, "on_progress"):
+            kwargs["on_progress"] = tracker.on_progress
+
+        result = extract_fn(**kwargs)
+        tracker.ensure_complete()
+        payload = result.to_dict()
+        self.state.stems_output_dir = str(output_dir)
+        self.state.last_result = payload
+        emit(
+            UIStageEvent(
+                operation="extract_stems",
+                stage="done",
+                message=f"Extracted {len(result.extracted_stems)} stem(s) + {result.sidecar_path.name}",
+                request_id=req_id,
+            ).to_dict()
+        )
+        return payload
+
+    def _handle_batch_repack(
+        self,
+        params: Mapping[str, Any],
+        *,
+        req_id: str,
+        emit: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        raw_paths = _param_lookup(params, "paths", "source_paths", default=None)
+        if not isinstance(raw_paths, list) or not raw_paths:
+            raise ValueError("Missing required parameter: paths (non-empty list).")
+        raw_fmt = str(_param_lookup(params, "to_format", "format", default="mka") or "mka").strip().lower()
+        if raw_fmt not in _VALID_REPACK_FORMATS:
+            raise ValueError(f"Unsupported repack format: {raw_fmt!r}")
+        raw_out = _param_lookup(params, "output_dir", default=None)
+        output_dir = Path(str(raw_out)).expanduser().resolve() if (raw_out and str(raw_out).strip()) else None
+        force = _parse_bool(_param_lookup(params, "force", default=False), field_name="force")
+        delete_source = _parse_bool(_param_lookup(params, "delete_source", default=False), field_name="delete_source")
+        include_silent = _parse_bool(_param_lookup(params, "include_silent", default=False), field_name="include_silent")
+        threshold_db = _parse_threshold_db(_param_lookup(params, "threshold_db", default=self.state.threshold_db))
+        profile = _parse_profile(_param_lookup(params, "profile", default=self.state.profile))
+
+        repack_fn = _resolve_callable(_backup, "repack_backup", repack_backup, _ORIG_REPACK_BACKUP)
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        total = len(raw_paths)
+        for idx, raw_p in enumerate(raw_paths, start=1):
+            src = Path(str(raw_p)).expanduser().resolve()
+            emit(
+                UIStageEvent(
+                    operation="batch_repack",
+                    stage="backup",
+                    message=f"[{idx}/{total}] Repacking '{src.name}' -> .{raw_fmt}...",
+                    request_id=req_id,
+                ).to_dict()
+            )
+            try:
+                res = repack_fn(
+                    source_path=src,
+                    to_format=raw_fmt,
+                    output_dir=output_dir,
+                    force=force,
+                    delete_source=delete_source,
+                    threshold_db=threshold_db,
+                    include_silent=include_silent,
+                    profile=profile,
+                )
+                results.append(res.to_dict())
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"path": str(src), "error": str(exc)})
+            emit(
+                UIProgressEvent(
+                    operation="batch_repack",
+                    stage="backup",
+                    fraction=idx / float(total),
+                    overall_fraction=idx / float(total),
+                    request_id=req_id,
+                ).to_dict()
+            )
+
+        emit(
+            UIStageEvent(
+                operation="batch_repack",
+                stage="done",
+                message=f"Batch repack complete: {len(results)} ok, {len(errors)} failed",
+                request_id=req_id,
+            ).to_dict()
+        )
+        return {
+            "to_format": raw_fmt,
+            "results": results,
+            "errors": errors,
+            "completed_count": len(results),
+            "error_count": len(errors),
+        }
+
+    def _handle_batch_extract(
+        self,
+        params: Mapping[str, Any],
+        *,
+        req_id: str,
+        emit: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        raw_paths = _param_lookup(params, "paths", "source_paths", default=None)
+        if not isinstance(raw_paths, list) or not raw_paths:
+            raise ValueError("Missing required parameter: paths (non-empty list).")
+        raw_out = _param_lookup(params, "output_dir", "stems_output_dir", default=self.state.stems_output_dir)
+        output_dir = Path(str(raw_out)).expanduser().resolve() if (raw_out and str(raw_out).strip()) else Path.home()
+        threshold_db = _parse_threshold_db(_param_lookup(params, "threshold_db", default=self.state.threshold_db))
+        profile = _parse_profile(_param_lookup(params, "profile", default=self.state.profile))
+        include_silent = _parse_bool(
+            _param_lookup(params, "include_silent", default=self.state.include_silent),
+            default=self.state.include_silent,
+            field_name="include_silent",
+        )
+
+        extract_fn = _resolve_callable(
+            _core,
+            "extract_stems_with_sidecar",
+            extract_stems_with_sidecar,
+            _ORIG_EXTRACT_STEMS_WITH_SIDECAR,
+        )
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        total = len(raw_paths)
+        for idx, raw_p in enumerate(raw_paths, start=1):
+            src = Path(str(raw_p)).expanduser().resolve()
+            emit(
+                UIStageEvent(
+                    operation="batch_extract",
+                    stage="extract",
+                    message=f"[{idx}/{total}] Extracting stems from '{src.name}'...",
+                    request_id=req_id,
+                ).to_dict()
+            )
+            try:
+                res = extract_fn(
+                    source_path=src,
+                    output_dir=output_dir,
+                    threshold_db=threshold_db,
+                    profile=profile,
+                    include_silent=include_silent,
+                )
+                results.append(res.to_dict())
+            except Exception as exc:  # noqa: BLE001
+                errors.append({"path": str(src), "error": str(exc)})
+            emit(
+                UIProgressEvent(
+                    operation="batch_extract",
+                    stage="extract",
+                    fraction=idx / float(total),
+                    overall_fraction=idx / float(total),
+                    request_id=req_id,
+                ).to_dict()
+            )
+
+        emit(
+            UIStageEvent(
+                operation="batch_extract",
+                stage="done",
+                message=f"Batch extract complete: {len(results)} ok, {len(errors)} failed",
+                request_id=req_id,
+            ).to_dict()
+        )
+        return {
+            "output_dir": str(output_dir),
+            "results": results,
+            "errors": errors,
+            "completed_count": len(results),
+            "error_count": len(errors),
+        }
 
     def _handle_inspect_wav(
         self,

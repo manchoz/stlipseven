@@ -76,8 +76,8 @@ def build_ui_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stlipseven-ui",
         description=(
-            "StlipSeven UI: Teenage Engineering Field desktop interface for inspecting "
-            "TP-7 multitrack WAV recordings and generating Ableton Live / Logic Pro projects."
+            "StlipSeven UI: Teenage Engineering Field desktop archive manager for inspecting "
+            "multitrack recordings, repacking .mka/.tp7/.wv/.wav, and extracting roughcut stems."
         ),
     )
     parser.add_argument(

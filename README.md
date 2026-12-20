@@ -4,22 +4,27 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="stlipseven/ui/assets/logo-black.svg">
     <source media="(prefers-color-scheme: light)" srcset="stlipseven/ui/assets/logo-white.svg">
-    <img alt="StlipSeven // Field" src="stlipseven/ui/assets/logo-white.svg" width="840">
+    <img alt="StlipSeven // Field — Archive Manager" src="stlipseven/ui/assets/logo-white.svg" width="840">
   </picture>
 </p>
 
-**StlipSeven** converts **Teenage Engineering TP-7** multitrack WAV recordings (local files, lossless archives, or directly over USB) into **Ableton Live (`.als`)** and **Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`)** projects—keeping only tracks with audio—and provides lossless multitrack archiving and restoration.
+**StlipSeven** is a **field-recorder multitrack archive manager** for 12-channel (48 kHz = 6 stereo pairs) and 6-channel (96 kHz = 3 stereo pairs) multitrack sessions. It focuses on three core workflows:
+
+1. **Analyze** multitrack recordings and archives (active stereo pairs, configurable silence gate, tempo/BPM anchor, musical key/scale, and cue markers).
+2. **Archive, Repack & Restore Losslessly** across `.mka` (Matroska), `.tp7/` (FLAC/WAV.XZ bundle), `.wv` (WavPack), and `.wav` — including direct USB MTP access to Teenage Engineering TP-7 recorders.
+3. **Extract Active Stereo Stems for `roughcut`** (`stlipseven extract`) producing sample-aligned 2-channel `.wav` stems alongside an atomic `stems.json` metadata sidecar.
+
+Ableton Live (`.als`) and Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`) project generation remain available via the UI **`DAW Exporter`** dialog and `stlipseven legacy daw` (with `stlipseven convert` kept as a deprecated alias).
 
 ## Key Features
 
-- **12-Channel (48 kHz) & 6-Channel (96 kHz) Support**: Maps interleaved channels into 6 or 3 stereo pairs and filters out digital silence and faint analog input noise (configurable threshold, default `-70.0 dBFS`).
-- **Automatic Tempo, Beat-Grid & Key Detection**: Detects BPM (`--bpm` to override), aligns all active tracks non-destructively to **Bar 1 Beat 1** (`--align-grid`), and detects musical key/scale (`-k` / `--key` to override).
-- **Direct TP-7 USB Access**: Lists recordings, inspects remote WAV headers and peak levels without downloading (`tp7 inspect --peak`), pulls recordings, or backs them up directly via USB MTP—automatically switching a TP-7 from USB Audio/MIDI mode to MTP on macOS.
-- **Lossless Multitrack Backup, Restore & Repack (`.mka` Matroska, `.tp7/` FLAC & `.wv` WavPack)**: Archives local WAVs or TP-7 USB recordings (`stlipseven backup`, `stlipseven tp7 backup`), restores bit-exact interleaved multitrack `.wav` files (`stlipseven restore`), translates losslessly between `.mka`, `.tp7/`, `.wv`, and `.wav` (`stlipseven repack`, with a zero-reencode fast path for `.tp7/` ↔ `.mka`), and inspects or converts directly from `.mka`, `.tp7/` and `.wv` archives without manual decompression.
-- **Native DAW Projects**: Generates ready-to-open **Ableton Live** and **Apple Logic Pro** projects with stereo stems, BPM, key, track/clip colors, and cue markers.
-- **Teenage Engineering Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` desktop app styled after the TP-7 and TX-6 in **Field White** and **Field Black** themes, featuring Two-Deck Console and Compact Strip layouts, three source views (`CONVERT` with `BROWSE TRACK` for `.wav`/`.mka`/`.tp7/`/`.wv`, `TP-7 USB`, and `BACKUP`), 6-channel TX-6 LED Peak/RMS meters with draggable threshold, motorized TP-7 reels and blinking USB activity LED, Standard 4-column and `EXT` 7-column Extended List View with typed column sorting and multi-selection (`BACKUP SELECTED` / `BACKUP ALL TP-7`), recessed OLED status bar with live `MB / MB` scan/transfer progress, and a header font selector (`Aa`) with bundled SIL OFL 1.1 `Source Code Pro` and macOS `SF Mono` support.
-- **Persistent Preferences & Home Defaults**: Output folders (`convert`, `backup`, `tp7 pull`, `tp7 backup`) and Field UI file dialogs default to your home directory (`~`) and persist chosen directories, theme, layout, and workflow options across CLI and UI sessions (`stlipseven config show | path | reset`, `--no-config` to bypass).
-- **Zero Core Python Dependencies**: Core CLI and library run on Python 3.10+ standard library (`GPL-3.0-or-later`); the desktop UI is an optional extra (`stlipseven[ui]`).
+- **12-Channel (48 kHz) & 6-Channel (96 kHz) Analysis**: Maps interleaved channels into 6 or 3 stereo pairs, filters digital silence and analog noise floor via a configurable silence gate (default `-70.0 dBFS`), detects BPM from a selectable anchor track, and estimates musical key/scale (`-k` / `--key` to override).
+- **Stem Extraction for `roughcut` (`stlipseven extract`)**: Extracts active 2-channel `.wav` stems plus a `stems.json` sidecar (BPM, key/confidence, cue markers, track names, and source archive metadata) directly from `.wav`, `.mka`, `.tp7/`, or `.wv` sources.
+- **Lossless Archiving, Repacking & Bit-Exact Restoration**: Archives local WAVs or TP-7 USB recordings (`stlipseven backup`, `stlipseven tp7 backup`), restores bit-identical interleaved multitrack `.wav` files (`stlipseven restore`), and translates losslessly between `.mka`, `.tp7/`, `.wv`, and `.wav` (`stlipseven repack`, with a zero-reencode fast path for `.tp7/` ↔ `.mka`).
+- **Direct TP-7 USB / MTP Access**: Lists recordings, inspects remote WAV headers and peak levels without downloading (`tp7 inspect --peak`), pulls files, or backs up incrementally in a single MTP session—automatically switching a TP-7 from USB Audio/MIDI mode to MTP on macOS.
+- **Teenage Engineering Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` archive manager in **Field White** and **Field Black** themes with Console and Compact Strip layouts, a unified **2-mode workspace (`LIBRARY` | `TP-7 USB`)**, explicit `SCAN` / `STOP` / `RESCAN` folder browsing, color-coded format pills (`MKA`, `TP7`, `WV`, `WAV`), `FMT | RECORDING | DATE | SIZE` default + `EXT` columns, multi-select batch `REPACK` / `EXTRACT STEMS`, 6-channel TX-6 LED meters with `CH L-R` headers and metronome BPM-anchor toggles, `SILENCE GATE` slider, and a **`DAW Exporter`** modal.
+- **Persistent Preferences & Home Defaults**: Library, stems, backup, and DAW output folders default to your home directory (`~`) and persist across CLI and UI sessions (`stlipseven config show | path | reset`, `--no-config` to bypass).
+- **Zero Core Python Dependencies**: Core CLI and library run on the Python 3.10+ standard library (`GPL-3.0-or-later`); the desktop UI is an optional extra (`stlipseven[ui]`), and legacy DAW exporters are lazily imported only when invoked.
 
 ---
 
@@ -43,18 +48,16 @@ brew install libmtp
 *(Only needed when using `stlipseven tp7 ...` or `--from-tp7`.)*
 
 ### Optional: Matroska Single-File Backups (`.mka`, default when installed)
-
 ```bash
 brew install mkvtoolnix
 ```
-
-*(Provides `mkvmerge` and `mkvextract`. When installed, `stlipseven backup` writes one `<name>.mka` file per recording (FLAC tracks plus the metadata manifest), which syncs cleanly through iCloud Drive. Without it the default falls back to the `.tp7/` FLAC folder bundle; existing `.tp7/` and `.wv` backups remain readable. See [`docs/mka-format-spec.md`](docs/mka-format-spec.md) for the container specification.)*
+*(Provides `mkvmerge` and `mkvextract`. When installed, `stlipseven backup` writes one `<name>.mka` file per recording—FLAC tracks plus `manifest.json`—which syncs cleanly through iCloud Drive. Without it the default falls back to `.tp7/` FLAC folder bundles. See [`docs/mka-format-spec.md`](docs/mka-format-spec.md) for the container specification.)*
 
 ### Optional: WavPack Lossless Archive Support (`.wv`)
 ```bash
 brew install wavpack
 ```
-*(Provides `wavpack` and `wvunpack`, needed only when archiving, inspecting, converting, or restoring single-file `.wv` backups (`--format wv`). Zero-dependency `.tp7/` FLAC bundles work out of the box on macOS via built-in `afconvert`.)*
+*(Provides `wavpack` and `wvunpack` for `.wv` archives (`--format wv`). Zero-dependency `.tp7/` FLAC bundles work out of the box on macOS via built-in `afconvert`.)*
 
 ---
 
@@ -63,7 +66,7 @@ brew install wavpack
 ### 1. Field Desktop UI & macOS App (`StlipSeven.app`)
 *(Requires `stlipseven[ui]` — installed via `uv tool install -e ".[ui]"` or `uv sync --extra ui`.)*
 
-On macOS, install **StlipSeven.app** into `~/Applications` so it has its own Field icon, native menu bar (`Cmd+O` / `Cmd+W` / `Cmd+Q`), `.wav`/`.mka`/`.tp7/`/`.wv` Dock drag-and-drop, and **Keep in Dock** support:
+On macOS, install **StlipSeven.app** into `~/Applications` for the split-T Field icon, native menu bar (`Cmd+O` / `Cmd+W` / `Cmd+Q`), `.wav`/`.mka`/`.tp7/`/`.wv` Dock drag-and-drop, and **Keep in Dock** support:
 ```bash
 # Build, sign, and launch ~/Applications/StlipSeven.app
 stlipseven install-app --launch
@@ -72,58 +75,53 @@ stlipseven install-app --launch
 stlipseven install-app --system
 stlipseven install-app --uninstall
 ```
-Once open, right-click the **StlipSeven** icon in the macOS Dock → **Options → Keep in Dock** to pin it permanently.
 
 You can also launch the UI directly from the terminal:
 ```bash
-# Open the Field White console UI (or run via subcommand)
+# Quick launch from a local checkout (syncs PyQt6 once, then launches without re-syncing)
+uv sync --extra ui
+uv run --no-sync stlipseven ui
+
+# Or in one command / via installed tool:
+uv run --extra ui stlipseven ui
 stlipseven-ui
-stlipseven ui
 
-# Open in Field Black Compact Strip mode connected directly to TP-7 USB with OP-XY names
-stlipseven ui --theme black --compact --from-tp7 --profile opxy
-
-# Pre-load a local WAV with custom threshold, DAW target, and output directory
-stlipseven-ui recording.wav -t -65 --daw ableton -o ./Projects
+# Open a recording directly in Field Black theme or start in TP-7 USB Compact mode
+stlipseven ui recording.mka --theme black
+stlipseven ui --compact --from-tp7 --profile opxy
 ```
 
-<table>
-  <tr>
-    <td align="center">
-      <img src="docs/screenshots/console-white.png" alt="StlipSeven Field White Console (CONVERT)" width="520"><br>
-      <sub><b>Field White — Console (<code>CONVERT</code>)</b></sub>
-    </td>
-    <td align="center">
-      <img src="docs/screenshots/tp7-usb-white.png" alt="StlipSeven Field White TP-7 USB" width="520"><br>
-      <sub><b>Field White — <code>TP-7 USB</code></b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <img src="docs/screenshots/backup-black.png" alt="StlipSeven Field Black Backup & Restore" width="520"><br>
-      <sub><b>Field Black — <code>BACKUP</code> &amp; Restore</b></sub>
-    </td>
-    <td align="center">
-      <img src="docs/screenshots/compact-black.png" alt="StlipSeven Field Black Compact Strip" width="230"><br>
-      <sub><b>Field Black — Compact Strip</b></sub>
-    </td>
-  </tr>
-</table>
-
-### 2. Convert a Local TP-7 WAV
+### 2. Inspect & Extract Stems for `roughcut`
 ```bash
-# Generate both Ableton Live & Logic Pro projects (shorthand)
-stlipseven recording.wav -o ./Projects
+# Inspect any recording or archive directly (bare path defaults to `inspect`)
+stlipseven recording.mka
+stlipseven inspect recording.wav --profile opxy --json
 
-# OP-XY profile, detect tempo from Track 1, align to Bar 1 Beat 1, and open
-stlipseven recording.wav --profile opxy --align-grid --open
+# Extract active 2-ch WAV stems + stems.json sidecar for roughcut
+stlipseven extract recording.mka -o ./Stems
 
-# Ableton-only project with custom track names and manual BPM/key
-stlipseven convert recording.wav --daw ableton --bpm 124 -k "F minor" \
-  --track-name "1=OP-XY" --track-name "2=TX-6 Synth"
+# Extract with OP-XY track names, custom BPM/key, and a custom session folder name
+stlipseven extract recording.wav --profile opxy --bpm 124 -k "F minor" \
+  --track-name "1=OP-XY" --track-name "2=TX-6 Synth" -n "Live_Jam_01" -o ./Stems
 ```
 
-### 3. Work Directly with a Connected TP-7 (USB MTP)
+### 3. Lossless Backup, Repack & Bit-Exact Restore
+```bash
+# Archive a local WAV (.mka by default with MKVToolNix; --format flac for .tp7/, --format wv for WavPack)
+stlipseven backup recording.wav -o ./Backups
+stlipseven backup recording.wav --format wv -o ./Backups
+
+# Translate losslessly between .mka, .tp7/ (flac), .wv, and .wav (zero-reencode fast path for .tp7/ <-> .mka)
+stlipseven repack ./Backups --from flac --to mka --delete-source
+
+# Restore any .mka, .tp7/, or .wv archive bit-identically back to multitrack .wav
+stlipseven restore ./Backups/recording.mka -o restored.wav
+
+# Generate a synthetic 12-channel 24-bit/48kHz demo WAV for testing
+stlipseven demo-wav TP7_Demo.wav --duration 4.0 --active-pairs 1,3,5
+```
+
+### 4. Direct TP-7 USB / MTP Workflow
 ```bash
 # Check USB/MTP status & SysEx device info
 stlipseven tp7 status
@@ -135,32 +133,24 @@ stlipseven tp7 list -l --sort date --desc
 # Inspect a remote WAV header + 1s audio peak scan without downloading
 stlipseven tp7 inspect latest --peak
 
-# Pull the latest TP-7 recording and create DAW projects directly
-stlipseven convert --from-tp7 -o ./Projects
-
-# Losslessly back up TP-7 recordings (.mka by default with MKVToolNix, --format flac for .tp7/, or --format wv)
+# Download a recording by File ID or back up all TP-7 recordings incrementally in one MTP session
+stlipseven tp7 pull 2 -o ./Recordings
 stlipseven tp7 backup -o ./Backups
 stlipseven tp7 backup latest -o ./Backups
 ```
 
-### 4. Inspect, Back Up, Restore, or Generate a Demo File
+### 5. DAW Export (Ableton Live & Logic Pro — Legacy)
 ```bash
-# Inspect channel activity & metadata on a WAV, .mka, .tp7/ backup, or .wv archive
-stlipseven inspect recording.wav
-stlipseven inspect ./Backups/recording.mka
+# Generate both Ableton Live (.als) & Logic Pro (.logicx / .fcpxml / .tl) projects
+stlipseven legacy daw recording.mka -o ./Projects
 
-# Losslessly archive a local WAV (single .mka by default with MKVToolNix; --format flac for a .tp7/ bundle, --format wv for WavPack)
-stlipseven backup recording.wav -o ./Backups
-stlipseven backup recording.wav --format wv -o ./Backups
-stlipseven restore ./Backups/recording.mka -o restored.wav
-stlipseven repack ./Backups --from flac --to mka --delete-source
+# OP-XY profile, detect tempo from Track 1, align clips to Bar 1 Beat 1, and open
+stlipseven legacy daw recording.wav --profile opxy --align-grid --open
 
-# Convert directly from a .mka, .tp7/ backup or .wv archive into DAW projects
-stlipseven convert ./Backups/recording.mka -o ./Projects
-
-# Generate a synthetic TP-7 multitrack demo WAV
-stlipseven demo-wav TP7_Demo.wav --duration 4.0 --active-pairs 1,3,5
+# Deprecated alias (prints a deprecation notice on stderr)
+stlipseven convert recording.wav --daw ableton -o ./Projects
 ```
+*(In the Field UI, click **`DAW Exporter`** in the bottom-right footer or choose **File → DAW Exporter...**.)*
 
 ---
 
@@ -168,8 +158,8 @@ stlipseven demo-wav TP7_Demo.wav --duration 4.0 --active-pairs 1,3,5
 
 ```bash
 stlipseven config show         # Show active configuration (or: config path, config reset)
-stlipseven examples            # Curated usage recipes (or filter: convert, tp7, backup, daw, inspect, ui, config, completions)
-stlipseven help                # Extended recursive help for all commands (or: stlipseven help tp7, stlipseven help ui)
+stlipseven examples            # Curated usage recipes (topics: extract, backup, inspect, tp7, ui, config, completions, legacy)
+stlipseven help                # Extended recursive help for all commands (or: stlipseven help extract, stlipseven help tp7)
 stlipseven completions zsh     # Generate completions for bash, zsh, or fish
 ```
 

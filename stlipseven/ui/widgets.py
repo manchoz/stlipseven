@@ -563,6 +563,18 @@ class MiniTP7ReelWidget(QWidget):
             self._timer.stop()
         self.update()
 
+    def set_label(self, _label: str) -> None:
+        """Compatibility shim for TP7ReelWidget callers."""
+
+    def set_duration(self, _seconds: float) -> None:
+        """Compatibility shim for TP7ReelWidget callers."""
+
+    def set_cues(self, _cues: Sequence[Any]) -> None:
+        """Compatibility shim for TP7ReelWidget callers."""
+
+    def set_compact(self, _compact: bool) -> None:
+        """Compatibility shim for TP7ReelWidget callers."""
+
     def _on_tick(self) -> None:
         self._angle_deg = (self._angle_deg + 6.0) % 360.0
         self.update()
@@ -1063,6 +1075,45 @@ class _LEDMeterCanvas(QWidget):
             painter.drawLine(QPointF(2.0, thr_y), QPointF(w - 2.0, thr_y))
 
 
+def _build_metronome_qicon(color_hex: str, size: int = 12) -> Any:
+    """Render a crisp HiDPI geometric metronome icon for the tempo-anchor pill."""
+    from PyQt6.QtGui import QIcon, QPixmap, QPolygonF
+
+    dpr = 2.0
+    px = int(round(size * dpr))
+    pix = QPixmap(px, px)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.scale(px / 16.0, px / 16.0)
+
+    col = QColor(color_hex)
+    pen = QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    # Geometric metronome trapezoid body
+    body = QPolygonF(
+        [
+            QPointF(6.0, 2.2),
+            QPointF(10.0, 2.2),
+            QPointF(13.0, 13.8),
+            QPointF(3.0, 13.8),
+        ]
+    )
+    painter.drawPolygon(body)
+
+    # Swinging pendulum arm + counterweight dot
+    painter.drawLine(QPointF(8.0, 12.2), QPointF(12.2, 4.4))
+    painter.setBrush(col)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawEllipse(QPointF(10.7, 7.2), 1.35, 1.35)
+    painter.end()
+
+    pix.setDevicePixelRatio(dpr)
+    return QIcon(pix)
+
+
 class TX6StereoMeterStrip(QFrame):
     """TX-6 style stereo pair meter strip supporting vertical Console & horizontal Compact layouts."""
 
@@ -1100,14 +1151,18 @@ class TX6StereoMeterStrip(QFrame):
         hdr_layout.setContentsMargins(0, 0, 0, 0)
         hdr_layout.setSpacing(4)
 
-        self.pair_label = QLabel(f"0{pair_index} {self._left_channel}-{self._right_channel}", self._header_box)
-        self.pair_label.setFont(_mono_font(9.5, bold=True))
+        self.pair_label = QLabel(f"CH {self._left_channel}-{self._right_channel}", self._header_box)
+        self.pair_label.setFont(_mono_font(9.0, bold=True))
+        self.pair_label.setToolTip(f"Stereo Pair {pair_index} (Channels {self._left_channel} & {self._right_channel})")
         hdr_layout.addWidget(self.pair_label, 1)
 
-        self.tempo_button = FieldButton("T", variant="pill", parent=self._header_box, palette=self._palette)
+        self.tempo_button = FieldButton("", variant="pill", parent=self._header_box, palette=self._palette)
         self.tempo_button.setCheckable(True)
-        self.tempo_button.setFixedSize(24, 18)
-        self.tempo_button.setToolTip(f"Use Track {pair_index} as tempo & beat-grid anchor")
+        self.tempo_button.setFixedSize(26, 18)
+        self.tempo_button.setIconSize(QSize(12, 12))
+        self.tempo_button.setToolTip(
+            f"Tempo anchor (metronome): click to detect BPM from Track {pair_index} (Ch {self._left_channel}-{self._right_channel})"
+        )
         self.tempo_button.clicked.connect(lambda: self.tempo_anchor_clicked.emit(self.pair_index))
         hdr_layout.addWidget(self.tempo_button, 0)
 
@@ -1122,10 +1177,16 @@ class TX6StereoMeterStrip(QFrame):
         self.status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_pill.setFixedHeight(17)
 
-        self.name_edit = QLineEdit(f"Track {pair_index} (Ch {self._left_channel}-{self._right_channel})", self)
-        self.name_edit.setFont(_mono_font(9.5, bold=False))
-        self.name_edit.setPlaceholderText(f"Track {pair_index}")
+        self.name_edit = QLineEdit(f"Track {pair_index}", self)
+        self.name_edit.setFont(_mono_font(8.5, bold=False))
+        self.name_edit.setStyleSheet("padding: 2px 4px;")
+        self.name_edit.setPlaceholderText(f"Rename Trk {pair_index}...")
+        self.name_edit.setToolTip(
+            f"Stem name for Track {pair_index} (Ch {self._left_channel}-{self._right_channel}) — "
+            "click to rename and press Enter; used for extracted WAV & stems.json"
+        )
         self.name_edit.setCursorPosition(0)
+        self.name_edit.returnPressed.connect(self.name_edit.clearFocus)
         self.name_edit.editingFinished.connect(self._on_name_edited)
 
         self._grid = QGridLayout(self)
@@ -1149,12 +1210,12 @@ class TX6StereoMeterStrip(QFrame):
             self._grid.takeAt(0)
 
         if self._compact:
-            self._grid.setContentsMargins(6, 4, 6, 4)
+            self._grid.setContentsMargins(6, 2, 6, 2)
             self._grid.setHorizontalSpacing(6)
-            self._grid.setVerticalSpacing(2)
+            self._grid.setVerticalSpacing(1)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            self.setMinimumHeight(46)
-            self.setMaximumHeight(52)
+            self.setMinimumHeight(38)
+            self.setMaximumHeight(40)
 
             self.meter_canvas.set_compact(True)
             self.meter_canvas.setMinimumWidth(86)
@@ -1177,18 +1238,22 @@ class TX6StereoMeterStrip(QFrame):
             self._grid.setContentsMargins(6, 6, 6, 6)
             self._grid.setHorizontalSpacing(4)
             self._grid.setVerticalSpacing(5)
-            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+            self.setMinimumWidth(0)
+            self.setMaximumWidth(16777215)
             self.setMinimumHeight(210)
             self.setMaximumHeight(16777215)
 
             self.meter_canvas.set_compact(False)
-            self.meter_canvas.setMinimumWidth(46)
+            self.meter_canvas.setMinimumWidth(0)
             self.meter_canvas.setMaximumWidth(16777215)
-            self.name_edit.setMinimumWidth(64)
+            self.name_edit.setMinimumWidth(0)
             self.name_edit.setMaximumWidth(16777215)
-            self.peak_label.setFixedWidth(16777215)
+            self.peak_label.setMinimumWidth(0)
+            self.peak_label.setMaximumWidth(16777215)
             self.peak_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.status_pill.setFixedWidth(16777215)
+            self.status_pill.setMinimumWidth(0)
+            self.status_pill.setMaximumWidth(16777215)
 
             self._grid.addWidget(self._header_box, 0, 0)
             self._grid.addWidget(self.meter_canvas, 1, 0)
@@ -1197,6 +1262,8 @@ class TX6StereoMeterStrip(QFrame):
             self._grid.addWidget(self.name_edit, 4, 0)
             self._grid.setRowStretch(1, 1)
             self._grid.setColumnStretch(0, 1)
+            self._grid.setColumnStretch(1, 0)
+            self._grid.setColumnStretch(2, 0)
 
         self.updateGeometry()
 
@@ -1213,10 +1280,10 @@ class TX6StereoMeterStrip(QFrame):
 
     def refresh_fonts(self) -> None:
         """Refresh widget fonts after switching the active monospace family."""
-        self.pair_label.setFont(_mono_font(9.5, bold=True))
+        self.pair_label.setFont(_mono_font(9.0, bold=True))
         self.peak_label.setFont(_mono_font(9.0, bold=False))
         self.status_pill.setFont(_mono_font(8.5, bold=True))
-        self.name_edit.setFont(_mono_font(9.5, bold=False))
+        self.name_edit.setFont(_mono_font(8.5, bold=False))
         self.tempo_button.update()
         self.update()
 
@@ -1226,9 +1293,13 @@ class TX6StereoMeterStrip(QFrame):
         self._refresh_visuals()
 
     def set_track_name(self, name: str, emit_signal: bool = False) -> None:
+        cleaned = str(name or "").strip()
+        suffix = f" (Ch {self._left_channel}-{self._right_channel})"
+        if cleaned.endswith(suffix) and cleaned != suffix.strip():
+            cleaned = cleaned[: -len(suffix)].strip()
         was_blocked = self.name_edit.blockSignals(not emit_signal)
         try:
-            self.name_edit.setText(name)
+            self.name_edit.setText(cleaned)
             self.name_edit.setCursorPosition(0)
         finally:
             self.name_edit.blockSignals(was_blocked)
@@ -1296,7 +1367,7 @@ class TX6StereoMeterStrip(QFrame):
 
     def _refresh_visuals(self) -> None:
         p = self._palette
-        self.pair_label.setText(f"0{self.pair_index} {self._left_channel}-{self._right_channel}")
+        self.pair_label.setText(f"CH {self._left_channel}-{self._right_channel}")
         self.pair_label.setStyleSheet(f"color: {p.ink if self._has_audio else p.muted_ink};")
 
         self.meter_canvas.set_levels(
@@ -1336,6 +1407,8 @@ class TX6StereoMeterStrip(QFrame):
         finally:
             self.tempo_button.blockSignals(was_blocked)
         self.tempo_button.set_active_accent(p.blue if self._is_tempo_anchor else None)
+        icon_color = "#FFFFFF" if self._is_tempo_anchor else p.muted_ink
+        self.tempo_button.setIcon(_build_metronome_qicon(icon_color, size=12))
 
         # Subtle highlight on active tempo anchor strip or active audio strip
         border_col = p.blue if self._is_tempo_anchor else p.hairline

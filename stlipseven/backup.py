@@ -1911,32 +1911,57 @@ def collect_repack_sources(
     directory: str | Path,
     *,
     from_format: RepackFormat | None = None,
+    cancel_event: Any | None = None,
 ) -> list[tuple[Path, RepackFormat]]:
     """Recursively collect `.tp7/`, `.mka`, `.wv`, and `.wav` sources, pruning nested bundle subtrees."""
     root_dir = Path(directory).expanduser().resolve()
     if not root_dir.is_dir():
         raise FileNotFoundError(f"Directory not found: '{root_dir}'")
 
+    home_resolved = Path.home().resolve()
+    skip_bundle_suffixes = (
+        ".logicx",
+        " project",
+        " logic project",
+        ".app",
+        ".framework",
+        ".bundle",
+        ".photoslibrary",
+        ".musiclibrary",
+        ".tvlibrary",
+        ".fcpbundle",
+    )
+    skip_dir_names = {"node_modules", "__pycache__", ".git"}
+
     results: list[tuple[Path, RepackFormat]] = []
     for root, dirnames, filenames in os.walk(root_dir, topdown=True):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        root_p = Path(root)
         dirnames.sort()
         filenames.sort()
         kept_dirs: list[str] = []
         for d in dirnames:
-            if d.startswith("."):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            if d.startswith(".") or d in skip_dir_names:
+                continue
+            if root_p == home_resolved and d in ("Library", "Applications"):
                 continue
             low = d.lower()
             if low.endswith(".tp7"):
-                bundle_dir = (Path(root) / d).resolve()
+                bundle_dir = (root_p / d).resolve()
                 if (bundle_dir / "manifest.json").is_file() and from_format in (None, "flac"):
                     results.append((bundle_dir, "flac"))
                 continue
-            if low.endswith(".logicx") or low.endswith(" project") or low.endswith(" logic project"):
+            if low.endswith(skip_bundle_suffixes):
                 continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
         for fname in filenames:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             if fname.startswith("."):
                 continue
             suffix = Path(fname).suffix.lower()
@@ -1946,5 +1971,5 @@ def collect_repack_sources(
                 ".wav": "wav",
             }.get(suffix)
             if fmt is not None and from_format in (None, fmt):
-                results.append(((Path(root) / fname).resolve(), fmt))
+                results.append(((root_p / fname).resolve(), fmt))
     return results

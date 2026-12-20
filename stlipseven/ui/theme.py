@@ -151,7 +151,7 @@ def build_stylesheet(palette: FieldPalette, font_family: str | None = None) -> s
     slider_groove = "#26262B" if is_dark else "#D4D4CE"
 
     return f"""
-QMainWindow, QWidget#FieldRoot {{
+QMainWindow, QDialog, QWidget#FieldRoot {{
     background-color: {p.chassis};
     color: {p.ink};
     font-family: {font_stack};
@@ -258,6 +258,10 @@ QComboBox QAbstractItemView {{
     outline: 0;
 }}
 
+QSlider:horizontal {{
+    min-height: 20px;
+}}
+
 QSlider::groove:horizontal {{
     border: 1px solid {p.hairline};
     height: 6px;
@@ -318,11 +322,11 @@ QPushButton[fieldVariant="orange"] {{
     color: #FFFFFF;
     border: 1px solid {p.orange};
     border-radius: 2px;
-    padding: 5px 12px;
+    padding: 4px 11px;
     font-family: {font_stack};
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 700;
-    letter-spacing: 0.6px;
+    letter-spacing: 0.5px;
 }}
 
 QPushButton[fieldVariant="orange"]:hover {{

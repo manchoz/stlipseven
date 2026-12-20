@@ -34,9 +34,18 @@ from .core import (
     backup_wav_file,
     create_projects_from_tp7,
     create_projects_from_wav,
+    extract_stems_with_sidecar,
     restore_backup,
 )
-from .models import BackupResult, ProjectConfig, ProjectResult, RepackResult, RestoreResult, WavAnalysis
+from .models import (
+    BackupResult,
+    ExtractResult,
+    ProjectConfig,
+    ProjectResult,
+    RepackResult,
+    RestoreResult,
+    WavAnalysis,
+)
 from .mtp import (
     _ACTIVE_CANCELLED_WORKER,
     TP7MtpError,
@@ -407,13 +416,26 @@ def _add_convert_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def print_extract_result(result: ExtractResult) -> None:
+    print()
+    print(f"Extracted Stems: {result.project_name}")
+    print(f"  Source        : {result.source_path}")
+    print(f"  Output Folder : {result.output_dir}")
+    print(f"  Sidecar JSON  : {result.sidecar_path}")
+    print(f"  Tempo / Key   : {result.resolved_bpm:.2f} BPM  |  {result.resolved_key}")
+    print(f"  Stems ({len(result.extracted_stems)}):")
+    for stem in result.extracted_stems:
+        print(f"    - [{stem.channel_range_label}] {stem.name} -> {stem.stem_filename}")
+    print()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stlipseven",
         description=(
-            "StlipSeven: Create Ableton Live (.als) and Apple Logic Pro (.logicx / .fcpxml) "
-            "multitrack projects from a Teenage Engineering TP-7 12-track WAV file "
-            "(arranged as 6 stereo pairs, keeping only tracks with audio)."
+            "StlipSeven: Field-recorder multitrack archive manager for analyzing recordings, "
+            "lossless format repacking (.mka, .tp7/, .wv, .wav), and roughcut stem extraction "
+            "(with Ableton Live & Logic Pro export available under 'legacy daw')."
         ),
     )
     parser.add_argument(
@@ -422,10 +444,97 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command")
 
-    # 1. `convert` subcommand
+    # 1. `extract` subcommand (primary roughcut stem export)
+    p_extract = subparsers.add_parser(
+        "extract",
+        help="Extract active 2-ch WAV stems and a roughcut stems.json sidecar from a recording or archive.",
+    )
+    p_extract.add_argument(
+        "source",
+        help="Path to a multitrack WAV file, .tp7/ backup bundle, .mka, or .wv archive.",
+    )
+    p_extract.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="Destination directory for extracted stem folder (default: saved config stems_output_dir or home).",
+    )
+    p_extract.add_argument(
+        "-n",
+        "--name",
+        default=None,
+        help="Custom session folder name (defaults to the source stem name).",
+    )
+    p_extract.add_argument(
+        "-t",
+        "--threshold-db",
+        type=float,
+        default=None,
+        help="Silence detection threshold in dBFS (default: saved config or -70.0).",
+    )
+    p_extract.add_argument(
+        "--bpm",
+        type=float,
+        default=None,
+        help="Override tempo in BPM (default: auto-detected from audio).",
+    )
+    p_extract.add_argument(
+        "-k",
+        "--key",
+        default=None,
+        help="Override musical key/scale (e.g. 'C#m', 'F minor'); default is auto-detected.",
+    )
+    p_extract.add_argument(
+        "--profile",
+        choices=["default", "opxy"],
+        default=None,
+        help="Preset track naming profile ('default' or 'opxy').",
+    )
+    p_extract.add_argument(
+        "--tempo-track",
+        type=int,
+        default=None,
+        choices=[1, 2, 3, 4, 5, 6],
+        help="Stereo pair (1..6) used for tempo analysis (default: Track 1 when active).",
+    )
+    p_extract.add_argument(
+        "--track-name",
+        action="append",
+        metavar="PAIR=NAME",
+        help="Custom name for a stereo pair (1..6).",
+    )
+    p_extract.add_argument(
+        "--include-silent",
+        action="store_true",
+        help="Extract all stereo pairs even if silent (overrides silence filtering).",
+    )
+    p_extract.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore saved config.json and use built-in defaults.",
+    )
+    p_extract.add_argument(
+        "--json",
+        action="store_true",
+        help="Output extraction result as machine-readable JSON.",
+    )
+
+    # 1b. `legacy` subcommand group (`legacy daw`)
+    p_legacy = subparsers.add_parser(
+        "legacy",
+        help="Legacy DAW project exporters (Ableton Live & Logic Pro).",
+    )
+    legacy_sub = p_legacy.add_subparsers(dest="legacy_command")
+    p_legacy_daw = legacy_sub.add_parser(
+        "daw",
+        help="Generate Ableton Live (.als) and/or Apple Logic Pro (.logicx / .fcpxml) project(s).",
+    )
+    _add_convert_arguments(p_legacy_daw)
+
+    # 1c. `convert` deprecated alias
     p_convert = subparsers.add_parser(
         "convert",
-        help="Convert a TP-7 multitrack WAV, .tp7/ backup, .mka, or .wv archive into Ableton/Logic project(s).",
+        help="[Deprecated] Alias for 'legacy daw' (Ableton/Logic project export).",
     )
     _add_convert_arguments(p_convert)
 
@@ -821,7 +930,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=list(_EXAMPLE_SECTIONS.keys()),
         default=None,
-        help="Optional topic to filter examples ('convert', 'tp7', 'backup', 'daw', 'inspect', 'ui', 'config', 'completions').",
+        help="Optional topic to filter examples ('extract', 'backup', 'inspect', 'tp7', 'ui', 'config', 'completions', 'legacy').",
     )
 
     # 9. `config` subcommand
@@ -849,6 +958,50 @@ def _effective_config(args: argparse.Namespace) -> StlipSevenConfig:
     if getattr(args, "no_config", False):
         return StlipSevenConfig()
     return load_config()
+
+
+def _handle_extract(args: argparse.Namespace) -> int:
+    user_cfg = _effective_config(args)
+    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    profile = args.profile if args.profile is not None else user_cfg.profile
+    raw_out_dir = args.output_dir if args.output_dir else user_cfg.stems_output_dir
+    out_dir = Path(raw_out_dir).expanduser().resolve() if raw_out_dir else Path.home()
+
+    try:
+        track_names = _parse_track_names(args.track_name)
+        if args.bpm is not None and (not math.isfinite(args.bpm) or not 5.0 <= args.bpm <= 990.0):
+            raise ValueError(f"--bpm must be a finite number between 5.0 and 990.0 (got {args.bpm}).")
+        if not math.isfinite(threshold_db):
+            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        result = extract_stems_with_sidecar(
+            source_path=args.source,
+            output_dir=out_dir,
+            project_name=args.name,
+            threshold_db=threshold_db,
+            bpm=args.bpm,
+            key=args.key,
+            profile=profile,
+            tempo_track=args.tempo_track,
+            track_names=track_names,
+            include_silent=args.include_silent,
+            on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+        )
+        if args.json:
+            print(json.dumps(result.to_dict(), indent=2))
+        else:
+            print_extract_result(result)
+        return 0
+    except (FileNotFoundError, WavFormatError, NoActiveAudioTracksError, BackupError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"\nError: {exc}", file=sys.stderr)
+        return 1
 
 
 def _handle_convert(args: argparse.Namespace) -> int:
@@ -1572,13 +1725,31 @@ def _handle_demo_wav(args: argparse.Namespace) -> int:
 
 
 _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
-    "convert": (
-        "Local WAV Conversion",
+    "extract": (
+        "Stem Extraction for roughcut",
         (
-            ("Convert a TP-7 recording into both Ableton Live & Logic Pro projects", "stlipseven recording.wav"),
-            ("Generate only an Ableton Live project in ./out and open it", "stlipseven convert recording.wav -d ableton -o ./out --open"),
-            ("Generate only a Logic Pro project with a custom project name", "stlipseven convert recording.wav -d logic -n \"Live Jam 01\""),
-            ("Emit machine-readable JSON summary", "stlipseven convert recording.wav --json"),
+            ("Extract active 2-ch WAV stems + stems.json sidecar from an archive", "stlipseven extract session.mka -o ./stems"),
+            ("Extract from a WAV file with OP-XY track names and custom BPM", "stlipseven extract recording.wav --profile opxy --bpm 124 -o ./stems"),
+            ("Extract from a .tp7/ bundle and emit JSON summary", "stlipseven extract ./backups/recording.tp7 -o ./stems --json"),
+        ),
+    ),
+    "backup": (
+        "Lossless Compression, Repacking & Restoration",
+        (
+            ("Compress a local WAV recording into a single <stem>.mka (or --format flac for a <stem>.tp7/ bundle)", "stlipseven backup recording.wav -o ./backups"),
+            ("Compress a recording as a single .wv WavPack archive (requires `wavpack`)", "stlipseven backup recording.wav --format wv"),
+            ("Back up all TP-7 recordings over USB MTP incrementally in one session", "stlipseven tp7 backup -o ./tp7_backups"),
+            ("Restore a .mka, .tp7/, or .wv backup bit-identically back to multitrack .wav", "stlipseven restore ./backups/recording.mka -o ./restored.wav"),
+            ("Repack .tp7/ bundles in a folder to .mka losslessly (fast path, deleting verified sources)", "stlipseven repack ./backups --from flac --to mka --delete-source"),
+        ),
+    ),
+    "inspect": (
+        "Inspection & Demo WAV",
+        (
+            ("Inspect a recording or archive directly (shorthand)", "stlipseven recording.mka"),
+            ("Inspect a local 12ch/6ch WAV (levels, tempo, key, cue markers)", "stlipseven inspect recording.wav"),
+            ("Inspect with OP-XY naming and output JSON", "stlipseven inspect recording.wav --profile opxy --json"),
+            ("Generate a synthetic 12-channel 24-bit/48kHz test WAV", "stlipseven demo-wav TP7_Demo.wav --duration 8 --active-pairs 1,3,5"),
         ),
     ),
     "tp7": (
@@ -1590,43 +1761,15 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Inspect the latest remote WAV header + 1s audio peak scan", "stlipseven tp7 inspect latest --peak"),
             ("Download a recording by MTP File ID to ./recordings", "stlipseven tp7 pull 2 -o ./recordings"),
             ("Losslessly back up all recordings from TP-7 into ./tp7_backups", "stlipseven tp7 backup -o ./tp7_backups"),
-            ("Pull the latest TP-7 recording and create DAW projects directly", "stlipseven --from-tp7 --tp7-file latest"),
-        ),
-    ),
-    "backup": (
-        "Lossless Compression & Archiving",
-        (
-            ("Compress a local WAV recording into a single <stem>.mka (or --format flac for a <stem>.tp7/ bundle)", "stlipseven backup recording.wav -o ./backups"),
-            ("Compress a recording as a single .wv WavPack archive (requires `wavpack`)", "stlipseven backup recording.wav --format wv"),
-            ("Back up all TP-7 recordings over USB MTP incrementally in one session", "stlipseven tp7 backup -o ./tp7_backups"),
-            ("Convert a compressed .tp7/ or .wv backup straight into Ableton & Logic", "stlipseven convert ./backups/recording.tp7 -o ./projects"),
-            ("Restore a .tp7/ or .wv backup bit-identically back to multitrack .wav", "stlipseven restore ./backups/recording.tp7 -o ./restored.wav"),
-            ("Repack .tp7/ bundles in a folder to .mka losslessly (fast path, deleting verified sources)", "stlipseven repack ./backups --from flac --to mka --delete-source"),
-        ),
-    ),
-    "daw": (
-        "Profiles, Tempo, Key & Grid Alignment",
-        (
-            ("Use OP-XY profile (maps Track 1 to OP-XY Submix) and custom track names", "stlipseven recording.wav --profile opxy --track-name \"2=TX-6 Drums\""),
-            ("Detect tempo from Track 2 and align all active clips to Bar 1 Beat 1", "stlipseven recording.wav --tempo-track 2 --align-grid"),
-            ("Override detected BPM and musical key, and enable Ableton clip warping", "stlipseven recording.wav --bpm 124 -k \"F minor\" --warp"),
-        ),
-    ),
-    "inspect": (
-        "Local Inspection & Demo WAV",
-        (
-            ("Inspect a local 12ch/6ch WAV (levels, tempo, key, cue markers)", "stlipseven inspect recording.wav"),
-            ("Inspect with OP-XY naming and output JSON", "stlipseven inspect recording.wav --profile opxy --json"),
-            ("Generate a synthetic 12-channel 24-bit/48kHz test WAV", "stlipseven demo-wav TP7_Demo.wav --duration 8 --active-pairs 1,3,5"),
         ),
     ),
     "ui": (
         "Teenage Engineering Field Desktop UI",
         (
-            ("Launch the Field White desktop console", "stlipseven ui"),
-            ("Open a local WAV directly in Field Black theme", "stlipseven ui recording.wav --theme black"),
+            ("Launch the Field White Archive Manager console", "stlipseven ui"),
+            ("Open a local recording directly in Field Black theme", "stlipseven ui recording.mka --theme black"),
             ("Launch Compact Vertical Field Strip in TP-7 USB mode", "stlipseven ui --compact --from-tp7"),
-            ("Launch standalone UI entry point with OP-XY profile", "stlipseven-ui recording.wav --profile opxy -d ableton"),
+            ("Launch standalone UI entry point with OP-XY profile", "stlipseven-ui recording.wav --profile opxy"),
         ),
     ),
     "config": (
@@ -1644,6 +1787,15 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Install zsh completions into $fpath", "stlipseven completions zsh > \"${fpath[1]}/_stlipseven\""),
             ("Install fish completions", "stlipseven completions fish > ~/.config/fish/completions/stlipseven.fish"),
             ("Print full recursive help for all commands (or one command)", "stlipseven help\n  stlipseven help tp7"),
+        ),
+    ),
+    "legacy": (
+        "Legacy DAW Project Export (Ableton Live & Logic Pro)",
+        (
+            ("Generate both Ableton Live & Logic Pro projects", "stlipseven legacy daw recording.wav"),
+            ("Generate only an Ableton Live project in ./out and open it", "stlipseven legacy daw recording.wav -d ableton -o ./out --open"),
+            ("Detect tempo from Track 2 and align clips to Bar 1 Beat 1", "stlipseven legacy daw recording.mka --tempo-track 2 --align-grid"),
+            ("Override BPM and key, and enable Ableton clip warping", "stlipseven legacy daw recording.wav --bpm 124 -k \"F minor\" --warp"),
         ),
     ),
 }
@@ -1773,8 +1925,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
 
     # Convenience shorthand: if the first argument is not a known subcommand
-    # and isn't -h/--help/-V/--version, treat it as `stlipseven convert ...`
+    # and isn't -h/--help/-V/--version, treat it as `stlipseven inspect ...`
     known_subcommands = {
+        "extract",
+        "legacy",
         "convert",
         "inspect",
         "tp7",
@@ -1794,7 +1948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         and raw_args[0] not in known_subcommands
         and raw_args[0] not in ("-h", "--help", "-V", "--version")
     ):
-        raw_args = ["convert", *raw_args]
+        raw_args = ["inspect", *raw_args]
 
     parser = build_parser()
     if not raw_args:
@@ -1803,7 +1957,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parser.parse_args(raw_args)
     try:
+        if args.command == "extract":
+            return _handle_extract(args)
+        if args.command == "legacy":
+            if getattr(args, "legacy_command", None) == "daw":
+                return _handle_convert(args)
+            print("Error: specify a legacy subcommand (e.g. 'stlipseven legacy daw ...').", file=sys.stderr)
+            return 2
         if args.command == "convert":
+            print(
+                "Warning: 'stlipseven convert' is deprecated; use 'stlipseven legacy daw' "
+                "(or 'stlipseven extract' for roughcut stems).",
+                file=sys.stderr,
+            )
             return _handle_convert(args)
         if args.command == "inspect":
             return _handle_inspect(args)

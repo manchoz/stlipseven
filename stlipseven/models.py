@@ -433,6 +433,63 @@ class RestoreResult:
 
 
 @dataclass
+class ExtractResult:
+    """Result of extracting active stereo stems and a roughcut JSON sidecar."""
+
+    project_name: str
+    source_path: Path
+    output_dir: Path
+    sidecar_path: Path
+    analysis: WavAnalysis
+    resolved_bpm: float = 120.0
+    resolved_key: str = ""
+    extracted_stems: list[StereoPairInfo] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project_name": self.project_name,
+            "source_path": str(self.source_path),
+            "output_dir": str(self.output_dir),
+            "sidecar_path": str(self.sidecar_path),
+            "resolved_bpm": self.resolved_bpm,
+            "resolved_key": self.resolved_key,
+            "analysis": self.analysis.to_dict(),
+            "extracted_stems": [s.to_dict() for s in self.extracted_stems],
+        }
+
+
+@dataclass
+class LibraryItem:
+    """Lightweight metadata row for a local recording or archive in the Library browser."""
+
+    path: Path
+    format: RepackFormat
+    size_bytes: int
+    duration_seconds: float | None = None
+    active_pairs: int | None = None
+    total_pairs: int | None = None
+    bpm: float | None = None
+    key: str | None = None
+    mtime: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "name": self.path.name,
+            "format": self.format,
+            "size_bytes": int(self.size_bytes),
+            "duration_seconds": (
+                round(float(self.duration_seconds), 4) if self.duration_seconds is not None else None
+            ),
+            "active_pairs": int(self.active_pairs) if self.active_pairs is not None else None,
+            "total_pairs": int(self.total_pairs) if self.total_pairs is not None else None,
+            "bpm": round(float(self.bpm), 2) if self.bpm is not None else None,
+            "key": self.key,
+            "mtime": float(self.mtime),
+        }
+
+
+@dataclass
 class RepackResult:
     """Result of repacking a TP-7 backup or WAV recording into another lossless format."""
 

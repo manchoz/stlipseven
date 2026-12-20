@@ -10,6 +10,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QBoxLayout,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -30,6 +32,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QTableWidget,
@@ -40,15 +43,12 @@ from PyQt6.QtWidgets import (
 
 from .. import __version__
 from ..backup import (
-    _dir_size_bytes,
-    _load_manifest,
-    _read_wv_original_riff_size,
     is_mka_supported,
     resolve_backup_path,
     resolve_repack_source,
 )
 from ..config import StlipSevenConfig, load_config, save_config
-from .controller import UIController
+from .controller import UIController, _parse_tp7_filename_datetime
 from .icons import build_app_qicon, build_header_badge_pixmap
 from .theme import (
     COMPACT_WINDOW_SIZE,
@@ -61,7 +61,7 @@ from .widgets import (
     FieldButton,
     MiniTP7ReelWidget,
     OLEDStatusWidget,
-    TP7ReelWidget,
+    TP7ReelWidget,  # noqa: F401
     TX6StereoMeterStrip,
     _mono_font,
     ensure_field_fonts_loaded,
@@ -194,6 +194,202 @@ class _SortableTableItem(QTableWidgetItem):
         return NotImplemented
 
 
+class _LegacyDawExportDialog(QDialog):
+    """Compact modal dialog for Ableton Live / Logic Pro DAW project export."""
+
+    def __init__(self, parent_window: StlipSevenFieldWindow) -> None:
+        super().__init__(parent_window)
+        self._win = parent_window
+        self.setObjectName("FieldRoot")
+        self.setWindowTitle("DAW Exporter")
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        p = parent_window.current_palette
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        title = QLabel("DAW EXPORTER // ABLETON LIVE & LOGIC PRO", self)
+        title.setObjectName("FieldSectionLabel")
+        root.addWidget(title)
+        root.addWidget(make_hairline(Qt.Orientation.Horizontal, self))
+
+        form = QGridLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(8)
+        label_w = 56
+
+        # Row 0: DAW target pills
+        daw_lbl = QLabel("DAW", self)
+        daw_lbl.setObjectName("FieldSectionLabel")
+        daw_lbl.setFixedWidth(label_w)
+        daw_row = QHBoxLayout()
+        daw_row.setContentsMargins(0, 0, 0, 0)
+        daw_row.setSpacing(6)
+
+        self.daw_ableton_btn = FieldButton("ABLETON", variant="pill", parent=self, palette=p)
+        self.daw_ableton_btn.setCheckable(True)
+        self.daw_ableton_btn.clicked.connect(lambda: self._set_daw("ableton"))
+
+        self.daw_logic_btn = FieldButton("LOGIC", variant="pill", parent=self, palette=p)
+        self.daw_logic_btn.setCheckable(True)
+        self.daw_logic_btn.clicked.connect(lambda: self._set_daw("logic"))
+
+        self.daw_both_btn = FieldButton("BOTH", variant="pill", parent=self, palette=p)
+        self.daw_both_btn.setCheckable(True)
+        self.daw_both_btn.clicked.connect(lambda: self._set_daw("both"))
+
+        daw_row.addWidget(self.daw_ableton_btn)
+        daw_row.addWidget(self.daw_logic_btn)
+        daw_row.addWidget(self.daw_both_btn)
+        daw_row.addStretch(1)
+        form.addWidget(daw_lbl, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        form.addLayout(daw_row, 0, 1)
+
+        # Row 1: Options pills
+        opts_lbl = QLabel("OPTIONS", self)
+        opts_lbl.setObjectName("FieldSectionLabel")
+        opts_lbl.setFixedWidth(label_w)
+        opts_row = QHBoxLayout()
+        opts_row.setContentsMargins(0, 0, 0, 0)
+        opts_row.setSpacing(6)
+        self.align_grid_btn = FieldButton("ALIGN GRID", variant="pill", parent=self, palette=p)
+        self.align_grid_btn.setCheckable(True)
+        self.align_grid_btn.setChecked(bool(parent_window._align_grid))
+        self.align_grid_btn.clicked.connect(self._sync_opts)
+
+        self.warp_btn = FieldButton("WARP", variant="pill", parent=self, palette=p)
+        self.warp_btn.setCheckable(True)
+        self.warp_btn.setChecked(bool(parent_window._warp_clips))
+        self.warp_btn.clicked.connect(self._sync_opts)
+
+        opts_row.addWidget(self.align_grid_btn)
+        opts_row.addWidget(self.warp_btn)
+        opts_row.addStretch(1)
+        form.addWidget(opts_lbl, 1, 0, Qt.AlignmentFlag.AlignVCenter)
+        form.addLayout(opts_row, 1, 1)
+
+        # Row 2: Output dir
+        out_lbl = QLabel("OUT DIR", self)
+        out_lbl.setObjectName("FieldSectionLabel")
+        out_lbl.setFixedWidth(label_w)
+        out_row = QHBoxLayout()
+        out_row.setContentsMargins(0, 0, 0, 0)
+        out_row.setSpacing(6)
+        self.output_dir_edit = QLineEdit(str(parent_window._output_dir), self)
+        self.output_dir_edit.setMinimumWidth(40)
+        self.output_dir_edit.editingFinished.connect(self._sync_opts)
+        side_btn_w = 68
+        self.choose_out_btn = FieldButton("OUT...", variant="default", parent=self, palette=p)
+        self.choose_out_btn.setFixedWidth(side_btn_w)
+        self.choose_out_btn.clicked.connect(self._choose_dir)
+        out_row.addWidget(self.output_dir_edit, 1)
+        out_row.addWidget(self.choose_out_btn, 0)
+        form.addWidget(out_lbl, 2, 0, Qt.AlignmentFlag.AlignVCenter)
+        form.addLayout(out_row, 2, 1)
+        form.setColumnStretch(1, 1)
+        root.addLayout(form)
+
+        root.addWidget(make_hairline(Qt.Orientation.Horizontal, self))
+
+        # Primary export & close row
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        self.export_btn = FieldButton("EXPORT DAW PROJECT", variant="orange", parent=self, palette=p)
+        self.export_btn.clicked.connect(self._trigger_export)
+        self.close_btn = FieldButton("CLOSE", variant="default", parent=self, palette=p)
+        self.close_btn.setFixedWidth(side_btn_w)
+        self.close_btn.clicked.connect(self.close)
+        act_row.addWidget(self.export_btn, 1)
+        act_row.addWidget(self.close_btn, 0)
+        root.addLayout(act_row)
+
+        # Post-export open/reveal row
+        post_row = QHBoxLayout()
+        post_row.setSpacing(6)
+        self.open_als_btn = FieldButton("OPEN .ALS", variant="blue", parent=self, palette=p)
+        self.open_als_btn.clicked.connect(parent_window._open_als)
+        self.open_logicx_btn = FieldButton("OPEN .LOGICX", variant="blue", parent=self, palette=p)
+        self.open_logicx_btn.clicked.connect(parent_window._open_logicx)
+        self.reveal_daw_btn = FieldButton("REVEAL", variant="default", parent=self, palette=p)
+        self.reveal_daw_btn.setFixedWidth(side_btn_w)
+        self.reveal_daw_btn.clicked.connect(parent_window._reveal_daw_in_finder)
+        post_row.addWidget(self.open_als_btn, 1)
+        post_row.addWidget(self.open_logicx_btn, 1)
+        post_row.addWidget(self.reveal_daw_btn, 0)
+        root.addLayout(post_row)
+
+        self.sync_from_window()
+
+    def _set_daw(self, daw: str) -> None:
+        self._win._set_daw(daw)
+        self.sync_from_window()
+
+    def _sync_opts(self) -> None:
+        self._win._align_grid = self.align_grid_btn.isChecked()
+        self._win._warp_clips = self.warp_btn.isChecked()
+        raw = self.output_dir_edit.text().strip()
+        if raw:
+            self._win._output_dir = Path(raw)
+        self._win._save_preferences()
+
+    def _choose_dir(self) -> None:
+        start = self.output_dir_edit.text().strip() or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Legacy DAW Output Directory", start)
+        if chosen:
+            self.output_dir_edit.setText(chosen)
+            self._sync_opts()
+
+    def _trigger_export(self) -> None:
+        self._sync_opts()
+        self._win.convert_current_wav()
+
+    def sync_from_window(self) -> None:
+        p = self._win.current_palette
+        self.setStyleSheet(build_stylesheet(p, font_family=get_active_mono_font_family()))
+        for btn in (
+            self.daw_ableton_btn,
+            self.daw_logic_btn,
+            self.daw_both_btn,
+            self.align_grid_btn,
+            self.warp_btn,
+            self.choose_out_btn,
+            self.export_btn,
+            self.close_btn,
+            self.open_als_btn,
+            self.open_logicx_btn,
+            self.reveal_daw_btn,
+        ):
+            btn.set_palette(p)
+        self.daw_ableton_btn.setChecked(self._win._daw == "ableton")
+        self.daw_logic_btn.setChecked(self._win._daw == "logic")
+        self.daw_both_btn.setChecked(self._win._daw == "both")
+        self.align_grid_btn.setChecked(bool(self._win._align_grid))
+        self.warp_btn.setChecked(bool(self._win._warp_clips))
+        self.output_dir_edit.setText(str(self._win._output_dir))
+        self.export_btn.setEnabled((not self._win._busy) and (self._win._current_wav_path is not None))
+        res = self._win._last_daw_result or {}
+        als = res.get("ableton_als_path")
+        logicx = res.get("logic_bundle_path")
+        has_als = bool(als and Path(str(als)).exists())
+        has_logicx = bool(logicx and Path(str(logicx)).exists())
+        self.open_als_btn.setEnabled(has_als)
+        self.open_logicx_btn.setEnabled(has_logicx)
+        self.reveal_daw_btn.setEnabled(
+            has_als or has_logicx or bool(res.get("ableton_project_dir") or res.get("logic_project_dir"))
+        )
+
+
+def _format_size_compact(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes}B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024.0:.0f}K"
+    return f"{num_bytes / (1024.0 * 1024.0):.1f}M"
+
+
 class StlipSevenFieldWindow(QMainWindow):
     """Teenage Engineering Field console window (Console 1120x650 & Compact 500x780)."""
 
@@ -221,9 +417,10 @@ class StlipSevenFieldWindow(QMainWindow):
         if from_tp7 is True:
             self._source_mode: str = "tp7"
         elif wav_path or from_tp7 is False:
-            self._source_mode = "local"
+            self._source_mode = "library"
         else:
-            self._source_mode = cfg.source_mode
+            raw_mode = str(cfg.source_mode or "library").strip().lower()
+            self._source_mode = "tp7" if raw_mode == "tp7" else "library"
         if profile is not None:
             self._profile: str = "opxy" if str(profile).strip().lower() == "opxy" else "default"
         else:
@@ -235,6 +432,8 @@ class StlipSevenFieldWindow(QMainWindow):
             self._daw = cfg.daw
         else:
             self._daw = "both"
+        self._align_grid: bool = bool(cfg.align_grid)
+        self._warp_clips: bool = bool(cfg.warp_clips)
         self._backup_format: str = (
             "flac" if cfg.backup_format == "mka" and not is_mka_supported() else cfg.backup_format
         )
@@ -242,22 +441,30 @@ class StlipSevenFieldWindow(QMainWindow):
         self._output_dir: Path = (
             Path(output_dir).expanduser() if has_explicit_out else Path(cfg.output_dir).expanduser()  # type: ignore[arg-type]
         )
+        self._stems_output_dir: Path = (
+            Path(output_dir).expanduser() if has_explicit_out else Path(cfg.stems_output_dir).expanduser()  # type: ignore[arg-type]
+        )
         self._backup_output_dir: Path = (
             Path(output_dir).expanduser() if has_explicit_out else Path(cfg.backup_output_dir).expanduser()  # type: ignore[arg-type]
         )
+        self._library_dir: Path = Path(cfg.library_dir).expanduser() if cfg.library_dir else Path.home()
         self._last_browse_dir: Path = Path(cfg.last_browse_dir).expanduser() if cfg.last_browse_dir else Path.home()
         self._restore_output_dir: str = cfg.restore_output_dir
         self._open_after: bool = bool(cfg.open_after)
         self._controller.state.open_after = self._open_after
+        self._controller.state.library_dir = str(self._library_dir)
+        self._controller.state.stems_output_dir = str(self._stems_output_dir)
         self._current_wav_path: Path | None = Path(wav_path).expanduser() if wav_path else None
-        init_bkp = resolve_backup_path(self._current_wav_path) if self._current_wav_path is not None else None
+        if self._current_wav_path is not None and self._current_wav_path.parent.is_dir():
+            self._library_dir = self._current_wav_path.parent
         self._repack_format: str = "mka" if is_mka_supported() else "flac"
-        self._backup_local_wav_path: Path | None = (
-            self._current_wav_path if (self._current_wav_path is not None and init_bkp is None) else None
-        )
-        self._restore_backup_path: Path | None = init_bkp[0] if init_bkp is not None else None
+        self._delete_source: bool = False
+        self._library_items: list[dict[str, Any]] = []
+        self._last_extract_dir: Path | None = None
+        self._last_sidecar_path: Path | None = None
         self._last_backup_path: Path | None = None
-        self._last_restored_wav_path: Path | None = None
+        self._last_daw_result: dict[str, Any] | None = None
+        self._legacy_dialog: _LegacyDawExportDialog | None = None
         self._tempo_track: int | None = None
         self._track_names: dict[int, str] = {}
         self._analysis_data: dict[str, Any] | None = None
@@ -283,19 +490,16 @@ class StlipSevenFieldWindow(QMainWindow):
         self._pending_initial_wav: Path | None = self._current_wav_path
         self._pending_initial_tp7: bool = bool(from_tp7)
 
-        self.setWindowTitle("StlipSeven // Field")
+        self.setWindowTitle("StlipSeven // Field — Archive Manager")
         self._build_ui()
         if sys.platform == "darwin":
             self._setup_macos_menubar()
         self.apply_theme(self._palette.name)
         self.set_compact(self._compact)
         self._set_source_mode(self._source_mode, trigger_scan=False)
-        self._sync_daw_buttons()
-        self._sync_backup_buttons()
         self._sync_profile_button()
+        self._sync_repack_format_buttons()
         self._update_post_export_buttons()
-        if self._tp7_extended_view:
-            self._populate_tp7_table()
         self._ui_ready = True
 
         self._usb_poll_timer = QTimer(self)
@@ -340,37 +544,37 @@ class StlipSevenFieldWindow(QMainWindow):
         self.brand_icon_label.setPixmap(build_header_badge_pixmap(self._palette, size=18))
         brand_layout.addWidget(self.brand_icon_label)
 
-        self.brand_label = QLabel("STLIPSEVEN // FIELD", self._brand_box)
+        self.brand_label = QLabel("STLIPSEVEN // FIELD — ARCHIVE MANAGER", self._brand_box)
         self.brand_label.setObjectName("FieldBrandLabel")
         brand_layout.addWidget(self.brand_label)
+        brand_layout.addStretch(1)
 
+        usb_pill = QHBoxLayout()
+        usb_pill.setContentsMargins(0, 0, 0, 0)
+        usb_pill.setSpacing(4)
         self.usb_led = QLabel("●", self._brand_box)
         self.usb_led.setFont(_mono_font(10.0, bold=True))
         self.usb_status_label = QLabel("USB: IDLE", self._brand_box)
         self.usb_status_label.setObjectName("FieldMutedLabel")
-        brand_layout.addWidget(self.usb_led)
-        brand_layout.addWidget(self.usb_status_label)
+        usb_pill.addWidget(self.usb_led)
+        usb_pill.addWidget(self.usb_status_label)
+        brand_layout.addLayout(usb_pill)
 
         self._source_switch_box = QWidget(self._header_frame)
         src_sw_layout = QHBoxLayout(self._source_switch_box)
         src_sw_layout.setContentsMargins(0, 0, 0, 0)
         src_sw_layout.setSpacing(4)
 
-        self.local_mode_btn = FieldButton("CONVERT", variant="pill", parent=self._source_switch_box, palette=self._palette)
-        self.local_mode_btn.setCheckable(True)
-        self.local_mode_btn.clicked.connect(lambda: self._set_source_mode("local"))
+        self.library_mode_btn = FieldButton("LIBRARY", variant="pill", parent=self._source_switch_box, palette=self._palette)
+        self.library_mode_btn.setCheckable(True)
+        self.library_mode_btn.clicked.connect(lambda: self._set_source_mode("library"))
 
         self.tp7_mode_btn = FieldButton("TP-7 USB", variant="pill", parent=self._source_switch_box, palette=self._palette)
         self.tp7_mode_btn.setCheckable(True)
         self.tp7_mode_btn.clicked.connect(lambda: self._set_source_mode("tp7"))
 
-        self.backup_mode_btn = FieldButton("BACKUP", variant="pill", parent=self._source_switch_box, palette=self._palette)
-        self.backup_mode_btn.setCheckable(True)
-        self.backup_mode_btn.clicked.connect(lambda: self._set_source_mode("backup"))
-
-        src_sw_layout.addWidget(self.local_mode_btn)
+        src_sw_layout.addWidget(self.library_mode_btn)
         src_sw_layout.addWidget(self.tp7_mode_btn)
-        src_sw_layout.addWidget(self.backup_mode_btn)
 
         self._chrome_box = QWidget(self._header_frame)
         chrome_layout = QHBoxLayout(self._chrome_box)
@@ -410,98 +614,174 @@ class StlipSevenFieldWindow(QMainWindow):
         self._body_grid.setSpacing(6)
         self._root_layout.addWidget(self._body_widget, 1)
 
-        # 3A. Source Deck (Local WAV Reel / TP-7 USB Browser)
-        self._source_deck = QFrame(self._body_widget)
+        # 3A. Left Browser Deck (Unified LIBRARY | TP-7 USB Table)
+        self._source_deck = _BackupDropPanel(self._body_widget)
         self._source_deck.setObjectName("FieldDeck")
+        self._source_deck.backup_dropped.connect(self.load_wav)
         source_deck_layout = QVBoxLayout(self._source_deck)
         source_deck_layout.setContentsMargins(8, 8, 8, 8)
         source_deck_layout.setSpacing(6)
 
+        # Toolbar stack switches between LIBRARY and TP-7 USB headers
         self._source_stack = QStackedWidget(self._source_deck)
-        source_deck_layout.addWidget(self._source_stack, 1)
+        self._source_stack.setMaximumHeight(96)
+        source_deck_layout.addWidget(self._source_stack, 0)
 
-        # Page 0: Local WAV Reel
-        local_page = QWidget(self._source_stack)
-        local_layout = QVBoxLayout(local_page)
-        local_layout.setContentsMargins(0, 0, 0, 0)
-        local_layout.setSpacing(6)
+        # Toolbar Page 0: LIBRARY
+        lib_hdr = QWidget(self._source_stack)
+        lib_hdr_layout = QVBoxLayout(lib_hdr)
+        lib_hdr_layout.setContentsMargins(0, 0, 0, 0)
+        lib_hdr_layout.setSpacing(4)
 
-        self.reel = TP7ReelWidget(local_page, palette=self._palette, compact=self._compact)
-        self.reel.file_dropped.connect(self.load_wav)
-        self.reel.clicked.connect(self._browse_wav_file)
-        local_layout.addWidget(self.reel, 1)
-
-        local_bar = QHBoxLayout()
-        local_bar.setSpacing(4)
-        self.wav_path_edit = QLineEdit(local_page)
-        self.wav_path_edit.setReadOnly(True)
-        self.wav_path_edit.setPlaceholderText("Drop .WAV / .TP7 / .WV or browse...")
-        if self._current_wav_path is not None:
-            self.wav_path_edit.setText(str(self._current_wav_path))
-        self.browse_wav_btn = FieldButton("BROWSE TRACK", variant="default", parent=local_page, palette=self._palette)
+        lib_dir_row = QHBoxLayout()
+        lib_dir_row.setSpacing(4)
+        self.library_dir_edit = QLineEdit(str(self._library_dir), lib_hdr)
+        self.library_dir_edit.setMinimumWidth(40)
+        self.library_dir_edit.setPlaceholderText("Library folder...")
+        self.library_dir_edit.setToolTip(str(self._library_dir))
+        self.library_dir_edit.editingFinished.connect(self._on_library_dir_edited)
+        self.library_browse_btn = FieldButton("FOLDER...", variant="default", parent=lib_hdr, palette=self._palette)
+        self.library_browse_btn.clicked.connect(self._choose_library_dir)
+        self.library_scan_btn = FieldButton("SCAN", variant="blue", parent=lib_hdr, palette=self._palette)
+        self.library_scan_btn.setToolTip("Scan or rescan the selected library folder (click STOP while scanning)")
+        self.library_scan_btn.clicked.connect(self._on_library_scan_or_stop_clicked)
+        self.browse_wav_btn = FieldButton("OPEN...", variant="default", parent=lib_hdr, palette=self._palette)
+        self.browse_wav_btn.setToolTip("Open a single .wav, .mka, .tp7/, or .wv file")
         self.browse_wav_btn.clicked.connect(self._browse_wav_file)
-        local_bar.addWidget(self.wav_path_edit, 1)
-        local_bar.addWidget(self.browse_wav_btn, 0)
-        local_layout.addLayout(local_bar)
+        lib_dir_row.addWidget(self.library_dir_edit, 1)
+        lib_dir_row.addWidget(self.library_browse_btn, 0)
+        lib_dir_row.addWidget(self.library_scan_btn, 0)
+        lib_dir_row.addWidget(self.browse_wav_btn, 0)
+        lib_hdr_layout.addLayout(lib_dir_row)
 
-        self._source_stack.addWidget(local_page)
+        lib_filter_row = QHBoxLayout()
+        lib_filter_row.setSpacing(4)
+        self.library_filter_edit = QLineEdit(lib_hdr)
+        self.library_filter_edit.setMinimumWidth(40)
+        self.library_filter_edit.setPlaceholderText("Filter recordings & archives...")
+        self.library_filter_edit.textChanged.connect(self._populate_library_table)
+        self.library_count_label = QLabel("0 ITEMS", lib_hdr)
+        self.library_count_label.setObjectName("FieldMutedLabel")
+        self.library_view_btn = FieldButton("EXT", variant="pill", parent=lib_hdr, palette=self._palette)
+        self.library_view_btn.setCheckable(True)
+        self.library_view_btn.setChecked(self._tp7_extended_view)
+        self.library_view_btn.setToolTip("Toggle Extended Columns (Active, BPM, Key, Duration)")
+        self.library_view_btn.clicked.connect(lambda _checked=False: self.toggle_tp7_extended_view())
+        lib_filter_row.addWidget(self.library_filter_edit, 1)
+        lib_filter_row.addWidget(self.library_count_label, 0)
+        lib_filter_row.addWidget(self.library_view_btn, 0)
+        lib_hdr_layout.addLayout(lib_filter_row)
+        self._source_stack.addWidget(lib_hdr)
 
-        # Page 1: TP-7 USB Browser
-        tp7_page = QWidget(self._source_stack)
-        tp7_layout = QVBoxLayout(tp7_page)
-        tp7_layout.setContentsMargins(0, 0, 0, 0)
-        tp7_layout.setSpacing(6)
+        # Toolbar Page 1: TP-7 USB
+        tp7_hdr = QWidget(self._source_stack)
+        tp7_hdr_layout = QVBoxLayout(tp7_hdr)
+        tp7_hdr_layout.setContentsMargins(0, 0, 0, 0)
+        tp7_hdr_layout.setSpacing(4)
 
         tp7_top = QHBoxLayout()
         tp7_top.setSpacing(4)
-        self.tp7_device_label = QLabel("TP-7 USB // NOT SCANNED", tp7_page)
+        self.tp7_device_label = QLabel("TP-7 USB // NOT SCANNED", tp7_hdr)
         self.tp7_device_label.setObjectName("FieldSectionLabel")
-        self.tp7_mini_reel = MiniTP7ReelWidget(tp7_page, palette=self._palette)
-        self.tp7_view_btn = FieldButton("EXT", variant="default", parent=tp7_page, palette=self._palette)
+        self.tp7_mini_reel = MiniTP7ReelWidget(tp7_hdr, palette=self._palette)
+        self.tp7_view_btn = FieldButton("EXT", variant="pill", parent=tp7_hdr, palette=self._palette)
         self.tp7_view_btn.setCheckable(True)
         self.tp7_view_btn.setChecked(self._tp7_extended_view)
         self.tp7_view_btn.setToolTip("Toggle Extended TP-7 Recording List View")
         self.tp7_view_btn.clicked.connect(lambda _checked=False: self.toggle_tp7_extended_view())
-        self.scan_tp7_btn = FieldButton("SCAN TP-7", variant="blue", parent=tp7_page, palette=self._palette)
+        self.scan_tp7_btn = FieldButton("SCAN TP-7", variant="blue", parent=tp7_hdr, palette=self._palette)
         self.scan_tp7_btn.clicked.connect(self.scan_tp7)
         tp7_top.addWidget(self.tp7_device_label, 1)
         tp7_top.addWidget(self.tp7_mini_reel, 0)
         tp7_top.addWidget(self.tp7_view_btn, 0)
         tp7_top.addWidget(self.scan_tp7_btn, 0)
-        tp7_layout.addLayout(tp7_top)
+        tp7_hdr_layout.addLayout(tp7_top)
 
-        self.tp7_notice_label = QLabel("", tp7_page)
+        self.tp7_notice_label = QLabel("", tp7_hdr)
         self.tp7_notice_label.setWordWrap(True)
         self.tp7_notice_label.setVisible(False)
-        tp7_layout.addWidget(self.tp7_notice_label)
+        tp7_hdr_layout.addWidget(self.tp7_notice_label)
+        self._source_stack.addWidget(tp7_hdr)
 
-        self.tp7_table = QTableWidget(0, 4, tp7_page)
-        self._configure_tp7_table(self.tp7_table, multi_select=False)
-        self.tp7_table.itemSelectionChanged.connect(lambda: self._on_table_selection_changed(from_backup=False))
-        tp7_layout.addWidget(self.tp7_table, 1)
+        # Unified browser table shared by both LIBRARY and TP-7 USB
+        self.browser_table = QTableWidget(0, 4, self._source_deck)
+        self._configure_tp7_table(self.browser_table, multi_select=True)
+        self.browser_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.browser_table.itemSelectionChanged.connect(self._on_browser_selection_changed)
+        self.tp7_table = self.browser_table
+        source_deck_layout.addWidget(self.browser_table, 1)
 
-        tp7_actions = QHBoxLayout()
+        # Bottom action stack switches between LIBRARY batch bar and TP-7 USB action bar
+        self._browser_actions_stack = QStackedWidget(self._source_deck)
+        self._browser_actions_stack.setMaximumHeight(38)
+        source_deck_layout.addWidget(self._browser_actions_stack, 0)
+
+        lib_actions_w = QWidget(self._browser_actions_stack)
+        lib_actions = QHBoxLayout(lib_actions_w)
+        lib_actions.setContentsMargins(0, 0, 0, 0)
+        lib_actions.setSpacing(4)
+        self.batch_repack_fmt_btn = FieldButton("REPACK TO: MKA", variant="blue", parent=lib_actions_w, palette=self._palette)
+        self.batch_repack_fmt_btn.setMinimumWidth(116)
+        self.batch_repack_fmt_btn.setToolTip("Cycle target archive format: MKA, TP7 (FLAC), WV, or WAV")
+        self.batch_repack_fmt_btn.clicked.connect(self._cycle_repack_format)
+        self.batch_repack_btn = FieldButton("REPACK", variant="default", parent=lib_actions_w, palette=self._palette)
+        self.batch_repack_btn.clicked.connect(self.repack_selected_library_items)
+        self.batch_extract_btn = FieldButton("EXTRACT STEMS", variant="orange", parent=lib_actions_w, palette=self._palette)
+        self.batch_extract_btn.clicked.connect(self.extract_selected_library_items)
+        self.library_reveal_btn = FieldButton("REVEAL", variant="default", parent=lib_actions_w, palette=self._palette)
+        self.library_reveal_btn.clicked.connect(self._reveal_selected_library_item)
+        lib_actions.addWidget(self.batch_repack_fmt_btn, 0)
+        lib_actions.addWidget(self.batch_repack_btn, 1)
+        lib_actions.addWidget(self.batch_extract_btn, 1)
+        lib_actions.addWidget(self.library_reveal_btn, 0)
+        self._browser_actions_stack.addWidget(lib_actions_w)
+
+        tp7_actions_w = QWidget(self._browser_actions_stack)
+        tp7_actions = QHBoxLayout(tp7_actions_w)
+        tp7_actions.setContentsMargins(0, 0, 0, 0)
         tp7_actions.setSpacing(4)
-        self.tp7_inspect_btn = FieldButton("INSPECT", variant="default", parent=tp7_page, palette=self._palette)
+        self.tp7_inspect_btn = FieldButton("INSPECT", variant="default", parent=tp7_actions_w, palette=self._palette)
         self.tp7_inspect_btn.clicked.connect(self.inspect_selected_tp7)
         self.tp7_inspect_btn.setEnabled(False)
+        self.tp7_backup_btn = FieldButton("BACKUP SELECTED", variant="default", parent=tp7_actions_w, palette=self._palette)
+        self.tp7_backup_btn.clicked.connect(self.backup_selected_tp7)
+        self.tp7_backup_btn.setEnabled(False)
+        self.tp7_backup_all_btn = FieldButton("BACKUP ALL", variant="blue", parent=tp7_actions_w, palette=self._palette)
+        self.tp7_backup_all_btn.clicked.connect(self.backup_all_tp7)
+        self.tp7_backup_all_btn.setEnabled(False)
+        self.tp7_pull_btn = FieldButton("PULL", variant="orange", parent=tp7_actions_w, palette=self._palette)
+        self.tp7_pull_btn.clicked.connect(self.pull_selected_tp7)
+        self.tp7_pull_btn.setEnabled(False)
+        tp7_actions.addWidget(self.tp7_inspect_btn, 0)
+        tp7_actions.addWidget(self.tp7_backup_btn, 1)
+        tp7_actions.addWidget(self.tp7_backup_all_btn, 1)
+        tp7_actions.addWidget(self.tp7_pull_btn, 0)
+        self._browser_actions_stack.addWidget(tp7_actions_w)
 
-        self.tp7_pull_convert_btn = FieldButton("PULL && CONVERT", variant="orange", parent=tp7_page, palette=self._palette)
-        self.tp7_pull_convert_btn.clicked.connect(self.pull_and_convert_tp7)
-        self.tp7_pull_convert_btn.setEnabled(False)
-
-        tp7_actions.addWidget(self.tp7_inspect_btn, 1)
-        tp7_actions.addWidget(self.tp7_pull_convert_btn, 2)
-        tp7_layout.addLayout(tp7_actions)
-
-        self._source_stack.addWidget(tp7_page)
-
-        # 3B. Mixer + Parameters + Export Deck
+        # 3B. Right Inspector Deck: TRACK ANALYZER & ROUGH/CUT PREP
         self._mixer_deck = QFrame(self._body_widget)
         self._mixer_deck.setObjectName("FieldDeck")
         mixer_layout = QVBoxLayout(self._mixer_deck)
         mixer_layout.setContentsMargins(8, 8, 8, 8)
         mixer_layout.setSpacing(6)
+
+        inspector_top = QHBoxLayout()
+        inspector_top.setSpacing(6)
+        self.inspector_title_label = QLabel("TRACK ANALYZER & ROUGH/CUT PREP", self._mixer_deck)
+        self.inspector_title_label.setObjectName("FieldSectionLabel")
+        self.wav_path_edit = QLineEdit(self._mixer_deck)
+        self.wav_path_edit.setMinimumWidth(40)
+        self.wav_path_edit.setReadOnly(True)
+        self.wav_path_edit.setPlaceholderText("Select a recording or archive from LIBRARY...")
+        if self._current_wav_path is not None:
+            self.wav_path_edit.setText(self._current_wav_path.name)
+            self.wav_path_edit.setToolTip(str(self._current_wav_path))
+            self.wav_path_edit.setCursorPosition(0)
+        self.reel = MiniTP7ReelWidget(self._mixer_deck, palette=self._palette)
+        inspector_top.addWidget(self.inspector_title_label, 0)
+        inspector_top.addWidget(self.wav_path_edit, 1)
+        inspector_top.addWidget(self.reel, 0)
+        mixer_layout.addLayout(inspector_top)
 
         # Meter Bay (switches LeftToRight <-> TopToBottom via QBoxLayout)
         self._meters_scroll = QScrollArea(self._mixer_deck)
@@ -533,16 +813,22 @@ class StlipSevenFieldWindow(QMainWindow):
         self._params_grid.setHorizontalSpacing(6)
         self._params_grid.setVerticalSpacing(5)
 
-        # Threshold row widgets
+        # Silence gate threshold row
         self._thr_box = QWidget(self._params_panel)
         thr_layout = QHBoxLayout(self._thr_box)
         thr_layout.setContentsMargins(0, 0, 0, 0)
         thr_layout.setSpacing(6)
 
-        self.threshold_title = QLabel("THR", self._thr_box)
+        thr_tip = (
+            "Silence gate threshold (dBFS): tracks peaking below the dashed red line on the meters "
+            "are marked SILENT and omitted from extracted stems."
+        )
+        self.threshold_title = QLabel("SILENCE GATE", self._thr_box)
         self.threshold_title.setObjectName("FieldSectionLabel")
+        self.threshold_title.setToolTip(thr_tip)
         self.threshold_slider = QSlider(Qt.Orientation.Horizontal, self._thr_box)
         self.threshold_slider.setRange(-90, -20)
+        self.threshold_slider.setToolTip(thr_tip)
         slider_init = int(round(max(-90.0, min(-20.0, self._threshold_db))))
         self.threshold_slider.setValue(slider_init)
         self.threshold_slider.valueChanged.connect(self._on_threshold_changed)
@@ -551,14 +837,11 @@ class StlipSevenFieldWindow(QMainWindow):
         self.threshold_value_label.setObjectName("FieldValueLabel")
         self.threshold_value_label.setMinimumWidth(46)
         self.threshold_value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-        self.profile_btn = FieldButton("PROFILE: DEFAULT", variant="pill", parent=self._thr_box, palette=self._palette)
-        self.profile_btn.clicked.connect(self.toggle_profile)
+        self.threshold_value_label.setToolTip(thr_tip)
 
         thr_layout.addWidget(self.threshold_title)
         thr_layout.addWidget(self.threshold_slider, 1)
         thr_layout.addWidget(self.threshold_value_label)
-        thr_layout.addWidget(self.profile_btn)
 
         # BPM / Key / Name overrides
         self._meta_box = QWidget(self._params_panel)
@@ -581,6 +864,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self.name_label = QLabel("NAME", self._meta_box)
         self.name_label.setObjectName("FieldSectionLabel")
         self.project_name_edit = QLineEdit(self._meta_box)
+        self.project_name_edit.setMinimumWidth(40)
         self.project_name_edit.setPlaceholderText("AUTO (WAV STEM)")
 
         meta_layout.addWidget(self.bpm_label)
@@ -590,103 +874,77 @@ class StlipSevenFieldWindow(QMainWindow):
         meta_layout.addWidget(self.name_label)
         meta_layout.addWidget(self.project_name_edit, 1)
 
-        # Option toggles
+        # Option pills centered on one row (PROFILE, INCLUDE SILENT, DELETE SOURCE)
         self._options_box = QWidget(self._params_panel)
         opts_layout = QHBoxLayout(self._options_box)
         opts_layout.setContentsMargins(0, 0, 0, 0)
-        opts_layout.setSpacing(4)
+        opts_layout.setSpacing(6)
 
-        self.align_grid_btn = FieldButton("ALIGN GRID", variant="pill", parent=self._options_box, palette=self._palette)
-        self.align_grid_btn.setCheckable(True)
-        self.align_grid_btn.setChecked(bool(self._init_cfg.align_grid))
-        self.align_grid_btn.clicked.connect(lambda _c=False: self._save_preferences())
-
-        self.warp_btn = FieldButton("WARP", variant="pill", parent=self._options_box, palette=self._palette)
-        self.warp_btn.setCheckable(True)
-        self.warp_btn.setChecked(bool(self._init_cfg.warp_clips))
-        self.warp_btn.clicked.connect(lambda _c=False: self._save_preferences())
+        self.profile_btn = FieldButton("PROFILE: DEFAULT", variant="pill", parent=self._options_box, palette=self._palette)
+        self.profile_btn.setToolTip("Toggle track naming preset: DEFAULT vs OP-XY (maps Ch 1-2 to OP-XY Submix)")
+        self.profile_btn.clicked.connect(self.toggle_profile)
 
         self.include_silent_btn = FieldButton("INCLUDE SILENT", variant="pill", parent=self._options_box, palette=self._palette)
         self.include_silent_btn.setCheckable(True)
         self.include_silent_btn.setChecked(bool(self._init_cfg.include_silent))
+        self.include_silent_btn.setToolTip("Include silent stereo pairs when extracting stems")
         self.include_silent_btn.clicked.connect(lambda _c=False: self._save_preferences())
 
-        opts_layout.addWidget(self.align_grid_btn)
-        opts_layout.addWidget(self.warp_btn)
+        self.delete_source_btn = FieldButton("DELETE SOURCE", variant="pill", parent=self._options_box, palette=self._palette)
+        self.delete_source_btn.setCheckable(True)
+        self.delete_source_btn.setChecked(False)
+        self.delete_source_btn.setToolTip("Delete original source after verified repack (never persisted)")
+        self.delete_source_btn.clicked.connect(self._on_delete_source_toggled)
+
+        opts_layout.addStretch(1)
+        opts_layout.addWidget(self.profile_btn)
         opts_layout.addWidget(self.include_silent_btn)
+        opts_layout.addWidget(self.delete_source_btn)
         opts_layout.addStretch(1)
 
-        # Target DAW selector
-        self._daw_box = QWidget(self._params_panel)
-        daw_layout = QHBoxLayout(self._daw_box)
-        daw_layout.setContentsMargins(0, 0, 0, 0)
-        daw_layout.setSpacing(4)
-
-        daw_lbl = QLabel("DAW", self._daw_box)
-        daw_lbl.setObjectName("FieldSectionLabel")
-        daw_layout.addWidget(daw_lbl)
-
-        self.daw_ableton_btn = FieldButton("ABLETON", variant="pill", parent=self._daw_box, palette=self._palette)
-        self.daw_ableton_btn.setCheckable(True)
-        self.daw_ableton_btn.clicked.connect(lambda: self._set_daw("ableton"))
-
-        self.daw_logic_btn = FieldButton("LOGIC", variant="pill", parent=self._daw_box, palette=self._palette)
-        self.daw_logic_btn.setCheckable(True)
-        self.daw_logic_btn.clicked.connect(lambda: self._set_daw("logic"))
-
-        self.daw_both_btn = FieldButton("BOTH", variant="pill", parent=self._daw_box, palette=self._palette)
-        self.daw_both_btn.setCheckable(True)
-        self.daw_both_btn.clicked.connect(lambda: self._set_daw("both"))
-
-        daw_layout.addWidget(self.daw_ableton_btn)
-        daw_layout.addWidget(self.daw_logic_btn)
-        daw_layout.addWidget(self.daw_both_btn)
-        daw_layout.addStretch(1)
-
-        # Output directory + Primary Convert button
+        # Output directory (stems_output_dir) + primary Extract button
         self._output_box = QWidget(self._params_panel)
         out_layout = QHBoxLayout(self._output_box)
         out_layout.setContentsMargins(0, 0, 0, 0)
         out_layout.setSpacing(4)
 
-        self.output_dir_edit = QLineEdit(str(self._output_dir), self._output_box)
-        self.output_dir_edit.setPlaceholderText("Output directory...")
+        out_lbl = QLabel("OUT DIR", self._output_box)
+        out_lbl.setObjectName("FieldSectionLabel")
+        self.output_dir_edit = QLineEdit(str(self._stems_output_dir), self._output_box)
+        self.output_dir_edit.setMinimumWidth(40)
+        self.output_dir_edit.setPlaceholderText("Stems output directory...")
         self.output_dir_edit.editingFinished.connect(self._save_preferences)
         self.output_choose_btn = FieldButton("OUT...", variant="default", parent=self._output_box, palette=self._palette)
         self.output_choose_btn.clicked.connect(self._choose_output_dir)
 
-        self.convert_btn = FieldButton("CONVERT PROJECT", variant="orange", parent=self._output_box, palette=self._palette)
-        self.convert_btn.clicked.connect(self.convert_current_wav)
+        self.extract_btn = FieldButton("EXTRACT STEMS", variant="orange", parent=self._output_box, palette=self._palette)
+        self.extract_btn.setToolTip("Extract active 2-ch WAV stems + stems.json sidecar for roughcut")
+        self.extract_btn.clicked.connect(self.extract_current_stems)
 
+        out_layout.addWidget(out_lbl)
         out_layout.addWidget(self.output_dir_edit, 1)
         out_layout.addWidget(self.output_choose_btn, 0)
-        out_layout.addWidget(self.convert_btn, 0)
+        out_layout.addWidget(self.extract_btn, 0)
 
-        # Post-export action bar
+        # Secondary actions + subtle DAW Exporter link
         self._post_box = QWidget(self._params_panel)
         post_layout = QHBoxLayout(self._post_box)
         post_layout.setContentsMargins(0, 0, 0, 0)
         post_layout.setSpacing(4)
 
-        self.open_als_btn = FieldButton("OPEN .ALS", variant="blue", parent=self._post_box, palette=self._palette)
-        self.open_als_btn.clicked.connect(self._open_als)
-
-        self.open_logicx_btn = FieldButton("OPEN .LOGICX", variant="blue", parent=self._post_box, palette=self._palette)
-        self.open_logicx_btn.clicked.connect(self._open_logicx)
-
-        self.reveal_finder_btn = FieldButton("REVEAL IN FINDER", variant="default", parent=self._post_box, palette=self._palette)
+        self.reveal_finder_btn = FieldButton("SHOW IN FINDER", variant="default", parent=self._post_box, palette=self._palette)
         self.reveal_finder_btn.clicked.connect(self._reveal_in_finder)
 
-        post_layout.addWidget(self.open_als_btn)
-        post_layout.addWidget(self.open_logicx_btn)
+        self.legacy_daw_link_btn = FieldButton("DAW Exporter", variant="default", parent=self._post_box, palette=self._palette)
+        self.legacy_daw_link_btn.setFlat(True)
+        self.legacy_daw_link_btn.setToolTip("Open Ableton Live / Logic Pro DAW Exporter dialog")
+        self.legacy_daw_link_btn.clicked.connect(self.open_legacy_daw_dialog)
+
         post_layout.addWidget(self.reveal_finder_btn)
         post_layout.addStretch(1)
+        post_layout.addWidget(self.legacy_daw_link_btn)
 
         mixer_layout.addWidget(self._params_panel, 0)
-
-        # 3C. Dedicated Backup & Restore Decks (shown in BACKUP mode)
-        self._build_backup_view()
-        self._populate_tp7_table()
 
     @staticmethod
     def _configure_tp7_table(table: QTableWidget, *, multi_select: bool = False) -> None:
@@ -711,278 +969,60 @@ class StlipSevenFieldWindow(QMainWindow):
             h_hdr.setSortIndicatorShown(True)
             h_hdr.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
 
-    def _build_backup_view(self) -> None:
-        # Left Deck: TP-7 USB Batch Backup + Local WAV Archive
-        self._backup_deck = QFrame(self._body_widget)
-        self._backup_deck.setObjectName("FieldDeck")
-        bkp_layout = QVBoxLayout(self._backup_deck)
-        bkp_layout.setContentsMargins(8, 8, 8, 8)
-        bkp_layout.setSpacing(6)
-
-        bkp_top = QHBoxLayout()
-        bkp_top.setSpacing(4)
-        self.bkp_device_label = QLabel("TP-7 USB // NOT SCANNED", self._backup_deck)
-        self.bkp_device_label.setObjectName("FieldSectionLabel")
-        self.bkp_mini_reel = MiniTP7ReelWidget(self._backup_deck, palette=self._palette)
-        self.bkp_view_btn = FieldButton("EXT", variant="default", parent=self._backup_deck, palette=self._palette)
-        self.bkp_view_btn.setCheckable(True)
-        self.bkp_view_btn.setChecked(self._tp7_extended_view)
-        self.bkp_view_btn.setToolTip("Toggle Extended TP-7 Recording List View")
-        self.bkp_view_btn.clicked.connect(lambda _checked=False: self.toggle_tp7_extended_view())
-        self.bkp_scan_tp7_btn = FieldButton("SCAN TP-7", variant="blue", parent=self._backup_deck, palette=self._palette)
-        self.bkp_scan_tp7_btn.clicked.connect(lambda _checked=False: self.scan_tp7(switch_mode=False))
-        bkp_top.addWidget(self.bkp_device_label, 1)
-        bkp_top.addWidget(self.bkp_mini_reel, 0)
-        bkp_top.addWidget(self.bkp_view_btn, 0)
-        bkp_top.addWidget(self.bkp_scan_tp7_btn, 0)
-        bkp_layout.addLayout(bkp_top)
-
-        self.bkp_tp7_notice_label = QLabel("", self._backup_deck)
-        self.bkp_tp7_notice_label.setWordWrap(True)
-        self.bkp_tp7_notice_label.setVisible(False)
-        bkp_layout.addWidget(self.bkp_tp7_notice_label)
-
-        self.bkp_tp7_table = QTableWidget(0, 4, self._backup_deck)
-        self._configure_tp7_table(self.bkp_tp7_table, multi_select=True)
-        self.bkp_tp7_table.setMinimumHeight(96)
-        self.bkp_tp7_table.itemSelectionChanged.connect(lambda: self._on_table_selection_changed(from_backup=True))
-        bkp_layout.addWidget(self.bkp_tp7_table, 1)
-
-        bkp_tp7_actions = QHBoxLayout()
-        bkp_tp7_actions.setSpacing(4)
-        self.tp7_backup_btn = FieldButton("BACKUP SELECTED", variant="default", parent=self._backup_deck, palette=self._palette)
-        self.tp7_backup_btn.setToolTip("Download and losslessly back up the selected TP-7 recording(s) (Shift/Cmd-click for multi-select)")
-        self.tp7_backup_btn.clicked.connect(self.backup_selected_tp7)
-        self.tp7_backup_btn.setEnabled(False)
-
-        self.tp7_backup_all_btn = FieldButton("BACKUP ALL TP-7", variant="blue", parent=self._backup_deck, palette=self._palette)
-        self.tp7_backup_all_btn.setToolTip("Back up all TP-7 recordings in one MTP session (skips existing)")
-        self.tp7_backup_all_btn.clicked.connect(self.backup_all_tp7)
-        self.tp7_backup_all_btn.setEnabled(False)
-
-        bkp_tp7_actions.addWidget(self.tp7_backup_btn, 1)
-        bkp_tp7_actions.addWidget(self.tp7_backup_all_btn, 1)
-        bkp_layout.addLayout(bkp_tp7_actions)
-
-        bkp_layout.addWidget(make_hairline(Qt.Orientation.Horizontal, self._backup_deck))
-
-        bkp_local_row = QHBoxLayout()
-        bkp_local_row.setSpacing(4)
-        bkp_local_lbl = QLabel("LOCAL .WAV", self._backup_deck)
-        bkp_local_lbl.setObjectName("FieldSectionLabel")
-        self.bkp_wav_edit = QLineEdit(self._backup_deck)
-        self.bkp_wav_edit.setReadOnly(True)
-        self.bkp_wav_edit.setPlaceholderText("Select local .wav to archive...")
-        if self._backup_local_wav_path is not None:
-            self.bkp_wav_edit.setText(str(self._backup_local_wav_path))
-        self.bkp_browse_wav_btn = FieldButton("BROWSE...", variant="default", parent=self._backup_deck, palette=self._palette)
-        self.bkp_browse_wav_btn.clicked.connect(self._browse_backup_wav_file)
-        self.backup_local_btn = FieldButton("BACKUP LOCAL", variant="orange", parent=self._backup_deck, palette=self._palette)
-        self.backup_local_btn.setToolTip("Compress the selected local TP-7 .wav into a lossless archive")
-        self.backup_local_btn.clicked.connect(self.backup_local_wav)
-        bkp_local_row.addWidget(bkp_local_lbl)
-        bkp_local_row.addWidget(self.bkp_wav_edit, 1)
-        bkp_local_row.addWidget(self.bkp_browse_wav_btn, 0)
-        bkp_local_row.addWidget(self.backup_local_btn, 0)
-        bkp_layout.addLayout(bkp_local_row)
-
-        bkp_opts_row = QHBoxLayout()
-        bkp_opts_row.setSpacing(4)
-        self.backup_format_btn = FieldButton("FMT: FLAC", variant="pill", parent=self._backup_deck, palette=self._palette)
-        self.backup_format_btn.setToolTip("Cycle lossless backup format: MKA (Matroska file, needs MKVToolNix), FLAC (.tp7/ bundle) or WV (WavPack archive)")
-        self.backup_format_btn.clicked.connect(self.toggle_backup_format)
-        self._sync_backup_format_button()
-        self._sync_repack_format_button()
-
-        self.bkp_include_silent_btn = FieldButton("INCLUDE SILENT", variant="pill", parent=self._backup_deck, palette=self._palette)
-        self.bkp_include_silent_btn.setCheckable(True)
-        self.bkp_include_silent_btn.setChecked(bool(self._init_cfg.bkp_include_silent))
-        self.bkp_include_silent_btn.clicked.connect(lambda _c=False: self._save_preferences())
-
-        self.bkp_flat_btn = FieldButton("FLAT", variant="pill", parent=self._backup_deck, palette=self._palette)
-        self.bkp_flat_btn.setCheckable(True)
-        self.bkp_flat_btn.setChecked(bool(self._init_cfg.bkp_flat))
-        self.bkp_flat_btn.setToolTip("Store backups flat in Archive Dir instead of preserving TP-7 folder structure")
-        self.bkp_flat_btn.clicked.connect(lambda _c=False: self._save_preferences())
-
-        self.bkp_force_btn = FieldButton("FORCE", variant="pill", parent=self._backup_deck, palette=self._palette)
-        self.bkp_force_btn.setCheckable(True)
-        self.bkp_force_btn.setToolTip("Overwrite existing backup archive if target already exists")
-
-        bkp_opts_row.addWidget(self.backup_format_btn)
-        bkp_opts_row.addWidget(self.bkp_include_silent_btn)
-        bkp_opts_row.addWidget(self.bkp_flat_btn)
-        bkp_opts_row.addWidget(self.bkp_force_btn)
-        bkp_opts_row.addStretch(1)
-        bkp_layout.addLayout(bkp_opts_row)
-
-        bkp_dir_row = QHBoxLayout()
-        bkp_dir_row.setSpacing(4)
-        bkp_dir_lbl = QLabel("ARCHIVE DIR", self._backup_deck)
-        bkp_dir_lbl.setObjectName("FieldSectionLabel")
-        self.bkp_output_dir_edit = QLineEdit(str(self._backup_output_dir), self._backup_deck)
-        self.bkp_output_dir_edit.setPlaceholderText("Backup output directory...")
-        self.bkp_output_dir_edit.textChanged.connect(lambda _t: self._sync_backup_buttons())
-        self.bkp_output_dir_edit.editingFinished.connect(self._save_preferences)
-        self.bkp_output_choose_btn = FieldButton("DIR...", variant="default", parent=self._backup_deck, palette=self._palette)
-        self.bkp_output_choose_btn.clicked.connect(self._choose_backup_output_dir)
-        self.bkp_reveal_finder_btn = FieldButton("SHOW IN FINDER", variant="default", parent=self._backup_deck, palette=self._palette)
-        self.bkp_reveal_finder_btn.setToolTip("Show backed-up archive(s) or archive directory in Finder")
-        self.bkp_reveal_finder_btn.clicked.connect(self._reveal_backup_in_finder)
-        bkp_dir_row.addWidget(bkp_dir_lbl)
-        bkp_dir_row.addWidget(self.bkp_output_dir_edit, 1)
-        bkp_dir_row.addWidget(self.bkp_output_choose_btn, 0)
-        bkp_dir_row.addWidget(self.bkp_reveal_finder_btn, 0)
-        bkp_layout.addLayout(bkp_dir_row)
-
-        # Right Deck: Restore Archive & Open in Converter
-        self._restore_deck = QFrame(self._body_widget)
-        self._restore_deck.setObjectName("FieldDeck")
-        rest_layout = QVBoxLayout(self._restore_deck)
-        rest_layout.setContentsMargins(8, 8, 8, 8)
-        rest_layout.setSpacing(6)
-
-        restore_hdr = QLabel("RESTORE & REPACK // .MKA / .TP7 / .WV / .WAV", self._restore_deck)
-        restore_hdr.setObjectName("FieldSectionLabel")
-        rest_layout.addWidget(restore_hdr)
-
-        self.restore_path_edit = QLineEdit(self._restore_deck)
-        self.restore_path_edit.setReadOnly(True)
-        self.restore_path_edit.setPlaceholderText("Drop .tp7/ folder, manifest.json, .mka, or .wv file...")
-        if self._restore_backup_path is not None:
-            self.restore_path_edit.setText(str(self._restore_backup_path))
-        rest_layout.addWidget(self.restore_path_edit)
-
-        restore_pick_row = QHBoxLayout()
-        restore_pick_row.setSpacing(4)
-        self.browse_restore_dir_btn = FieldButton("PICK .TP7 DIR", variant="default", parent=self._restore_deck, palette=self._palette)
-        self.browse_restore_dir_btn.clicked.connect(self._browse_restore_dir)
-        self.browse_restore_btn = FieldButton("PICK .WV / MANIFEST", variant="default", parent=self._restore_deck, palette=self._palette)
-        self.browse_restore_btn.clicked.connect(self._browse_restore_file)
-        restore_pick_row.addWidget(self.browse_restore_dir_btn, 1)
-        restore_pick_row.addWidget(self.browse_restore_btn, 1)
-        rest_layout.addLayout(restore_pick_row)
-
-        self._restore_info_box = _BackupDropPanel(self._restore_deck)
-        self._restore_info_box.backup_dropped.connect(self.load_backup_target)
-        info_layout = QVBoxLayout(self._restore_info_box)
-        info_layout.setContentsMargins(8, 8, 8, 8)
-        info_layout.setSpacing(4)
-        self.restore_summary_label = QLabel("", self._restore_info_box)
-        self.restore_summary_label.setObjectName("FieldValueLabel")
-        self.restore_summary_label.setWordWrap(True)
-        self.restore_summary_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        info_layout.addWidget(self.restore_summary_label, 1)
-        rest_layout.addWidget(self._restore_info_box, 1)
-
-        restore_out_row = QHBoxLayout()
-        restore_out_row.setSpacing(4)
-        restore_out_lbl = QLabel("OUTPUT DIR", self._restore_deck)
-        restore_out_lbl.setObjectName("FieldSectionLabel")
-        self.restore_output_edit = QLineEdit(self._restore_output_dir, self._restore_deck)
-        self.restore_output_edit.setPlaceholderText("Restore dir or .wav file (default: next to archive)")
-        self.restore_output_edit.editingFinished.connect(self._save_preferences)
-        self.restore_output_choose_btn = FieldButton("DIR...", variant="default", parent=self._restore_deck, palette=self._palette)
-        self.restore_output_choose_btn.clicked.connect(self._choose_restore_output_dir)
-        restore_out_row.addWidget(restore_out_lbl)
-        restore_out_row.addWidget(self.restore_output_edit, 1)
-        restore_out_row.addWidget(self.restore_output_choose_btn, 0)
-        rest_layout.addLayout(restore_out_row)
-
-        restore_act_row = QHBoxLayout()
-        restore_act_row.setSpacing(4)
-        self.restore_btn = FieldButton("RESTORE .WAV", variant="orange", parent=self._restore_deck, palette=self._palette)
-        self.restore_btn.clicked.connect(self.restore_selected_backup)
-        self.open_in_converter_btn = FieldButton("OPEN IN CONVERTER", variant="blue", parent=self._restore_deck, palette=self._palette)
-        self.open_in_converter_btn.clicked.connect(self.open_backup_in_converter)
-        restore_act_row.addWidget(self.restore_btn, 1)
-        restore_act_row.addWidget(self.open_in_converter_btn, 1)
-        rest_layout.addLayout(restore_act_row)
-
-        repack_act_row = QHBoxLayout()
-        repack_act_row.setSpacing(4)
-        self.repack_format_btn = FieldButton("", variant="default", parent=self._restore_deck, palette=self._palette)
-        self.repack_format_btn.clicked.connect(self._cycle_repack_format)
-        self.repack_btn = FieldButton("REPACK ARCHIVE", variant="default", parent=self._restore_deck, palette=self._palette)
-        self.repack_btn.clicked.connect(self.repack_selected_backup)
-        repack_act_row.addWidget(self.repack_format_btn, 0)
-        repack_act_row.addWidget(self.repack_btn, 1)
-        rest_layout.addLayout(repack_act_row)
-        self._sync_repack_format_button()
-
-        self._backup_deck.setVisible(False)
-        self._restore_deck.setVisible(False)
-        self._refresh_restore_summary()
-
     def _arrange_body_decks(self) -> None:
         compact = self._compact
-        in_backup = self._source_mode == "backup"
 
         while self._body_grid.count():
             self._body_grid.takeAt(0)
 
-        self._source_deck.setVisible(not in_backup)
-        self._mixer_deck.setVisible(not in_backup)
-        self._backup_deck.setVisible(in_backup)
-        self._restore_deck.setVisible(in_backup)
-
-        if in_backup:
-            for deck in (self._backup_deck, self._restore_deck):
-                deck.setMinimumWidth(0)
-                deck.setMaximumWidth(16777215)
-                deck.setMinimumHeight(0)
-                deck.setMaximumHeight(16777215)
-            if compact:
-                self._body_grid.addWidget(self._backup_deck, 0, 0)
-                self._body_grid.addWidget(self._restore_deck, 1, 0)
-                self._body_grid.setColumnStretch(0, 1)
-                self._body_grid.setColumnStretch(1, 0)
-                self._body_grid.setRowStretch(0, 1)
-                self._body_grid.setRowStretch(1, 0)
-            else:
-                self._body_grid.addWidget(self._backup_deck, 0, 0)
-                self._body_grid.addWidget(self._restore_deck, 0, 1)
-                self._body_grid.setColumnStretch(0, 5 if self._tp7_extended_view else 3)
-                self._body_grid.setColumnStretch(1, 3 if self._tp7_extended_view else 2)
-                self._body_grid.setRowStretch(0, 1)
-                self._body_grid.setRowStretch(1, 0)
-            return
+        self._source_deck.setVisible(True)
+        self._mixer_deck.setVisible(True)
 
         if compact:
             self._source_deck.setMinimumWidth(0)
             self._source_deck.setMaximumWidth(16777215)
-            self._source_deck.setFixedHeight(236)
+            self._source_deck.setMinimumHeight(180)
+            self._source_deck.setMaximumHeight(16777215)
             self._mixer_deck.setMinimumWidth(0)
+            self._mixer_deck.setMaximumWidth(16777215)
+            self._mixer_deck.setSizePolicy(
+                self._mixer_deck.sizePolicy().horizontalPolicy(),
+                QSizePolicy.Policy.Fixed,
+            )
             self._meters_box.setDirection(QBoxLayout.Direction.TopToBottom)
-            self._meters_scroll.setMinimumHeight(176)
-            self._meters_scroll.setMaximumHeight(280)
+            self._meters_box.setSpacing(3)
+            self._meters_scroll.setFixedHeight(254)
 
             self._body_grid.addWidget(self._source_deck, 0, 0)
             self._body_grid.addWidget(self._mixer_deck, 1, 0)
             self._body_grid.setColumnStretch(0, 1)
             self._body_grid.setColumnStretch(1, 0)
-            self._body_grid.setRowStretch(0, 0)
-            self._body_grid.setRowStretch(1, 1)
+            self._body_grid.setRowStretch(0, 1)
+            self._body_grid.setRowStretch(1, 0)
         else:
             self._source_deck.setMinimumHeight(0)
             self._source_deck.setMaximumHeight(16777215)
             self._update_source_deck_width()
-            self._mixer_deck.setMinimumWidth(640)
+            self._mixer_deck.setFixedWidth(576)
+            self._mixer_deck.setSizePolicy(
+                QSizePolicy.Policy.Fixed,
+                QSizePolicy.Policy.Expanding,
+            )
             self._meters_box.setDirection(QBoxLayout.Direction.LeftToRight)
+            self._meters_box.setSpacing(5)
             self._meters_scroll.setMinimumHeight(216)
             self._meters_scroll.setMaximumHeight(16777215)
 
             self._body_grid.addWidget(self._source_deck, 0, 0)
             self._body_grid.addWidget(self._mixer_deck, 0, 1)
-            self._body_grid.setColumnStretch(0, 0)
-            self._body_grid.setColumnStretch(1, 1)
+            self._body_grid.setColumnStretch(0, 1)
+            self._body_grid.setColumnStretch(1, 0)
             self._body_grid.setRowStretch(0, 1)
             self._body_grid.setRowStretch(1, 0)
 
     def _arrange_layout(self) -> None:
         compact = self._compact
 
-        # 1. Header bar arrangement
         while self._header_grid.count():
             self._header_grid.takeAt(0)
         if compact:
@@ -994,7 +1034,7 @@ class StlipSevenFieldWindow(QMainWindow):
             self._header_grid.setColumnStretch(0, 1)
             self._header_grid.setColumnStretch(1, 0)
         else:
-            self.brand_label.setText("STLIPSEVEN // FIELD")
+            self.brand_label.setText("STLIPSEVEN // FIELD — ARCHIVE MANAGER")
             self.layout_toggle_btn.setText("⊟ COMPACT")
             self._header_grid.addWidget(self._brand_box, 0, 0)
             self._header_grid.addWidget(self._source_switch_box, 0, 1)
@@ -1003,41 +1043,36 @@ class StlipSevenFieldWindow(QMainWindow):
             self._header_grid.setColumnStretch(1, 0)
             self._header_grid.setColumnStretch(2, 1)
 
-        # 2. Body decks arrangement
         self._arrange_body_decks()
 
-        # 3. Parameters grid arrangement
         while self._params_grid.count():
             self._params_grid.takeAt(0)
 
         if compact:
             self.name_label.setVisible(False)
-            self.bpm_edit.setMaximumWidth(74)
-            self.key_edit.setMaximumWidth(74)
+            self.bpm_edit.setMaximumWidth(86)
+            self.key_edit.setMaximumWidth(96)
             self._params_grid.addWidget(self._thr_box, 0, 0)
             self._params_grid.addWidget(self._meta_box, 1, 0)
             self._params_grid.addWidget(self._options_box, 2, 0)
-            self._params_grid.addWidget(self._daw_box, 3, 0)
-            self._params_grid.addWidget(self._output_box, 4, 0)
-            self._params_grid.addWidget(self._post_box, 5, 0)
+            self._params_grid.addWidget(self._output_box, 3, 0)
+            self._params_grid.addWidget(self._post_box, 4, 0)
             self._params_grid.setColumnStretch(0, 1)
             self._params_grid.setColumnStretch(1, 0)
         else:
             self.name_label.setVisible(True)
-            self.bpm_edit.setMaximumWidth(96)
-            self.key_edit.setMaximumWidth(96)
+            self.bpm_edit.setMaximumWidth(118)
+            self.key_edit.setMaximumWidth(140)
             self._params_grid.addWidget(self._thr_box, 0, 0, 1, 2)
             self._params_grid.addWidget(self._meta_box, 1, 0, 1, 2)
-            self._params_grid.addWidget(self._options_box, 2, 0)
-            self._params_grid.addWidget(self._daw_box, 2, 1)
+            self._params_grid.addWidget(self._options_box, 2, 0, 1, 2)
             self._params_grid.addWidget(self._output_box, 3, 0, 1, 2)
             self._params_grid.addWidget(self._post_box, 4, 0, 1, 2)
             self._params_grid.setColumnStretch(0, 1)
             self._params_grid.setColumnStretch(1, 1)
 
-        # Propagate compact mode to custom widgets
         self.oled.set_compact(compact)
-        self.reel.set_compact(compact)
+        self.reel.set_compact(True)
         for strip in self.meter_strips:
             strip.set_compact(compact)
 
@@ -1050,18 +1085,15 @@ class StlipSevenFieldWindow(QMainWindow):
         return self._palette
 
     def _update_source_deck_width(self) -> None:
-        if self._compact or self._source_mode == "backup":
+        self._source_deck.setMaximumWidth(16777215)
+        if self._compact:
             self._source_deck.setMinimumWidth(0)
-            self._source_deck.setMaximumWidth(16777215)
             return
-        if self._source_mode == "tp7":
-            width = 720 if self._tp7_extended_view else 440
-        else:
-            width = 310
-        self._source_deck.setFixedWidth(width)
+        min_w = 480 if self._tp7_extended_view else 380
+        self._source_deck.setMinimumWidth(min_w)
 
     def _target_window_size(self) -> tuple[int, int]:
-        ext_wide = self._tp7_extended_view and self._source_mode in ("tp7", "backup")
+        ext_wide = bool(self._tp7_extended_view)
         if self._compact:
             return (740, COMPACT_WINDOW_SIZE[1]) if ext_wide else COMPACT_WINDOW_SIZE
         return (1400, CONSOLE_WINDOW_SIZE[1]) if ext_wide else CONSOLE_WINDOW_SIZE
@@ -1084,9 +1116,8 @@ class StlipSevenFieldWindow(QMainWindow):
         for widget in (
             self._source_deck,
             self._mixer_deck,
-            self._backup_deck,
-            self._restore_deck,
             self._source_stack.currentWidget(),
+            self._browser_actions_stack.currentWidget(),
         ):
             if widget is not None and (wl := widget.layout()) is not None:
                 wl.invalidate()
@@ -1101,7 +1132,7 @@ class StlipSevenFieldWindow(QMainWindow):
             root_l.activate()
         if (body_l := self._body_widget.layout()) is not None:
             body_l.activate()
-        for deck in (self._source_deck, self._mixer_deck, self._backup_deck, self._restore_deck):
+        for deck in (self._source_deck, self._mixer_deck):
             if deck.isVisible() and (dl := deck.layout()) is not None:
                 dl.activate()
         if (stack_cur := self._source_stack.currentWidget()) is not None and (sl := stack_cur.layout()) is not None:
@@ -1112,8 +1143,7 @@ class StlipSevenFieldWindow(QMainWindow):
         if cw is not None:
             cw.updateGeometry()
             cw.update()
-        if self._tp7_files:
-            self._resize_tp7_table_columns()
+        self._resize_browser_table_columns()
 
     def _sync_window_size(self) -> None:
         main_l = self.layout()
@@ -1128,8 +1158,10 @@ class StlipSevenFieldWindow(QMainWindow):
             self._root_layout.setSizeConstraint(QLayout.SizeConstraint.SetDefaultConstraint)
             if self._compact:
                 self.setMinimumSize(488, 680)
+            elif self._tp7_extended_view:
+                self.setMinimumSize(1100, 600)
             else:
-                self.setMinimumSize(980, 600)
+                self.setMinimumSize(1000, 600)
             self.resize(*self._target_window_size())
         self._activate_body_layouts()
         if self._is_fullscreen_or_maximized() and self.isVisible():
@@ -1152,59 +1184,44 @@ class StlipSevenFieldWindow(QMainWindow):
         self.reel.set_palette(self._palette)
         if hasattr(self, "tp7_mini_reel"):
             self.tp7_mini_reel.set_palette(self._palette)
-        if hasattr(self, "bkp_mini_reel"):
-            self.bkp_mini_reel.set_palette(self._palette)
         for strip in self.meter_strips:
             strip.set_palette(self._palette)
         for btn in (
-            self.local_mode_btn,
+            self.library_mode_btn,
             self.tp7_mode_btn,
-            self.backup_mode_btn,
             self.font_cycle_btn,
             self.layout_toggle_btn,
             self.theme_toggle_btn,
+            self.library_browse_btn,
+            self.library_scan_btn,
+            self.library_view_btn,
             self.browse_wav_btn,
+            self.batch_repack_fmt_btn,
+            self.batch_repack_btn,
+            self.batch_extract_btn,
+            self.library_reveal_btn,
             self.tp7_view_btn,
             self.scan_tp7_btn,
             self.tp7_inspect_btn,
-            self.tp7_pull_convert_btn,
-            self.bkp_view_btn,
-            self.bkp_scan_tp7_btn,
             self.tp7_backup_btn,
             self.tp7_backup_all_btn,
-            self.bkp_browse_wav_btn,
-            self.backup_local_btn,
-            self.backup_format_btn,
-            self.bkp_include_silent_btn,
-            self.bkp_flat_btn,
-            self.bkp_force_btn,
-            self.bkp_output_choose_btn,
-            self.bkp_reveal_finder_btn,
-            self.browse_restore_dir_btn,
-            self.browse_restore_btn,
-            self.restore_output_choose_btn,
-            self.restore_btn,
-            self.open_in_converter_btn,
-            self.repack_format_btn,
-            self.repack_btn,
+            self.tp7_pull_btn,
             self.profile_btn,
-            self.align_grid_btn,
-            self.warp_btn,
             self.include_silent_btn,
-            self.daw_ableton_btn,
-            self.daw_logic_btn,
-            self.daw_both_btn,
+            self.delete_source_btn,
             self.output_choose_btn,
-            self.convert_btn,
-            self.open_als_btn,
-            self.open_logicx_btn,
+            self.extract_btn,
             self.reveal_finder_btn,
+            self.legacy_daw_link_btn,
         ):
             btn.set_palette(self._palette)
         self.theme_toggle_btn.setText("◐ BLACK" if self._palette.name == "white" else "◐ WHITE")
-        self._sync_backup_format_button()
-        self._sync_repack_format_button()
+        self._sync_repack_format_buttons()
         self._style_tp7_notice()
+        if self._source_mode == "library" and self._library_items:
+            self._populate_library_table()
+        if self._legacy_dialog is not None and self._legacy_dialog.isVisible():
+            self._legacy_dialog.sync_from_window()
         if self._busy and not self._quiet_status_poll:
             self._update_led_blink_state()
         else:
@@ -1242,15 +1259,13 @@ class StlipSevenFieldWindow(QMainWindow):
         self.usb_led.setFont(_mono_font(10.0, bold=True))
         for strip in self.meter_strips:
             strip.refresh_fonts()
-        for table in (self.tp7_table, self.bkp_tp7_table):
-            table.setFont(_mono_font(10.0, bold=False))
-            h_hdr = table.horizontalHeader()
-            if h_hdr is not None:
-                h_hdr.setFont(_mono_font(9.0, bold=True))
+        self.browser_table.setFont(_mono_font(10.0, bold=False))
+        h_hdr = self.browser_table.horizontalHeader()
+        if h_hdr is not None:
+            h_hdr.setFont(_mono_font(9.0, bold=True))
         self.oled.update()
         self.reel.update()
-        if self._tp7_files:
-            self._resize_tp7_table_columns()
+        self._resize_browser_table_columns()
 
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
@@ -1266,21 +1281,27 @@ class StlipSevenFieldWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _set_source_mode(self, mode: str, trigger_scan: bool = True) -> None:
-        if mode in ("local", "tp7", "backup"):
-            self._source_mode = mode
+        raw = str(mode or "library").strip().lower()
+        if raw == "tp7":
+            self._source_mode = "tp7"
         else:
-            self._source_mode = "local"
-        if self._source_mode in ("local", "tp7"):
-            self._source_stack.setCurrentIndex(1 if self._source_mode == "tp7" else 0)
-        self.local_mode_btn.setChecked(self._source_mode == "local")
-        self.tp7_mode_btn.setChecked(self._source_mode == "tp7")
-        self.backup_mode_btn.setChecked(self._source_mode == "backup")
+            self._source_mode = "library"
+        is_tp7 = self._source_mode == "tp7"
+        self._source_stack.setCurrentIndex(1 if is_tp7 else 0)
+        self._browser_actions_stack.setCurrentIndex(1 if is_tp7 else 0)
+        self.library_mode_btn.setChecked(not is_tp7)
+        self.tp7_mode_btn.setChecked(is_tp7)
+        h_hdr = self.browser_table.horizontalHeader()
+        if h_hdr is not None:
+            h_hdr.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self._arrange_body_decks()
         self._sync_window_size()
-        if self._source_mode in ("tp7", "backup") and self._tp7_files:
-            self._resize_tp7_table_columns()
-        if trigger_scan and self._source_mode in ("tp7", "backup") and not self._tp7_files and not self._busy:
-            self.refresh_tp7_status()
+        if is_tp7:
+            self._populate_tp7_table()
+            if trigger_scan and not self._tp7_files and not self._busy:
+                self.refresh_tp7_status()
+        else:
+            self._populate_library_table()
         self._save_preferences()
 
     def toggle_profile(self) -> None:
@@ -1294,67 +1315,38 @@ class StlipSevenFieldWindow(QMainWindow):
         self.profile_btn.setText(label)
         self.profile_btn.setChecked(self._profile == "opxy")
 
-    def _sync_backup_format_button(self) -> None:
-        if not hasattr(self, "backup_format_btn"):
-            return
-        if self._backup_format == "wv":
-            self.backup_format_btn.setText("FMT: WV")
-            self.backup_format_btn.set_active_accent(self._palette.orange)
-        elif self._backup_format == "mka":
-            self.backup_format_btn.setText("FMT: MKA")
-            self.backup_format_btn.set_active_accent(self._palette.blue)
+    def _sync_repack_format_buttons(self) -> None:
+        if self._repack_format == "wv":
+            lbl, batch_lbl, variant, green_fill = "TO: WV", "REPACK TO: WV", "orange", False
+        elif self._repack_format == "mka":
+            lbl, batch_lbl, variant, green_fill = "TO: MKA", "REPACK TO: MKA", "blue", False
+        elif self._repack_format == "wav":
+            lbl, batch_lbl, variant, green_fill = "TO: WAV", "REPACK TO: WAV", "default", False
         else:
-            self.backup_format_btn.setText("FMT: FLAC")
-            self.backup_format_btn.set_active_accent(self._palette.green)
+            lbl, batch_lbl, variant, green_fill = "TO: TP7", "REPACK TO: TP7", "default", True
+        for btn, text in (
+            (getattr(self, "repack_format_btn", None), lbl),
+            (getattr(self, "batch_repack_fmt_btn", None), batch_lbl),
+        ):
+            if btn is None:
+                continue
+            btn.setText(text)
+            btn.set_active_accent(None)
+            btn.set_variant(variant)
+            if green_fill:
+                g = self._palette.green
+                btn.setStyleSheet(
+                    f"background-color: {g}; color: #FFFFFF; border: 1px solid {g}; "
+                    "border-radius: 2px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.4px;"
+                )
 
-    def toggle_backup_format(self) -> None:
-        cycle = ["mka", "flac", "wv"] if is_mka_supported() else ["flac", "wv"]
-        current = cycle.index(self._backup_format) if self._backup_format in cycle else -1
-        self._backup_format = cycle[(current + 1) % len(cycle)]
-        self._sync_backup_format_button()
-        self._sync_repack_format_button()
-        self._save_preferences()
-
-    def _resolved_backup_reveal_target(self) -> tuple[Path, bool] | None:
-        for candidate in (getattr(self, "_last_backup_path", None), getattr(self, "_restore_backup_path", None)):
-            if candidate is not None and candidate.exists():
-                return candidate, True
-        if hasattr(self, "bkp_output_dir_edit"):
-            raw_dir = self.bkp_output_dir_edit.text().strip()
-            out_dir = Path(raw_dir).expanduser() if raw_dir else self._backup_output_dir
-            if out_dir.exists():
-                return out_dir, False
-        return None
-
-    def _sync_backup_buttons(self) -> None:
-        if hasattr(self, "backup_local_btn"):
-            self.backup_local_btn.setEnabled((not self._busy) and (self._backup_local_wav_path is not None))
-        if hasattr(self, "bkp_reveal_finder_btn"):
-            self.bkp_reveal_finder_btn.setEnabled((not self._busy) and (self._resolved_backup_reveal_target() is not None))
-        if hasattr(self, "restore_btn"):
-            self.restore_btn.setEnabled(
-                (not self._busy) and (self._restore_backup_path is not None) and (resolve_backup_path(self._restore_backup_path) is not None)
-            )
-        if hasattr(self, "repack_btn"):
-            self.repack_btn.setEnabled(
-                (not self._busy) and (self._restore_backup_path is not None) and (resolve_repack_source(self._restore_backup_path) is not None)
-            )
-        if hasattr(self, "open_in_converter_btn"):
-            has_open = (
-                self._last_restored_wav_path is not None and self._last_restored_wav_path.is_file()
-            ) or (self._restore_backup_path is not None)
-            self.open_in_converter_btn.setEnabled((not self._busy) and has_open)
+    def _on_delete_source_toggled(self) -> None:
+        self._delete_source = bool(self.delete_source_btn.isChecked())
 
     def _set_daw(self, daw: str) -> None:
         if daw in ("ableton", "logic", "both"):
             self._daw = daw
-            self._sync_daw_buttons()
             self._save_preferences()
-
-    def _sync_daw_buttons(self) -> None:
-        self.daw_ableton_btn.setChecked(self._daw == "ableton")
-        self.daw_logic_btn.setChecked(self._daw == "logic")
-        self.daw_both_btn.setChecked(self._daw == "both")
 
     def _parse_bpm_override(self) -> float | str | None:
         raw = self.bpm_edit.text().strip()
@@ -1373,6 +1365,13 @@ class StlipSevenFieldWindow(QMainWindow):
         raw = self.output_dir_edit.text().strip()
         return raw if raw else str(Path.home())
 
+    def _resolved_library_dir(self) -> str:
+        if hasattr(self, "library_dir_edit"):
+            raw = self.library_dir_edit.text().strip()
+            if raw:
+                return raw
+        return str(getattr(self, "_library_dir", Path.home()))
+
     def _on_threshold_changed(self, value: int) -> None:
         self._threshold_db = float(value)
         self.threshold_value_label.setText(f"{value} dB")
@@ -1384,33 +1383,28 @@ class StlipSevenFieldWindow(QMainWindow):
     def _collect_config(self) -> StlipSevenConfig:
         last_browse = getattr(self, "_last_browse_dir", None)
         last_browse_str = str(last_browse) if isinstance(last_browse, Path) else str(Path.home())
-        restore_out = (
-            self.restore_output_edit.text().strip()
-            if hasattr(self, "restore_output_edit")
-            else getattr(self, "_restore_output_dir", "")
-        )
         open_after = bool(getattr(self._controller.state, "open_after", getattr(self, "_open_after", False)))
         return StlipSevenConfig(
-            output_dir=self._resolved_output_dir(),
-            backup_output_dir=self._resolved_backup_output_dir(),
+            library_dir=self._resolved_library_dir(),
+            stems_output_dir=self._resolved_output_dir(),
+            output_dir=str(getattr(self, "_output_dir", Path.home())),
+            backup_output_dir=str(getattr(self, "_backup_output_dir", Path.home())),
             daw=self._daw,  # type: ignore[arg-type]
             profile=self._profile,
             threshold_db=float(self._threshold_db),
             backup_format=self._backup_format,  # type: ignore[arg-type]
             last_browse_dir=last_browse_str,
-            restore_output_dir=restore_out,
+            restore_output_dir=getattr(self, "_restore_output_dir", ""),
             theme=self._palette.name,
             compact=bool(self._compact),
             source_mode=self._source_mode,
             tp7_extended_view=bool(self._tp7_extended_view),
-            align_grid=bool(self.align_grid_btn.isChecked()) if hasattr(self, "align_grid_btn") else True,
-            warp_clips=bool(self.warp_btn.isChecked()) if hasattr(self, "warp_btn") else False,
+            align_grid=bool(getattr(self, "_align_grid", True)),
+            warp_clips=bool(getattr(self, "_warp_clips", False)),
             include_silent=bool(self.include_silent_btn.isChecked()) if hasattr(self, "include_silent_btn") else False,
             open_after=open_after,
-            bkp_include_silent=(
-                bool(self.bkp_include_silent_btn.isChecked()) if hasattr(self, "bkp_include_silent_btn") else False
-            ),
-            bkp_flat=bool(self.bkp_flat_btn.isChecked()) if hasattr(self, "bkp_flat_btn") else False,
+            bkp_include_silent=bool(getattr(self._init_cfg, "bkp_include_silent", False)),
+            bkp_flat=bool(getattr(self._init_cfg, "bkp_flat", False)),
         )
 
     def _save_preferences(self) -> None:
@@ -1435,12 +1429,23 @@ class StlipSevenFieldWindow(QMainWindow):
         else:
             self._track_names.pop(pair_index, None)
         self._reapply_in_memory()
+        if name:
+            self.oled.set_stage(f"STEM NAME TRK {pair_index} -> {name}", accent="blue")
+        else:
+            self.oled.set_stage(f"STEM NAME TRK {pair_index} RESET TO DEFAULT", accent="blue")
 
     def _on_tempo_anchor_clicked(self, pair_index: int) -> None:
         next_tempo = None if self._tempo_track == pair_index else pair_index
         if next_tempo is None and pair_index == 1 and self._tempo_track == 1:
+            for strip in self.meter_strips:
+                strip.set_tempo_anchor(strip.pair_index == self._tempo_track)
             return
         self._tempo_track = next_tempo
+        for strip in self.meter_strips:
+            strip.set_tempo_anchor(strip.pair_index == self._tempo_track)
+        if self._tempo_track is not None:
+            left_ch = (self._tempo_track - 1) * 2 + 1
+            self.oled.set_stage(f"BPM ANCHOR -> CH {left_ch}-{left_ch + 1}", accent="blue")
         if self._analysis_data is not None and self._current_wav_path is not None:
             if self._tempo_track is None:
                 self.load_wav(self._current_wav_path)
@@ -1456,9 +1461,6 @@ class StlipSevenFieldWindow(QMainWindow):
                         "tempo_track": self._tempo_track,
                     },
                 )
-        else:
-            for strip in self.meter_strips:
-                strip.set_tempo_anchor(strip.pair_index == self._tempo_track)
 
     def _reapply_in_memory(self) -> None:
         if self._analysis_data is None:
@@ -1503,6 +1505,8 @@ class StlipSevenFieldWindow(QMainWindow):
             self._pending_initial_tp7 = False
             self.scan_tp7()
         else:
+            if self._source_mode == "library" and not self._library_items:
+                self.oled.set_stage("LIBRARY READY // CHOOSE FOLDER OR CLICK SCAN", progress=0.0, accent="blue")
             self.refresh_tp7_status()
 
     def _set_busy(self, busy: bool) -> None:
@@ -1513,50 +1517,57 @@ class StlipSevenFieldWindow(QMainWindow):
         self.reel.set_spinning(self._busy)
         if hasattr(self, "tp7_mini_reel"):
             self.tp7_mini_reel.set_spinning(active_fg)
-        if hasattr(self, "bkp_mini_reel"):
-            self.bkp_mini_reel.set_spinning(active_fg)
         if hasattr(self.oled, "set_busy"):
             self.oled.set_busy(active_fg)
         if hasattr(self, "_update_led_blink_state"):
             self._update_led_blink_state()
         self.browse_wav_btn.setEnabled(not self._busy)
-        if hasattr(self, "bkp_browse_wav_btn"):
-            self.bkp_browse_wav_btn.setEnabled(not self._busy)
-        if hasattr(self, "backup_local_btn"):
-            self.backup_local_btn.setEnabled(
-                (not self._busy) and (getattr(self, "_backup_local_wav_path", None) is not None)
-            )
+        if hasattr(self, "library_browse_btn"):
+            self.library_browse_btn.setEnabled(not self._busy)
+        if hasattr(self, "library_scan_btn"):
+            is_lib_scan = self._busy and (self._active_operation == "scan_library")
+            self.library_scan_btn.setEnabled((not self._busy) or is_lib_scan or (self._active_operation == "tp7_status"))
+            if hasattr(self.library_scan_btn, "setText"):
+                if is_lib_scan:
+                    self.library_scan_btn.setText("STOP")
+                else:
+                    self.library_scan_btn.setText("RESCAN" if getattr(self, "_library_items", None) else "SCAN")
+            if hasattr(self.library_scan_btn, "set_variant"):
+                self.library_scan_btn.set_variant("orange" if is_lib_scan else "blue")
         self.scan_tp7_btn.setEnabled((not self._busy) or (self._active_operation == "tp7_status"))
-        if hasattr(self, "bkp_scan_tp7_btn"):
-            self.bkp_scan_tp7_btn.setEnabled((not self._busy) or (self._active_operation == "tp7_status"))
-        self.convert_btn.setEnabled((not self._busy) and (self._current_wav_path is not None))
+        has_cur = self._current_wav_path is not None
+        if hasattr(self, "convert_btn"):
+            self.convert_btn.setEnabled((not self._busy) and has_cur)
+        if hasattr(self, "extract_btn"):
+            self.extract_btn.setEnabled((not self._busy) and has_cur)
+        if hasattr(self, "repack_btn"):
+            self.repack_btn.setEnabled((not self._busy) and has_cur and (resolve_repack_source(self._current_wav_path) is not None))
+        has_lib_sel = bool(self._selected_library_paths()) if hasattr(self, "_selected_library_paths") else False
+        if hasattr(self, "batch_repack_btn"):
+            self.batch_repack_btn.setEnabled((not self._busy) and has_lib_sel)
+        if hasattr(self, "batch_extract_btn"):
+            self.batch_extract_btn.setEnabled((not self._busy) and has_lib_sel)
+        if hasattr(self, "library_reveal_btn"):
+            self.library_reveal_btn.setEnabled((not self._busy) and has_lib_sel)
         has_tp7_sel = self._selected_tp7_file_id() is not None
         self.tp7_inspect_btn.setEnabled((not self._busy) and has_tp7_sel)
-        self.tp7_pull_convert_btn.setEnabled((not self._busy) and (has_tp7_sel or bool(self._tp7_files)))
+        if hasattr(self, "tp7_pull_convert_btn"):
+            self.tp7_pull_convert_btn.setEnabled((not self._busy) and (has_tp7_sel or bool(self._tp7_files)))
+        if hasattr(self, "tp7_pull_btn"):
+            self.tp7_pull_btn.setEnabled((not self._busy) and has_tp7_sel)
         if hasattr(self, "tp7_backup_btn"):
             self.tp7_backup_btn.setEnabled((not self._busy) and has_tp7_sel)
         if hasattr(self, "tp7_backup_all_btn"):
             self.tp7_backup_all_btn.setEnabled((not self._busy) and bool(self._tp7_files))
-        if hasattr(self, "restore_btn"):
-            bkp_sel = getattr(self, "_restore_backup_path", None)
-            self.restore_btn.setEnabled((not self._busy) and (bkp_sel is not None) and (resolve_backup_path(bkp_sel) is not None))
-        if hasattr(self, "repack_btn"):
-            bkp_sel = getattr(self, "_restore_backup_path", None)
-            self.repack_btn.setEnabled((not self._busy) and (bkp_sel is not None) and (resolve_repack_source(bkp_sel) is not None))
-        if hasattr(self, "bkp_reveal_finder_btn"):
-            self.bkp_reveal_finder_btn.setEnabled((not self._busy) and (self._resolved_backup_reveal_target() is not None))
-        if hasattr(self, "open_in_converter_btn"):
-            has_open = (getattr(self, "_last_restored_wav_path", None) is not None) or (
-                getattr(self, "_restore_backup_path", None) is not None
-            )
-            self.open_in_converter_btn.setEnabled((not self._busy) and has_open)
+        if getattr(self, "_legacy_dialog", None) is not None and self._legacy_dialog.isVisible():
+            self._legacy_dialog.sync_from_window()
 
     def _poll_tp7_status_if_idle(self) -> None:
         if not self.isVisible() or self._busy:
             return
         usb_text = self.usb_status_label.text()
         if (
-            self._source_mode in ("tp7", "backup")
+            self._source_mode == "tp7"
             or "OFF" in usb_text
             or "NO TP-7" in usb_text
         ):
@@ -1662,7 +1673,62 @@ class StlipSevenFieldWindow(QMainWindow):
                 self._handle_operation_result(op, data)
 
     def _handle_operation_result(self, op: str, data: dict[str, Any]) -> None:
-        if op in ("inspect_wav", "reapply_analysis"):
+        if op == "scan_library":
+            items = data.get("items") or []
+            self._library_items = list(items)
+            lib_dir = data.get("library_dir")
+            if lib_dir:
+                self._library_dir = Path(str(lib_dir))
+                if hasattr(self, "library_dir_edit"):
+                    self.library_dir_edit.setText(str(lib_dir))
+            if self._source_mode == "library":
+                self._populate_library_table()
+            cancelled = bool(data.get("cancelled"))
+            self.oled.set_stage(
+                (
+                    f"LIBRARY SCAN STOPPED // {len(self._library_items)} ITEM(S)"
+                    if cancelled
+                    else f"LIBRARY // {len(self._library_items)} ITEM(S)"
+                ),
+                progress=1.0 if self._library_items else 0.0,
+                accent="amber" if cancelled else "green",
+            )
+            if hasattr(self, "library_scan_btn"):
+                self.library_scan_btn.setText("RESCAN" if self._library_items else "SCAN")
+                self.library_scan_btn.set_variant("blue")
+        elif op == "extract_stems":
+            self._last_result = data
+            out_dir = data.get("output_dir")
+            sidecar = data.get("sidecar_path")
+            if out_dir:
+                self._last_extract_dir = Path(str(out_dir))
+            if sidecar:
+                self._last_sidecar_path = Path(str(sidecar))
+            stems = data.get("extracted_stems") or []
+            self.oled.set_stage(
+                f"EXTRACTED {len(stems)} STEM(S) + STEMS.JSON",
+                progress=1.0,
+                accent="green",
+            )
+            self.reel.set_progress(1.0)
+            self._update_post_export_buttons()
+        elif op == "batch_repack":
+            ok = int(data.get("completed_count") or 0)
+            err = int(data.get("error_count") or 0)
+            fmt = str(data.get("to_format") or "").upper()
+            accent = "green" if err == 0 else "amber"
+            self.oled.set_stage(f"BATCH REPACK {fmt} // {ok} OK, {err} FAILED", progress=1.0, accent=accent)
+            self.scan_library()
+        elif op == "batch_extract":
+            ok = int(data.get("completed_count") or 0)
+            err = int(data.get("error_count") or 0)
+            accent = "green" if err == 0 else "amber"
+            self.oled.set_stage(f"BATCH EXTRACT // {ok} OK, {err} FAILED", progress=1.0, accent=accent)
+            out_dir = data.get("output_dir")
+            if out_dir:
+                self._last_extract_dir = Path(str(out_dir))
+            self._update_post_export_buttons()
+        elif op in ("inspect_wav", "reapply_analysis"):
             analysis = data.get("analysis") if isinstance(data.get("analysis"), dict) else data
             self._apply_analysis_dict(
                 analysis,
@@ -1674,6 +1740,7 @@ class StlipSevenFieldWindow(QMainWindow):
             if op == "tp7_convert":
                 self._clear_tp7_notice()
             self._last_result = data
+            self._last_daw_result = data
             analysis = data.get("analysis")
             if isinstance(analysis, dict):
                 enriched = dict(analysis)
@@ -1695,6 +1762,8 @@ class StlipSevenFieldWindow(QMainWindow):
                 self.oled.set_stage(self._stage_hint_from_result(data), progress=1.0, accent="green")
             self.reel.set_progress(1.0)
             self._update_post_export_buttons()
+            if self._legacy_dialog is not None and self._legacy_dialog.isVisible():
+                self._legacy_dialog.sync_from_window()
         elif op == "tp7_status":
             self._apply_tp7_status(data)
         elif op == "tp7_list":
@@ -1718,31 +1787,18 @@ class StlipSevenFieldWindow(QMainWindow):
             self.reel.set_progress(1.0)
             if bkp_raw:
                 self._last_backup_path = Path(bkp_raw)
-                self.load_backup_target(bkp_raw)
-            else:
-                self._sync_backup_buttons()
-        elif op == "restore_backup":
-            restored_raw = str(data.get("restored_wav_path") or "")
-            out_name = Path(restored_raw or "restored.wav").name
-            if restored_raw:
-                self._last_restored_wav_path = Path(restored_raw)
-            self._refresh_restore_summary()
-            self._sync_backup_buttons()
-            self.oled.set_stage(f"RESTORE OK // {out_name}", progress=1.0, accent="green")
-            self.reel.set_progress(1.0)
         elif op == "repack_backup":
             tgt_raw = str(data.get("target_path") or "")
             out_name = Path(tgt_raw or "repacked").name
             if tgt_raw:
                 self._last_backup_path = Path(tgt_raw)
-                self.load_backup_target(tgt_raw)
-            else:
-                if hasattr(self, "_refresh_restore_summary"):
-                    self._refresh_restore_summary()
-                if hasattr(self, "_sync_backup_buttons"):
-                    self._sync_backup_buttons()
+                self._current_wav_path = Path(tgt_raw)
+                self.wav_path_edit.setText(tgt_raw)
             self.oled.set_stage(f"REPACK OK // {out_name}", progress=1.0, accent="green")
             self.reel.set_progress(1.0)
+            self._update_post_export_buttons()
+            if self._source_mode == "library":
+                self.scan_library()
         elif op == "tp7_backup":
             self._clear_tp7_notice()
             backed = int(data.get("backed_up") or 0)
@@ -1753,9 +1809,6 @@ class StlipSevenFieldWindow(QMainWindow):
                 chosen = next((b for b in backups if isinstance(b, dict) and not b.get("skipped")), backups[0])
                 if isinstance(chosen, dict) and chosen.get("backup_path"):
                     self._last_backup_path = Path(str(chosen["backup_path"]))
-                    if self._restore_backup_path is None:
-                        self.load_backup_target(str(chosen["backup_path"]))
-            self._sync_backup_buttons()
             self.oled.set_stage(
                 f"TP-7 BACKUP // {backed} BACKED UP, {skipped} SKIPPED (-{pct:.1f}%)",
                 progress=1.0,
@@ -1799,8 +1852,10 @@ class StlipSevenFieldWindow(QMainWindow):
         src = str(analysis.get("source_path") or "")
         if src:
             self._current_wav_path = Path(src)
-            self.wav_path_edit.setText(src)
-            self.reel.set_label(Path(src).name)
+            self.wav_path_edit.setText(self._current_wav_path.name)
+            self.wav_path_edit.setToolTip(src)
+            self.wav_path_edit.setCursorPosition(0)
+            self.reel.set_label(self._current_wav_path.name)
         self.reel.set_duration(float(analysis.get("duration_seconds") or 0.0))
         self.reel.set_cues(analysis.get("cue_markers") or [])
         self.reel.set_progress(progress)
@@ -1825,7 +1880,15 @@ class StlipSevenFieldWindow(QMainWindow):
             self.key_edit.setPlaceholderText(f"AUTO ({est_key})")
         if self._current_wav_path is not None:
             self.project_name_edit.setPlaceholderText(f"AUTO ({self._current_wav_path.stem})")
-        self.convert_btn.setEnabled(not self._busy and self._current_wav_path is not None)
+            self._backfill_library_item_from_analysis(self._current_wav_path, analysis)
+        if hasattr(self, "extract_btn"):
+            self.extract_btn.setEnabled(not self._busy and self._current_wav_path is not None)
+        if hasattr(self, "repack_btn"):
+            self.repack_btn.setEnabled(
+                not self._busy
+                and self._current_wav_path is not None
+                and resolve_repack_source(self._current_wav_path) is not None
+            )
 
     def _browse_wav_file(self) -> None:
         if self._busy:
@@ -1833,9 +1896,9 @@ class StlipSevenFieldWindow(QMainWindow):
         start_dir = self._resolve_browse_start_dir(self._current_wav_path)
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Select TP-7 Recording or Backup",
+            "Select Recording or Archive",
             start_dir,
-            "TP-7 Recordings & Backups (*.wav *.WAV *.wv *.WV *.mka *.MKA manifest.json);;WAV Audio (*.wav *.WAV);;WavPack (*.wv *.WV);;Matroska (*.mka *.MKA);;All Files (*)",
+            "Field Recordings & Archives (*.wav *.WAV *.wv *.WV *.mka *.MKA manifest.json);;WAV Audio (*.wav *.WAV);;Matroska (*.mka *.MKA);;WavPack (*.wv *.WV);;All Files (*)",
         )
         if path:
             resolved = resolve_backup_path(path)
@@ -1848,14 +1911,10 @@ class StlipSevenFieldWindow(QMainWindow):
         resolved = resolve_backup_path(wav_path)
         path_obj = resolved[0] if resolved is not None else Path(wav_path).expanduser()
         self._current_wav_path = path_obj
-        self.wav_path_edit.setText(str(path_obj))
+        self.wav_path_edit.setText(path_obj.name)
+        self.wav_path_edit.setToolTip(str(path_obj))
+        self.wav_path_edit.setCursorPosition(0)
         self.reel.set_label(path_obj.name)
-        if resolved is None:
-            self._backup_local_wav_path = path_obj
-            if hasattr(self, "bkp_wav_edit"):
-                self.bkp_wav_edit.setText(str(path_obj))
-        self._sync_backup_buttons()
-        self._set_source_mode("local", trigger_scan=False)
         self._dispatch_async(
             "inspect_wav",
             {
@@ -1867,196 +1926,257 @@ class StlipSevenFieldWindow(QMainWindow):
             },
         )
 
-    def _resolved_backup_output_dir(self, *, default_dir: Path | None = None) -> str:
-        if hasattr(self, "bkp_output_dir_edit"):
-            raw = self.bkp_output_dir_edit.text().strip()
-            if raw:
-                return raw
-        return str(default_dir) if default_dir is not None else str(Path.home())
-
-    def _browse_backup_wav_file(self) -> None:
+    def _choose_library_dir(self) -> None:
         if self._busy:
             return
-        start_dir = self._resolve_browse_start_dir(self._backup_local_wav_path)
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Local TP-7 WAV Recording",
-            start_dir,
-            "WAV Audio (*.wav *.WAV);;All Files (*)",
-        )
-        if path:
-            chosen_path = Path(path).expanduser()
-            self._backup_local_wav_path = chosen_path
-            self._last_browse_dir = chosen_path.parent
-            self.bkp_wav_edit.setText(str(chosen_path))
-            self._sync_backup_buttons()
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Library Folder", self._resolved_library_dir())
+        if chosen:
+            self._library_dir = Path(chosen)
+            self.library_dir_edit.setText(chosen)
+            self.library_dir_edit.setToolTip(chosen)
+            self._save_preferences()
+            self.scan_library()
+
+    def _on_library_dir_edited(self) -> None:
+        raw = self.library_dir_edit.text().strip()
+        if raw:
+            self._library_dir = Path(raw)
             self._save_preferences()
 
-    def _choose_backup_output_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
-            self,
-            "Choose Backup Archive Directory",
-            self._resolved_backup_output_dir(),
-        )
-        if chosen:
-            self._backup_output_dir = Path(chosen)
-            self.bkp_output_dir_edit.setText(chosen)
-            self._save_preferences()
-
-    def _browse_restore_dir(self) -> None:
-        if self._busy:
-            return
-        start_dir = (
-            str(self._restore_backup_path.parent)
-            if self._restore_backup_path is not None
-            else self._resolved_backup_output_dir()
-        )
-        chosen = QFileDialog.getExistingDirectory(self, "Select .tp7 Backup Folder", start_dir)
-        if chosen:
-            self.load_backup_target(chosen)
-
-    def _browse_restore_file(self) -> None:
-        if self._busy:
-            return
-        start_dir = (
-            str(self._restore_backup_path.parent)
-            if self._restore_backup_path is not None
-            else self._resolved_backup_output_dir()
-        )
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select .mka/.wv/.wav or .tp7 manifest.json",
-            start_dir,
-            "TP-7 Backups & WAV (*.wv *.WV *.mka *.MKA *.wav *.WAV manifest.json);;WavPack (*.wv *.WV);;Matroska (*.mka *.MKA);;WAV (*.wav *.WAV);;All Files (*)",
-        )
-        if path:
-            self.load_backup_target(path)
-
-    def _choose_restore_output_dir(self) -> None:
-        start_dir = (
-            self.restore_output_edit.text().strip()
-            or (str(self._restore_backup_path.parent) if self._restore_backup_path else str(Path.home()))
-        )
-        chosen = QFileDialog.getExistingDirectory(self, "Choose Restore Output Directory", start_dir)
-        if chosen:
-            self.restore_output_edit.setText(chosen)
-            self._save_preferences()
-
-    def load_backup_target(self, target_path: str | Path) -> None:
-        resolved = resolve_repack_source(target_path)
-        self._restore_backup_path = resolved[0] if resolved is not None else Path(target_path).expanduser()
-        self._last_restored_wav_path = None
-        if hasattr(self, "restore_path_edit"):
-            self.restore_path_edit.setText(str(self._restore_backup_path))
-        self._refresh_restore_summary()
-        self._sync_backup_buttons()
-
-    def _refresh_restore_summary(self) -> None:
-        if not hasattr(self, "restore_summary_label"):
-            return
-        if self._restore_backup_path is None:
-            self.restore_summary_label.setText(
-                "NO ARCHIVE SELECTED\n\n"
-                "Drop a .tp7/ folder, manifest.json, or .wv file here — "
-                "or use PICK .TP7 DIR / PICK .WV above."
-            )
-            return
-        resolved = resolve_repack_source(self._restore_backup_path)
-        if resolved is None:
-            self.restore_summary_label.setText(
-                f"INVALID OR UNRECOGNIZED ARCHIVE\n\nPath: {self._restore_backup_path}"
-            )
-            return
-        bkp_path, fmt = resolved
-        if fmt == "wav":
-            wav_bytes = bkp_path.stat().st_size if bkp_path.is_file() else 0
-            lines = [
-                f"SOURCE:  {bkp_path.name}",
-                "FORMAT:  MULTITRACK .WAV",
-                f"SIZE:    {wav_bytes / (1024 * 1024):.1f} MB",
-                "ACTION:  Select TO: MKA/FLAC/WV and click REPACK ARCHIVE.",
-            ]
-        elif fmt in ("flac", "mka"):
-            try:
-                manifest = _load_manifest(bkp_path)
-            except Exception as exc:  # noqa: BLE001
-                self.restore_summary_label.setText(f"UNREADABLE .TP7 MANIFEST\n\n{exc}")
-                return
-            src_name = str(manifest.get("source_filename") or bkp_path.stem)
-            sr = int(manifest.get("sample_rate") or 0)
-            bd = int(manifest.get("bit_depth") or 0)
-            ch = int(manifest.get("num_channels") or 0)
-            dur = format_duration_ms(float(manifest.get("duration_seconds") or 0.0))
-            pairs = manifest.get("stereo_pairs") or []
-            active_n = sum(1 for p in pairs if isinstance(p, dict) and p.get("has_audio"))
-            encoded_n = sum(1 for p in pairs if isinstance(p, dict) and p.get("flac_filename"))
-            orig_bytes = int(manifest.get("original_size_bytes") or 0)
-            comp_bytes = bkp_path.stat().st_size if fmt == "mka" else _dir_size_bytes(bkp_path)
-            codec_label = "MATROSKA .MKA" if fmt == "mka" else "FLAC .TP7 BUNDLE"
-            saved_pct = ((orig_bytes - comp_bytes) / orig_bytes * 100.0) if orig_bytes > 0 else 0.0
-            lines = [
-                f"SOURCE:  {src_name}",
-                f"ARCHIVE: {bkp_path.name} ({codec_label})",
-                f"AUDIO:   {sr} Hz / {bd}-BIT / {ch}CH // {dur}",
-                f"TRACKS:  {active_n}/{len(pairs)} ACTIVE ({encoded_n} LOSSLESS STEMS)",
-                (
-                    f"SIZE:    {comp_bytes / (1024 * 1024):.1f} MB vs {orig_bytes / (1024 * 1024):.1f} MB WAV "
-                    f"(-{max(0.0, saved_pct):.1f}% SAVED)"
-                    if orig_bytes > 0
-                    else f"SIZE:    {comp_bytes / (1024 * 1024):.1f} MB ARCHIVE"
-                ),
-            ]
+    def _on_library_scan_or_stop_clicked(self) -> None:
+        if self._busy and self._active_operation == "scan_library":
+            self.stop_library_scan()
         else:
-            comp_bytes = bkp_path.stat().st_size if bkp_path.is_file() else 0
-            orig_bytes = _read_wv_original_riff_size(bkp_path) or 0
-            saved_pct = ((orig_bytes - comp_bytes) / orig_bytes * 100.0) if orig_bytes > 0 else 0.0
-            lines = [
-                f"ARCHIVE: {bkp_path.name}",
-                "FORMAT:  WAVPACK (.WV LOSSLESS)",
-                (
-                    f"SIZE:    {comp_bytes / (1024 * 1024):.1f} MB vs {orig_bytes / (1024 * 1024):.1f} MB WAV "
-                    f"(-{max(0.0, saved_pct):.1f}% SAVED)"
-                    if orig_bytes > 0
-                    else f"SIZE:    {comp_bytes / (1024 * 1024):.1f} MB ARCHIVE"
-                ),
-            ]
-        if self._last_restored_wav_path is not None and self._last_restored_wav_path.is_file():
-            lines.append(f"RESTORED: {self._last_restored_wav_path}")
-        self.restore_summary_label.setText("\n".join(lines))
+            self.scan_library()
 
-    def backup_local_wav(self) -> None:
-        if self._backup_local_wav_path is None or self._busy:
+    def stop_library_scan(self) -> None:
+        if not (self._busy and self._active_operation == "scan_library"):
+            return
+        if hasattr(self._controller, "cancel_current"):
+            self._controller.cancel_current()
+        self.oled.set_stage("STOPPING LIBRARY SCAN...", accent="amber")
+
+    def scan_library(self) -> None:
+        if self._busy and self._active_operation != "tp7_status":
+            return
+        lib_dir = self._resolved_library_dir()
+        self._library_dir = Path(lib_dir)
+        self.oled.set_stage(f"SCANNING {self._library_dir.name or self._library_dir}...", progress=0.0, accent="blue")
+        self.oled.set_indeterminate(True)
+        self._dispatch_async("scan_library", {"library_dir": lib_dir})
+
+    def _selected_library_paths(self) -> list[str]:
+        if self._source_mode != "library":
+            return []
+        paths: list[str] = []
+        seen: set[str] = set()
+        sel_model = self.browser_table.selectionModel()
+        rows = sorted({idx.row() for idx in sel_model.selectedRows()}) if sel_model is not None else []
+        for row in rows:
+            item = self.browser_table.item(row, 0)
+            if item is None:
+                continue
+            raw = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(raw, str) and raw and raw not in seen:
+                seen.add(raw)
+                paths.append(raw)
+        return paths
+
+    def _format_pill_colors(self, fmt: str) -> tuple[str, str]:
+        p = self._palette
+        low = fmt.lower()
+        if low == "mka":
+            return ("MKA", p.blue)
+        if low == "flac":
+            return ("TP7", p.green)
+        if low == "wv":
+            return ("WV", p.orange)
+        return ("WAV", p.muted_ink)
+
+    def _backfill_library_item_from_analysis(self, source_path: Path, analysis: Mapping[str, Any]) -> None:
+        """Update cached library row metadata once a recording is analyzed in the inspector."""
+        if not self._library_items:
+            return
+        target = str(source_path.resolve())
+        updated = False
+        for item in self._library_items:
+            if str(Path(str(item.get("path", ""))).resolve()) != target:
+                continue
+            if analysis.get("active_pair_count") is not None:
+                item["active_pairs"] = int(analysis["active_pair_count"])
+            if analysis.get("total_pair_count") is not None:
+                item["total_pairs"] = int(analysis["total_pair_count"])
+            bpm = analysis.get("resolved_bpm") or analysis.get("estimated_bpm")
+            if isinstance(bpm, (int, float)) and bpm > 0:
+                item["bpm"] = round(float(bpm), 2)
+            key = analysis.get("resolved_key") or analysis.get("estimated_key")
+            if isinstance(key, str) and key.strip():
+                item["key"] = key.strip()
+            dur = analysis.get("duration_seconds")
+            if isinstance(dur, (int, float)) and dur > 0:
+                item["duration_seconds"] = round(float(dur), 4)
+            updated = True
+            break
+        if updated and self._source_mode == "library" and self._tp7_extended_view:
+            self._populate_library_table()
+
+    def _populate_library_table(self) -> None:
+        if self._source_mode != "library":
+            return
+        table = self.browser_table
+        filter_q = self.library_filter_edit.text().strip().lower() if hasattr(self, "library_filter_edit") else ""
+        filtered = [
+            it
+            for it in self._library_items
+            if not filter_q
+            or filter_q in str(it.get("name", "")).lower()
+            or filter_q in str(it.get("format", "")).lower()
+            or filter_q in str(it.get("key") or "").lower()
+        ]
+        if hasattr(self, "library_count_label"):
+            self.library_count_label.setText(f"{len(filtered)} ITEMS")
+
+        was_blocked = table.blockSignals(True)
+        h_hdr = table.horizontalHeader()
+        prev_sort_col = h_hdr.sortIndicatorSection() if (h_hdr is not None and table.isSortingEnabled()) else -1
+        prev_sort_order = h_hdr.sortIndicatorOrder() if h_hdr is not None else Qt.SortOrder.AscendingOrder
+        prev_sort_name: str | None = None
+        if 0 <= prev_sort_col < table.columnCount():
+            hdr_item = table.horizontalHeaderItem(prev_sort_col)
+            if hdr_item is not None:
+                prev_sort_name = hdr_item.text()
+
+        table.setSortingEnabled(False)
+        extended = bool(self._tp7_extended_view)
+        try:
+            table.clearContents()
+            headers = (
+                ["FMT", "RECORDING", "DATE", "SIZE", "ACTIVE", "BPM", "KEY", "DUR"]
+                if extended
+                else ["FMT", "RECORDING", "DATE", "SIZE"]
+            )
+            table.setColumnCount(len(headers))
+            table.setHorizontalHeaderLabels(headers)
+            table.setRowCount(len(filtered))
+
+            for row, entry in enumerate(filtered):
+                path_str = str(entry.get("path", ""))
+                name = str(entry.get("name") or Path(path_str).name)
+                fmt = str(entry.get("format") or "wav")
+                badge_txt, badge_color = self._format_pill_colors(fmt)
+                mtime = float(entry.get("mtime") or 0.0)
+                date_str = _parse_tp7_filename_datetime(name)
+                if not date_str and mtime > 0:
+                    date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+                date_disp = date_str[:16] if date_str else "-"
+                act = entry.get("active_pairs")
+                tot = entry.get("total_pairs")
+                act_str = f"{act}/{tot}" if (act is not None and tot is not None) else (f"-/{tot}" if tot else "-")
+                size_bytes = int(entry.get("size_bytes") or 0)
+                bpm_val = entry.get("bpm")
+                bpm_str = f"{float(bpm_val):.0f}" if isinstance(bpm_val, (int, float)) else "-"
+                key_str = str(entry.get("key") or "-")
+                dur_val = entry.get("duration_seconds")
+                dur_str = format_duration_ms(float(dur_val))[:-4] if isinstance(dur_val, (int, float)) else "-"
+
+                from PyQt6.QtGui import QBrush, QColor
+
+                fmt_item = _SortableTableItem(badge_txt, sort_key=(badge_txt, name.lower()))
+                fmt_item.setData(Qt.ItemDataRole.UserRole, path_str)
+                fmt_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                fmt_item.setForeground(QBrush(QColor(badge_color)))
+                fmt_item.setFont(_mono_font(9.0, bold=True))
+
+                act_key = (
+                    int(act) if act is not None else -1,
+                    int(tot) if tot is not None else -1,
+                    name.lower(),
+                )
+                cells = [
+                    fmt_item,
+                    _SortableTableItem(name, sort_key=name.lower()),
+                    _SortableTableItem(date_disp, sort_key=(date_str or "", mtime, name.lower())),
+                    _SortableTableItem(_format_size_compact(size_bytes), sort_key=(size_bytes, name.lower())),
+                ]
+                if extended:
+                    cells.extend(
+                        [
+                            _SortableTableItem(act_str, sort_key=act_key),
+                            _SortableTableItem(bpm_str, sort_key=(float(bpm_val) if isinstance(bpm_val, (int, float)) else -1.0, name.lower())),
+                            _SortableTableItem(key_str, sort_key=(key_str.lower(), name.lower())),
+                            _SortableTableItem(dur_str, sort_key=(float(dur_val) if isinstance(dur_val, (int, float)) else -1.0, name.lower())),
+                        ]
+                    )
+                for col, item in enumerate(cells):
+                    item.setToolTip(path_str)
+                    table.setItem(row, col, item)
+
+            target_sort_col = headers.index(prev_sort_name) if (prev_sort_name and prev_sort_name in headers) else -1
+            if h_hdr is not None:
+                h_hdr.setSortIndicator(target_sort_col, prev_sort_order)
+            table.setSortingEnabled(True)
+            if target_sort_col >= 0:
+                table.sortItems(target_sort_col, prev_sort_order)
+            self._resize_browser_table_columns()
+        finally:
+            table.blockSignals(was_blocked)
+        self._update_library_action_buttons()
+
+    def _update_library_action_buttons(self) -> None:
+        has_sel = bool(self._selected_library_paths())
+        for btn in (
+            getattr(self, "batch_repack_btn", None),
+            getattr(self, "batch_extract_btn", None),
+            getattr(self, "library_reveal_btn", None),
+        ):
+            if btn is not None:
+                btn.setEnabled((not self._busy) and has_sel)
+
+    def _on_browser_selection_changed(self) -> None:
+        if self._source_mode == "tp7":
+            self._on_tp7_selection_changed()
+            return
+        self._update_library_action_buttons()
+        paths = self._selected_library_paths()
+        if len(paths) == 1 and not self._busy:
+            self.load_wav(paths[0])
+
+    def repack_selected_library_items(self) -> None:
+        paths = self._selected_library_paths()
+        if not paths or self._busy:
             return
         self._dispatch_async(
-            "backup_wav",
+            "batch_repack",
             {
-                "wav_path": str(self._backup_local_wav_path),
-                "output_dir": self._resolved_backup_output_dir(),
-                "backup_format": self._backup_format,
+                "paths": paths,
+                "to_format": self._repack_format,
+                "delete_source": bool(self.delete_source_btn.isChecked()),
+                "include_silent": bool(self.include_silent_btn.isChecked()),
                 "threshold_db": self._threshold_db,
-                "include_silent": self.bkp_include_silent_btn.isChecked(),
-                "force": self.bkp_force_btn.isChecked(),
                 "profile": self._profile,
-                "track_names": dict(self._track_names),
             },
         )
 
-    def _sync_repack_format_button(self) -> None:
-        if not hasattr(self, "repack_format_btn"):
+    def extract_selected_library_items(self) -> None:
+        paths = self._selected_library_paths()
+        if not paths or self._busy:
             return
-        if self._repack_format == "wv":
-            self.repack_format_btn.setText("TO: WV")
-            self.repack_format_btn.set_variant("orange")
-        elif self._repack_format == "mka":
-            self.repack_format_btn.setText("TO: MKA")
-            self.repack_format_btn.set_variant("blue")
-        elif self._repack_format == "wav":
-            self.repack_format_btn.setText("TO: WAV")
-            self.repack_format_btn.set_variant("default")
-        else:
-            self.repack_format_btn.setText("TO: FLAC")
-            self.repack_format_btn.set_variant("default")
-            self.repack_format_btn.set_active_accent(self._palette.green)
+        self._dispatch_async(
+            "batch_extract",
+            {
+                "paths": paths,
+                "output_dir": self._resolved_output_dir(),
+                "threshold_db": self._threshold_db,
+                "profile": self._profile,
+                "include_silent": bool(self.include_silent_btn.isChecked()),
+            },
+        )
+
+    def _reveal_selected_library_item(self) -> None:
+        paths = self._selected_library_paths()
+        if not paths:
+            return
+        self._reveal_path_in_finder(paths[0], reveal_item=True)
 
     def _cycle_repack_format(self) -> None:
         cycle = ["mka", "flac", "wv", "wav"] if is_mka_supported() else ["flac", "wv", "wav"]
@@ -2064,40 +2184,50 @@ class StlipSevenFieldWindow(QMainWindow):
             self._repack_format = cycle[0]
         else:
             self._repack_format = cycle[(cycle.index(self._repack_format) + 1) % len(cycle)]
-        self._sync_repack_format_button()
+        self._sync_repack_format_buttons()
 
-    def repack_selected_backup(self) -> None:
-        if self._restore_backup_path is None or self._busy:
+    def extract_current_stems(self) -> None:
+        if self._current_wav_path is None or self._busy:
             return
-        params: dict[str, Any] = {
-            "source_path": str(self._restore_backup_path),
-            "to_format": self._repack_format,
-            "threshold_db": self._threshold_db,
-            "profile": self._profile,
-            "track_names": dict(self._track_names),
-        }
-        out_raw = self.restore_output_edit.text().strip()
-        if out_raw:
-            out_p = Path(out_raw).expanduser()
-            params["output_dir"] = str(out_p.parent if out_p.suffix.lower() == ".wav" else out_p)
-        self._dispatch_async("repack_backup", params)
+        self._dispatch_async(
+            "extract_stems",
+            {
+                "source_path": str(self._current_wav_path),
+                "output_dir": self._resolved_output_dir(),
+                "project_name": self.project_name_edit.text().strip() or None,
+                "threshold_db": self._threshold_db,
+                "bpm": self._parse_bpm_override(),
+                "key": self._parse_key_override(),
+                "tempo_track": self._tempo_track,
+                "include_silent": self.include_silent_btn.isChecked(),
+                "profile": self._profile,
+                "track_names": dict(self._track_names),
+            },
+        )
 
-    def restore_selected_backup(self) -> None:
-        if self._restore_backup_path is None or self._busy:
+    def repack_current_item(self) -> None:
+        if self._current_wav_path is None or self._busy:
             return
-        params: dict[str, Any] = {"backup_path": str(self._restore_backup_path)}
-        out_raw = self.restore_output_edit.text().strip()
-        if out_raw:
-            params["output_path"] = out_raw
-        self._dispatch_async("restore_backup", params)
+        self._dispatch_async(
+            "repack_backup",
+            {
+                "source_path": str(self._current_wav_path),
+                "to_format": self._repack_format,
+                "delete_source": bool(self.delete_source_btn.isChecked()),
+                "include_silent": bool(self.include_silent_btn.isChecked()),
+                "threshold_db": self._threshold_db,
+                "profile": self._profile,
+                "track_names": dict(self._track_names),
+            },
+        )
 
-    def open_backup_in_converter(self) -> None:
-        if self._busy:
-            return
-        if self._last_restored_wav_path is not None and self._last_restored_wav_path.is_file():
-            self.load_wav(self._last_restored_wav_path)
-        elif self._restore_backup_path is not None:
-            self.load_wav(self._restore_backup_path)
+    def open_legacy_daw_dialog(self) -> None:
+        if self._legacy_dialog is None:
+            self._legacy_dialog = _LegacyDawExportDialog(self)
+        self._legacy_dialog.sync_from_window()
+        self._legacy_dialog.show()
+        self._legacy_dialog.raise_()
+        self._legacy_dialog.activateWindow()
 
     def convert_current_wav(self) -> None:
         if self._current_wav_path is None or self._busy:
@@ -2106,14 +2236,14 @@ class StlipSevenFieldWindow(QMainWindow):
             "convert_wav",
             {
                 "wav_path": str(self._current_wav_path),
-                "output_dir": self._resolved_output_dir(),
+                "output_dir": str(self._output_dir),
                 "project_name": self.project_name_edit.text().strip() or None,
                 "daw": self._daw,
                 "threshold_db": self._threshold_db,
                 "bpm": self._parse_bpm_override(),
                 "key": self._parse_key_override(),
-                "warp_clips": self.warp_btn.isChecked(),
-                "align_grid": self.align_grid_btn.isChecked(),
+                "warp_clips": bool(self._warp_clips),
+                "align_grid": bool(self._align_grid),
                 "tempo_track": self._tempo_track,
                 "include_silent_tracks": self.include_silent_btn.isChecked(),
                 "profile": self._profile,
@@ -2148,7 +2278,7 @@ class StlipSevenFieldWindow(QMainWindow):
 
     def toggle_tp7_extended_view(self) -> None:
         self._tp7_extended_view = not self._tp7_extended_view
-        for btn in (self.tp7_view_btn, getattr(self, "bkp_view_btn", None)):
+        for btn in (self.tp7_view_btn, getattr(self, "library_view_btn", None)):
             if btn is None:
                 continue
             was_blocked = btn.blockSignals(True)
@@ -2156,12 +2286,12 @@ class StlipSevenFieldWindow(QMainWindow):
                 btn.setChecked(self._tp7_extended_view)
             finally:
                 btn.blockSignals(was_blocked)
-        if self._source_mode == "backup":
-            self._arrange_body_decks()
-        else:
-            self._update_source_deck_width()
+        self._arrange_body_decks()
         self._sync_window_size()
-        self._populate_tp7_table()
+        if self._source_mode == "tp7":
+            self._populate_tp7_table()
+        else:
+            self._populate_library_table()
         self._save_preferences()
 
     @staticmethod
@@ -2195,54 +2325,23 @@ class StlipSevenFieldWindow(QMainWindow):
         return fids
 
     def _selected_tp7_file_ids(self) -> list[int]:
-        table = (
-            self.bkp_tp7_table
-            if (self._source_mode == "backup" and hasattr(self, "bkp_tp7_table"))
-            else self.tp7_table
-        )
-        fids = self._table_selected_file_ids(table)
-        if not fids and table is not self.tp7_table:
-            fids = self._table_selected_file_ids(self.tp7_table)
-        return fids
+        if self._source_mode != "tp7":
+            return []
+        return self._table_selected_file_ids(self.browser_table)
 
     def _selected_tp7_file_id(self) -> int | None:
         fids = self._selected_tp7_file_ids()
         return fids[0] if fids else None
 
-    def _on_table_selection_changed(self, *, from_backup: bool = False) -> None:
-        src = self.bkp_tp7_table if from_backup else self.tp7_table
-        dst = self.tp7_table if from_backup else getattr(self, "bkp_tp7_table", None)
-        fids = self._table_selected_file_ids(src)
-        if dst is not None:
-            dst_ids = self._table_selected_file_ids(dst)
-            if fids:
-                primary = fids[0]
-                if not dst_ids or dst_ids[0] != primary:
-                    target_row = self._find_row_for_file_id(dst, primary)
-                    was_blocked = dst.blockSignals(True)
-                    try:
-                        if target_row >= 0:
-                            dst.selectRow(target_row)
-                        else:
-                            dst.clearSelection()
-                    finally:
-                        dst.blockSignals(was_blocked)
-            elif dst_ids:
-                was_blocked = dst.blockSignals(True)
-                try:
-                    dst.clearSelection()
-                finally:
-                    dst.blockSignals(was_blocked)
-        self._on_tp7_selection_changed()
-
     def _on_tp7_selection_changed(self) -> None:
         has_sel = self._selected_tp7_file_id() is not None
+        fids = self._selected_tp7_file_ids()
         self.tp7_inspect_btn.setEnabled((not self._busy) and has_sel)
-        self.tp7_pull_convert_btn.setEnabled((not self._busy) and (has_sel or bool(self._tp7_files)))
+        if hasattr(self, "tp7_pull_btn"):
+            self.tp7_pull_btn.setEnabled((not self._busy) and has_sel)
         if hasattr(self, "tp7_backup_btn"):
-            bkp_ids = self._table_selected_file_ids(self.bkp_tp7_table) if hasattr(self, "bkp_tp7_table") else []
             self.tp7_backup_btn.setText(
-                f"BACKUP SELECTED ({len(bkp_ids)})" if len(bkp_ids) > 1 else "BACKUP SELECTED"
+                f"BACKUP ({len(fids)})" if len(fids) > 1 else "BACKUP SELECTED"
             )
             self.tp7_backup_btn.setEnabled((not self._busy) and has_sel)
         if hasattr(self, "tp7_backup_all_btn"):
@@ -2261,6 +2360,18 @@ class StlipSevenFieldWindow(QMainWindow):
             },
         )
 
+    def pull_selected_tp7(self) -> None:
+        fid = self._selected_tp7_file_id()
+        if fid is None or self._busy:
+            return
+        self._dispatch_async(
+            "tp7_pull",
+            {
+                "selector": str(fid),
+                "output_dir": str(self._library_dir),
+            },
+        )
+
     def backup_selected_tp7(self) -> None:
         if self._busy:
             return
@@ -2270,12 +2381,12 @@ class StlipSevenFieldWindow(QMainWindow):
             "tp7_backup",
             {
                 "selector": selector,
-                "output_dir": self._resolved_backup_output_dir(),
+                "output_dir": str(self._backup_output_dir),
                 "backup_format": self._backup_format,
                 "threshold_db": self._threshold_db,
-                "include_silent": self.bkp_include_silent_btn.isChecked(),
-                "preserve_subfolders": not self.bkp_flat_btn.isChecked(),
-                "force": self.bkp_force_btn.isChecked(),
+                "include_silent": bool(self.include_silent_btn.isChecked()),
+                "preserve_subfolders": True,
+                "force": False,
                 "profile": self._profile,
                 "track_names": dict(self._track_names),
             },
@@ -2288,37 +2399,14 @@ class StlipSevenFieldWindow(QMainWindow):
             "tp7_backup",
             {
                 "selector": "all",
-                "output_dir": self._resolved_backup_output_dir(),
+                "output_dir": str(self._backup_output_dir),
                 "backup_format": self._backup_format,
                 "threshold_db": self._threshold_db,
-                "include_silent": self.bkp_include_silent_btn.isChecked(),
-                "preserve_subfolders": not self.bkp_flat_btn.isChecked(),
-                "force": self.bkp_force_btn.isChecked(),
+                "include_silent": bool(self.include_silent_btn.isChecked()),
+                "preserve_subfolders": True,
+                "force": False,
                 "profile": self._profile,
                 "track_names": dict(self._track_names),
-            },
-        )
-
-    def pull_and_convert_tp7(self) -> None:
-        fid = self._selected_tp7_file_id()
-        selector = str(fid) if fid is not None else "latest"
-        self._dispatch_async(
-            "tp7_convert",
-            {
-                "selector": selector,
-                "output_dir": self._resolved_output_dir(),
-                "project_name": self.project_name_edit.text().strip() or None,
-                "daw": self._daw,
-                "threshold_db": self._threshold_db,
-                "bpm": self._parse_bpm_override(),
-                "key": self._parse_key_override(),
-                "warp_clips": self.warp_btn.isChecked(),
-                "align_grid": self.align_grid_btn.isChecked(),
-                "tempo_track": self._tempo_track,
-                "include_silent_tracks": self.include_silent_btn.isChecked(),
-                "profile": self._profile,
-                "track_names": dict(self._track_names),
-                "keep_downloaded_wav": True,
             },
         )
 
@@ -2507,10 +2595,27 @@ class StlipSevenFieldWindow(QMainWindow):
         if (vp := table.viewport()) is not None:
             vp.update()
 
+    def _resize_browser_table_columns(self) -> None:
+        if self._source_mode == "tp7":
+            self._resize_single_tp7_table(self.browser_table, extended=self._tp7_extended_view)
+            return
+        table = self.browser_table
+        h_hdr = table.horizontalHeader()
+        col_count = table.columnCount()
+        if h_hdr is not None and col_count in (4, 8):
+            h_hdr.setMinimumSectionSize(28)
+            h_hdr.setStretchLastSection(False)
+            fixed_cols = (0, 2, 3, 4, 5, 6, 7) if col_count == 8 else (0, 2, 3)
+            for col in fixed_cols:
+                h_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+                table.resizeColumnToContents(col)
+            h_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.updateGeometry()
+        if (vp := table.viewport()) is not None:
+            vp.update()
+
     def _resize_tp7_table_columns(self) -> None:
-        self._resize_single_tp7_table(self.tp7_table, extended=self._tp7_extended_view)
-        if hasattr(self, "bkp_tp7_table"):
-            self._resize_single_tp7_table(self.bkp_tp7_table, extended=self._tp7_extended_view)
+        self._resize_browser_table_columns()
 
     def _fill_tp7_table(
         self,
@@ -2616,12 +2721,10 @@ class StlipSevenFieldWindow(QMainWindow):
             table.blockSignals(was_blocked)
 
     def _populate_tp7_table(self) -> None:
-        fallback_ids = self._selected_tp7_file_ids()
-        usb_ids = self._table_selected_file_ids(self.tp7_table) or fallback_ids
-        self._fill_tp7_table(self.tp7_table, extended=self._tp7_extended_view, prev_fids=usb_ids)
-        if hasattr(self, "bkp_tp7_table"):
-            bkp_ids = self._table_selected_file_ids(self.bkp_tp7_table) or fallback_ids
-            self._fill_tp7_table(self.bkp_tp7_table, extended=self._tp7_extended_view, prev_fids=bkp_ids)
+        if self._source_mode != "tp7":
+            return
+        usb_ids = self._selected_tp7_file_ids()
+        self._fill_tp7_table(self.browser_table, extended=self._tp7_extended_view, prev_fids=usb_ids)
         self._on_tp7_selection_changed()
 
     def _apply_tp7_list(self, data: dict[str, Any]) -> None:
@@ -2702,21 +2805,22 @@ class StlipSevenFieldWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _choose_output_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "Choose Output Directory", self._resolved_output_dir())
+        chosen = QFileDialog.getExistingDirectory(self, "Choose Stems Output Directory", self._resolved_output_dir())
         if chosen:
-            self._output_dir = Path(chosen)
+            self._stems_output_dir = Path(chosen)
             self.output_dir_edit.setText(chosen)
             self._save_preferences()
 
     def _update_post_export_buttons(self) -> None:
-        res = self._last_result or {}
-        als = res.get("ableton_als_path")
-        logicx = res.get("logic_bundle_path")
-        has_als = bool(als and Path(str(als)).exists())
-        has_logicx = bool(logicx and Path(str(logicx)).exists())
-        self.open_als_btn.setEnabled(has_als)
-        self.open_logicx_btn.setEnabled(has_logicx)
-        self.reveal_finder_btn.setEnabled(has_als or has_logicx or bool(res.get("ableton_project_dir") or res.get("logic_project_dir")))
+        has_reveal = bool(
+            (self._last_extract_dir is not None and self._last_extract_dir.exists())
+            or (self._last_backup_path is not None and self._last_backup_path.exists())
+            or (self._current_wav_path is not None and self._current_wav_path.exists())
+        )
+        if hasattr(self, "reveal_finder_btn"):
+            self.reveal_finder_btn.setEnabled(has_reveal)
+        if self._legacy_dialog is not None and self._legacy_dialog.isVisible():
+            self._legacy_dialog.sync_from_window()
 
     def _open_path_on_desktop(self, target: str) -> None:
         open_bin = shutil.which("open") or ("/usr/bin/open" if Path("/usr/bin/open").is_file() else None)
@@ -2726,13 +2830,13 @@ class StlipSevenFieldWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
     def _open_als(self) -> None:
-        res = self._last_result or {}
+        res = self._last_daw_result or {}
         als = res.get("ableton_als_path")
         if als and Path(str(als)).exists():
             self._open_path_on_desktop(str(als))
 
     def _open_logicx(self) -> None:
-        res = self._last_result or {}
+        res = self._last_daw_result or {}
         logicx = res.get("logic_bundle_path")
         if logicx and Path(str(logicx)).exists():
             self._open_path_on_desktop(str(logicx))
@@ -2747,7 +2851,17 @@ class StlipSevenFieldWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest)))
 
     def _reveal_in_finder(self) -> None:
-        res = self._last_result or {}
+        for cand, is_file in (
+            (self._last_extract_dir, False),
+            (self._last_backup_path, True),
+            (self._current_wav_path, True),
+        ):
+            if cand is not None and cand.exists():
+                self._reveal_path_in_finder(cand, reveal_item=is_file)
+                return
+
+    def _reveal_daw_in_finder(self) -> None:
+        res = self._last_daw_result or {}
         target = (
             res.get("ableton_als_path")
             or res.get("logic_bundle_path")
@@ -2758,15 +2872,10 @@ class StlipSevenFieldWindow(QMainWindow):
             return
         self._reveal_path_in_finder(target, reveal_item=True)
 
-    def _reveal_backup_in_finder(self) -> None:
-        resolved = self._resolved_backup_reveal_target()
-        if resolved is None:
-            return
-        target, reveal_item = resolved
-        self._reveal_path_in_finder(target, reveal_item=reveal_item)
-
     def _shutdown_worker(self, timeout_ms: int = 5000) -> None:
         self._save_preferences()
+        if hasattr(self._controller, "cancel_current"):
+            self._controller.cancel_current()
         self._usb_poll_timer.stop()
         if hasattr(self, "_led_blink_timer"):
             self._led_blink_timer.stop()
@@ -2838,6 +2947,10 @@ class StlipSevenFieldWindow(QMainWindow):
         scan_act.triggered.connect(lambda: self.scan_tp7())
         file_menu.addAction(scan_act)
 
+        legacy_act = QAction("DAW Exporter...", self)
+        legacy_act.triggered.connect(self.open_legacy_daw_dialog)
+        file_menu.addAction(legacy_act)
+
         file_menu.addSeparator()
         close_act = QAction("Close Window", self)
         close_act.setShortcut(QKeySequence("Ctrl+W"))
@@ -2851,7 +2964,7 @@ class StlipSevenFieldWindow(QMainWindow):
                 self,
                 "About StlipSeven Field",
                 f"StlipSeven Field v{__version__}\n\n"
-                "Teenage Engineering TP-7 multitrack WAV converter for Ableton Live and Logic Pro.",
+                "Field-recorder multitrack archive manager and roughcut stem extractor.",
             )
         )
         file_menu.addAction(about_act)

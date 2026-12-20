@@ -1,71 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="220" viewBox="0 0 920 220" role="img" aria-label="StlipSeven Field horizontal banner (reel_rocker_split)">
-  <defs>
-    <linearGradient id="lg_plate_grad" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#F5F5F2" /><stop offset="100%" stop-color="#ECECE8" /></linearGradient><linearGradient id="lg_body_grad" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#F8F8F5" /><stop offset="100%" stop-color="#DDDCD7" /></linearGradient><linearGradient id="lg_reel_grad" x1="15%" y1="10%" x2="85%" y2="90%"><stop offset="0%" stop-color="#F4F5F2" /><stop offset="50%" stop-color="#CFD2CD" /><stop offset="100%" stop-color="#A6AAA4" /></linearGradient><linearGradient id="lg_rocker_grad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#EBECE7" /><stop offset="100%" stop-color="#BCBFBA" /></linearGradient><linearGradient id="lg_lever_grad" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#EBECE7" /><stop offset="48%" stop-color="#CFD2CD" /><stop offset="52%" stop-color="#BCBFBA" /><stop offset="100%" stop-color="#A6AAA4" /></linearGradient>
-  </defs>
-  <rect x="6" y="6" width="908" height="208" rx="28" fill="url(#lg_plate_grad)" stroke="#C5C7C1" stroke-width="2.5" />
-  <rect x="12" y="12" width="896" height="196" rx="23" fill="none" stroke="#F5F5F2" stroke-opacity="0.55" stroke-width="1.2" />
-  <circle cx="32" cy="32" r="3.5" fill="#9A9D96" />  <circle cx="888" cy="32" r="3.5" fill="#9A9D96" />  <circle cx="32" cy="188" r="3.5" fill="#9A9D96" />  <circle cx="888" cy="188" r="3.5" fill="#9A9D96" />
-  <g transform="translate(44, 28) scale(0.320312)">
-    <rect x="24" y="24" width="464" height="464" rx="104" fill="url(#lg_plate_grad)" stroke="#C5C7C1" stroke-width="3" />
-    <rect x="30" y="30" width="452" height="452" rx="98" fill="none" stroke="#F5F5F2" stroke-opacity="0.6" stroke-width="1.5" />
-    <circle cx="76" cy="76" r="6" fill="none" stroke="#9A9D96" stroke-width="2" />
-    <line x1="73" y1="73" x2="79" y2="79" stroke="#9A9D96" stroke-width="1.6" stroke-linecap="round" />
-    <circle cx="436" cy="76" r="6" fill="none" stroke="#9A9D96" stroke-width="2" />
-    <line x1="433" y1="73" x2="439" y2="79" stroke="#9A9D96" stroke-width="1.6" stroke-linecap="round" />
-    <circle cx="76" cy="436" r="6" fill="none" stroke="#9A9D96" stroke-width="2" />
-    <line x1="73" y1="433" x2="79" y2="439" stroke="#9A9D96" stroke-width="1.6" stroke-linecap="round" />
-    <circle cx="436" cy="436" r="6" fill="none" stroke="#9A9D96" stroke-width="2" />
-    <line x1="433" y1="433" x2="439" y2="439" stroke="#9A9D96" stroke-width="1.6" stroke-linecap="round" />
-    <rect x="257" y="114" width="190" height="36" rx="10" fill="#0C0E12" stroke="#2D3138" stroke-width="1.6" />
-    <rect x="323" y="123" width="88" height="8" rx="4" fill="#FF5500" />
-    <rect x="323" y="134" width="80" height="7" rx="3.5" fill="#FF5500" fill-opacity="0.82" />
-    <circle cx="432" cy="132" r="4.5" fill="#FF5500" />
-    <rect x="257" y="162" width="190" height="36" rx="10" fill="#0C0E12" stroke="#2D3138" stroke-width="1.6" />
-    <rect x="323" y="171" width="73" height="8" rx="4" fill="#2AD468" />
-    <rect x="323" y="182" width="65" height="7" rx="3.5" fill="#2AD468" fill-opacity="0.82" />
-    <circle cx="432" cy="180" r="4.5" fill="#2AD468" />
-    <rect x="257" y="210" width="190" height="36" rx="10" fill="#0C0E12" stroke="#2D3138" stroke-width="1.6" />
-    <rect x="323" y="219" width="96" height="8" rx="4" fill="#FFB020" />
-    <rect x="323" y="230" width="88" height="7" rx="3.5" fill="#FFB020" fill-opacity="0.82" />
-    <circle cx="432" cy="228" r="4.5" fill="#2AD468" />
-    <rect x="257" y="258" width="190" height="36" rx="10" fill="#0C0E12" stroke="#2D3138" stroke-width="1.6" />
-    <rect x="323" y="269" width="92" height="14" rx="5" fill="none" stroke="#3B4049" stroke-width="2" stroke-dasharray="6 4" />
-    <circle cx="432" cy="276" r="4" fill="none" stroke="#64686E" stroke-width="1.8" />
-    <rect x="257" y="306" width="190" height="36" rx="10" fill="#0C0E12" stroke="#2D3138" stroke-width="1.6" />
-    <rect x="323" y="315" width="65" height="8" rx="4" fill="#2AD468" />
-    <rect x="323" y="326" width="57" height="7" rx="3.5" fill="#2AD468" fill-opacity="0.82" />
-    <circle cx="432" cy="324" r="4.5" fill="#2AD468" />
-    <rect x="257" y="354" width="190" height="36" rx="10" fill="#0C0E12" stroke="#2D3138" stroke-width="1.6" />
-    <rect x="323" y="363" width="81" height="8" rx="4" fill="#2AD468" />
-    <rect x="323" y="374" width="73" height="7" rx="3.5" fill="#2AD468" fill-opacity="0.82" />
-    <circle cx="432" cy="372" r="4.5" fill="#2AD468" />
-    <text x="418" y="98" text-anchor="end" fill="#16181B" font-family="'SF Mono', 'JetBrains Mono', 'Menlo', 'Monaco', 'DejaVu Sans Mono', monospace" font-size="20" font-weight="800" letter-spacing="1">S // 07</text>
-    <rect x="97" y="96" width="142" height="320" rx="28" fill="url(#lg_body_grad)" stroke="#8F928C" stroke-width="2.2" />
-    <rect x="89.0" y="232.0" width="10.0" height="48.0" rx="3" fill="#1B1E23" />
-    <rect x="65.0" y="124.0" width="26.0" height="264.0" rx="6" fill="url(#lg_lever_grad)" stroke="#8F928C" stroke-width="1.8" />
-    <line x1="67.5" y1="256.0" x2="88.5" y2="256.0" stroke="#8E928C" stroke-opacity="0.65" stroke-width="1.2" stroke-linecap="round" />
-    <line x1="68.0" y1="130.0" x2="68.0" y2="382.0" stroke="#F5F5F2" stroke-opacity="0.55" stroke-width="1.2" stroke-linecap="round" />
-    <circle cx="231.0" cy="256.0" r="139.0" fill="#15171B" stroke="#8F928C" stroke-width="1.8" />
-    <circle cx="231.0" cy="256.0" r="132.0" fill="url(#lg_reel_grad)" stroke="#8F928C" stroke-width="1.6" />
-    <path d="M 264.82 129.77 A 130.68 130.68 0 0 1 349.44 200.77 L 260.91 242.05 A 33.00 33.00 0 0 0 239.54 224.12 Z" fill="#FFFFFF" fill-opacity="0.24" />
-    <path d="M 197.18 382.23 A 130.68 130.68 0 0 1 112.56 311.23 L 201.09 269.95 A 33.00 33.00 0 0 0 222.46 287.88 Z" fill="#FFFFFF" fill-opacity="0.18" />
-    <path d="M 357.23 289.82 A 130.68 130.68 0 0 1 286.23 374.44 L 244.95 285.91 A 33.00 33.00 0 0 0 262.88 264.54 Z" fill="#000000" fill-opacity="0.10" />
-    <path d="M 104.77 222.18 A 130.68 130.68 0 0 1 175.77 137.56 L 217.05 226.09 A 33.00 33.00 0 0 0 199.12 247.46 Z" fill="#000000" fill-opacity="0.10" />
-    <circle cx="231.0" cy="256.0" r="120.1" fill="none" stroke="#8E928C" stroke-opacity="0.45" stroke-width="1.3" />
-    <circle cx="231.0" cy="256.0" r="109.6" fill="none" stroke="#8E928C" stroke-opacity="0.45" stroke-width="1.3" />
-    <circle cx="231.0" cy="256.0" r="44.9" fill="none" stroke="#8E928C" stroke-opacity="0.45" stroke-width="1.3" />
-    <path d="M 186.44 164.65 A 101.64 101.64 0 0 1 275.56 164.65 L 252.99 210.92 A 50.16 50.16 0 0 0 209.01 210.92 Z" fill="#15171B" stroke="#8F928C" stroke-width="1.5" stroke-linejoin="round" />
-    <path d="M 332.39 263.09 A 101.64 101.64 0 0 1 287.84 340.26 L 259.05 297.58 A 50.16 50.16 0 0 0 281.04 259.50 Z" fill="#15171B" stroke="#8F928C" stroke-width="1.5" stroke-linejoin="round" />
-    <path d="M 174.16 340.26 A 101.64 101.64 0 0 1 129.61 263.09 L 180.96 259.50 A 50.16 50.16 0 0 0 202.95 297.58 Z" fill="#15171B" stroke="#8F928C" stroke-width="1.5" stroke-linejoin="round" />
-    <line x1="276.73" y1="229.60" x2="332.74" y2="197.26" stroke="#FF5500" stroke-width="17.2" stroke-linecap="round" />
-    <circle cx="231.0" cy="256.0" r="30.4" fill="url(#lg_rocker_grad)" stroke="#8F928C" stroke-width="1.8" />
-    <circle cx="231.0" cy="256.0" r="11.2" fill="#15171B" />
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="220" viewBox="0 0 920 220">
+  <defs><linearGradient id="s7logo_white_plate_grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#F6F6F2" /><stop offset="100%" stop-color="#ECECE8" /></linearGradient></defs>
+  <rect x="6" y="6" width="908" height="208" rx="18" fill="url(#s7logo_white_plate_grad)" stroke="#C5C7C1" stroke-width="2" />
+  <g transform="translate(26, 22) scale(0.34375)">
+    <rect x="16" y="16" width="480" height="480" rx="102" fill="url(#s7logo_white_plate_grad)" stroke="#C5C7C1" stroke-width="4" />
+    <rect x="30" y="30" width="452" height="452" rx="90" fill="none" stroke="#D8D9D3" stroke-width="2" />
+    <path transform="scale(0.5)" d="M 256 256 H 768 V 416 H 592 V 768 H 431 V 512 L 560 384 H 742 V 282 H 599 L 457 416 H 256 Z M 458 520 L 566 418 V 741 H 458 Z" fill="#16181B" fill-rule="evenodd" />
   </g>
-  <text x="232" y="80" fill="#16181B" font-family="'SF Mono', 'JetBrains Mono', 'Menlo', 'Monaco', 'DejaVu Sans Mono', monospace" font-size="36" font-weight="800" letter-spacing="1">stlipseven<tspan fill="#FF5500"> // </tspan><tspan font-size="22" font-weight="700" fill="#64686E">field</tspan></text>
-  <rect x="740" y="48" width="136" height="32" rx="8" fill="#E4E4DF" stroke="#A5A8A1" stroke-width="1.4" />
-  <text x="808" y="69" text-anchor="middle" fill="#16181B" font-family="'SF Mono', 'JetBrains Mono', 'Menlo', 'Monaco', 'DejaVu Sans Mono', monospace" font-size="13" font-weight="800" letter-spacing="1">TP-7 &#x2192; DAW</text>
-  <rect x="232" y="106" width="644" height="84" rx="14" fill="#0C0E12" stroke="#2D3138" stroke-width="2" />
-  <rect x="250" y="124" width="10" height="46" rx="2.5" fill="#3B4049" />  <rect x="252" y="133" width="6" height="34" rx="1.5" fill="#FF5500" />  <rect x="264" y="124" width="10" height="46" rx="2.5" fill="#3B4049" />  <rect x="266" y="138" width="6" height="29" rx="1.5" fill="#2AD468" />  <rect x="278" y="124" width="10" height="46" rx="2.5" fill="#3B4049" />  <rect x="280" y="129" width="6" height="38" rx="1.5" fill="#FFB020" />  <rect x="292" y="124" width="10" height="46" rx="2.5" fill="#3B4049" />  <rect x="306" y="124" width="10" height="46" rx="2.5" fill="#3B4049" />  <rect x="308" y="141" width="6" height="26" rx="1.5" fill="#2AD468" />  <rect x="320" y="124" width="10" height="46" rx="2.5" fill="#3B4049" />  <rect x="322" y="135" width="6" height="32" rx="1.5" fill="#2AD468" />
-  <text x="352" y="140" fill="#F2F2ED" font-family="'SF Mono', 'JetBrains Mono', 'Menlo', 'Monaco', 'DejaVu Sans Mono', monospace" font-size="15" font-weight="700" letter-spacing="0.8">12CH/6CH TP-7 WAV &#x2192; ACTIVE STEREO STEMS</text>
-  <text x="352" y="166" fill="#2AD468" font-family="'SF Mono', 'JetBrains Mono', 'Menlo', 'Monaco', 'DejaVu Sans Mono', monospace" font-size="12.5" font-weight="700" letter-spacing="0.6">ABLETON LIVE .ALS // APPLE LOGIC PRO .LOGICX</text>
+  <text x="234" y="92" font-family="Menlo, Monaco, Consolas, DejaVu Sans Mono, monospace" font-size="38" font-weight="700" fill="#16181B" letter-spacing="2">STLIPSEVEN // FIELD</text>
+  <rect x="234" y="108" width="648" height="3" fill="#FF5500" />
+  <text x="234" y="138" font-family="Menlo, Monaco, Consolas, DejaVu Sans Mono, monospace" font-size="16" font-weight="700" fill="#64686E" letter-spacing="2.2">ARCHIVE MANAGER</text>
+  <rect x="234" y="154" width="648" height="34" rx="5" fill="#0C0E12" stroke="#2D3138" stroke-width="1.5" />
+  <text x="252" y="176" font-family="Menlo, Monaco, Consolas, DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#2AD468" letter-spacing="1.0">.MKA // .TP7 // .WV // .WAV  ·  ROUGHCUT STEMS</text>
 </svg>

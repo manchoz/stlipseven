@@ -20,7 +20,17 @@ _VALID_DAWS: frozenset[str] = frozenset({"ableton", "logic", "both"})
 _VALID_PROFILES: frozenset[str] = frozenset({"default", "opxy"})
 _VALID_BACKUP_FORMATS: frozenset[str] = frozenset({"flac", "wv", "mka"})
 _VALID_THEMES: frozenset[str] = frozenset({"white", "black"})
-_VALID_SOURCE_MODES: frozenset[str] = frozenset({"local", "tp7", "backup"})
+_VALID_SOURCE_MODES: frozenset[str] = frozenset({"library", "tp7"})
+
+
+def _coerce_source_mode(value: Any, default: str = "library") -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in _VALID_SOURCE_MODES:
+            return cleaned
+        if cleaned in ("local", "backup"):
+            return "library"
+    return default
 
 
 def _default_backup_format() -> BackupFormat:
@@ -95,6 +105,8 @@ class StlipSevenConfig:
     """Validated user preferences shared across CLI and Field desktop UI."""
 
     # Shared CLI + UI settings
+    library_dir: str = field(default_factory=_home_str)
+    stems_output_dir: str = field(default_factory=_home_str)
     output_dir: str = field(default_factory=_home_str)
     backup_output_dir: str = field(default_factory=_home_str)
     daw: DawTarget = "both"
@@ -107,7 +119,7 @@ class StlipSevenConfig:
     restore_output_dir: str = ""
     theme: str = "white"
     compact: bool = False
-    source_mode: str = "local"
+    source_mode: str = "library"
     tp7_extended_view: bool = False
     align_grid: bool = True
     warp_clips: bool = False
@@ -118,6 +130,8 @@ class StlipSevenConfig:
 
     def __post_init__(self) -> None:
         home = _home_str()
+        self.library_dir = _coerce_dir_str(self.library_dir, default=home)
+        self.stems_output_dir = _coerce_dir_str(self.stems_output_dir, default=home)
         self.output_dir = _coerce_dir_str(self.output_dir, default=home)
         self.backup_output_dir = _coerce_dir_str(self.backup_output_dir, default=home)
         self.daw = cast(DawTarget, _coerce_choice(self.daw, _VALID_DAWS, "both"))
@@ -134,7 +148,7 @@ class StlipSevenConfig:
         )
         self.theme = _coerce_choice(self.theme, _VALID_THEMES, "white")
         self.compact = _coerce_bool(self.compact, False)
-        self.source_mode = _coerce_choice(self.source_mode, _VALID_SOURCE_MODES, "local")
+        self.source_mode = _coerce_source_mode(self.source_mode, "library")
         self.tp7_extended_view = _coerce_bool(self.tp7_extended_view, False)
         self.align_grid = _coerce_bool(self.align_grid, True)
         self.warp_clips = _coerce_bool(self.warp_clips, False)
@@ -145,6 +159,8 @@ class StlipSevenConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "library_dir": self.library_dir,
+            "stems_output_dir": self.stems_output_dir,
             "output_dir": self.output_dir,
             "backup_output_dir": self.backup_output_dir,
             "daw": self.daw,
@@ -171,6 +187,8 @@ class StlipSevenConfig:
             return cls()
         home = _home_str()
         return cls(
+            library_dir=_coerce_dir_str(data.get("library_dir"), default=home),
+            stems_output_dir=_coerce_dir_str(data.get("stems_output_dir"), default=home),
             output_dir=_coerce_dir_str(data.get("output_dir"), default=home),
             backup_output_dir=_coerce_dir_str(data.get("backup_output_dir"), default=home),
             daw=cast(DawTarget, _coerce_choice(data.get("daw"), _VALID_DAWS, "both")),
@@ -188,7 +206,7 @@ class StlipSevenConfig:
             ),
             theme=_coerce_choice(data.get("theme"), _VALID_THEMES, "white"),
             compact=_coerce_bool(data.get("compact"), False),
-            source_mode=_coerce_choice(data.get("source_mode"), _VALID_SOURCE_MODES, "local"),
+            source_mode=_coerce_source_mode(data.get("source_mode"), "library"),
             tp7_extended_view=_coerce_bool(data.get("tp7_extended_view"), False),
             align_grid=_coerce_bool(data.get("align_grid"), True),
             warp_clips=_coerce_bool(data.get("warp_clips"), False),

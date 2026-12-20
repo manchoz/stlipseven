@@ -15,8 +15,12 @@ from ..models import DawTarget
 
 ThemeMode = Literal["white", "black"]
 LayoutMode = Literal["console", "compact"]
-SourceMode = Literal["local", "tp7", "backup"]
+SourceMode = Literal["library", "tp7"]
 OperationType = Literal[
+    "scan_library",
+    "extract_stems",
+    "batch_repack",
+    "batch_extract",
     "inspect_wav",
     "reapply_analysis",
     "convert_wav",
@@ -364,9 +368,12 @@ class UIErrorEvent:
 class UIStateSnapshot:
     """Serializable snapshot of the StlipSeven UI configuration and latest results."""
 
-    source_mode: SourceMode = "local"
+    source_mode: SourceMode = "library"
     theme_mode: ThemeMode = "white"
     layout_mode: LayoutMode = "console"
+    library_dir: str = field(default_factory=lambda: str(Path.home()))
+    stems_output_dir: str = field(default_factory=lambda: str(Path.home()))
+    library_items: list[dict[str, Any]] = field(default_factory=list)
     wav_path: str | None = None
     threshold_db: float = -70.0
     profile: str = "default"
@@ -391,6 +398,9 @@ class UIStateSnapshot:
             "source_mode": self.source_mode,
             "theme_mode": self.theme_mode,
             "layout_mode": self.layout_mode,
+            "library_dir": str(self.library_dir),
+            "stems_output_dir": str(self.stems_output_dir),
+            "library_items": [dict(item) for item in self.library_items],
             "wav_path": str(self.wav_path) if self.wav_path is not None else None,
             "threshold_db": float(self.threshold_db),
             "profile": self.profile,
@@ -417,9 +427,12 @@ class UIStateSnapshot:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> UIStateSnapshot:
         mapping = _require_mapping(data, "UIStateSnapshot")
+        raw_source_mode = mapping.get("source_mode", "library")
+        if isinstance(raw_source_mode, str) and raw_source_mode.strip().lower() in ("local", "backup"):
+            raw_source_mode = "library"
         source_mode = cast(
             SourceMode,
-            _require_choice(mapping.get("source_mode", "local"), SOURCE_MODES, "source_mode"),
+            _require_choice(raw_source_mode, SOURCE_MODES, "source_mode"),
         )
         theme_mode = cast(
             ThemeMode,
@@ -443,16 +456,35 @@ class UIStateSnapshot:
                 if coerced is not None:
                     tp7_files.append(coerced)
 
+        raw_lib_items = mapping.get("library_items")
+        library_items: list[dict[str, Any]] = []
+        if raw_lib_items is not None:
+            if isinstance(raw_lib_items, (str, bytes, Mapping)) or not isinstance(raw_lib_items, Sequence):
+                raise ValueError("library_items must be a sequence of mappings.")
+            for idx, item in enumerate(raw_lib_items):
+                coerced = _coerce_optional_dict(item, f"library_items[{idx}]")
+                if coerced is not None:
+                    library_items.append(coerced)
+
         raw_out_dir = mapping.get("output_dir", None)
         if isinstance(raw_out_dir, Path):
             output_dir = str(raw_out_dir)
         else:
             output_dir = _coerce_str(raw_out_dir, "output_dir") or str(Path.home())
 
+        raw_lib_dir = mapping.get("library_dir", None)
+        library_dir = str(raw_lib_dir) if isinstance(raw_lib_dir, Path) else (_coerce_str(raw_lib_dir, "library_dir") or str(Path.home()))
+
+        raw_stems_dir = mapping.get("stems_output_dir", None)
+        stems_output_dir = str(raw_stems_dir) if isinstance(raw_stems_dir, Path) else (_coerce_str(raw_stems_dir, "stems_output_dir") or str(Path.home()))
+
         return cls(
             source_mode=source_mode,
             theme_mode=theme_mode,
             layout_mode=layout_mode,
+            library_dir=library_dir,
+            stems_output_dir=stems_output_dir,
+            library_items=library_items,
             wav_path=_coerce_optional_str(mapping.get("wav_path"), "wav_path"),
             threshold_db=_coerce_finite_float(mapping.get("threshold_db", -70.0), "threshold_db"),
             profile=_coerce_str(mapping.get("profile", "default"), "profile") or "default",
