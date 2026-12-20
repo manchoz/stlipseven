@@ -93,6 +93,9 @@ def build_ui_parser() -> argparse.ArgumentParser:
 
 def launch_from_namespace(args: argparse.Namespace) -> int:
     """Lazily import the PyQt6 UI application and launch it with parsed CLI arguments."""
+    if getattr(args, "wav_file", None) == "ui" and not Path("ui").exists():
+        args.wav_file = None
+
     if args.threshold_db is not None and not math.isfinite(args.threshold_db):
         print(
             f"Error: --threshold-db must be finite (got {args.threshold_db}).",
@@ -137,8 +140,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         parser = build_ui_parser()
         args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
-        if args.wav_file == "ui" and not Path(args.wav_file).exists():
-            args.wav_file = None
         return launch_from_namespace(args)
     except KeyboardInterrupt:
         return 130

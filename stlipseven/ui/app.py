@@ -1328,45 +1328,29 @@ class StlipSevenFieldWindow(QMainWindow):
         self.profile_btn.setText(label)
         self.profile_btn.setChecked(self._profile == "opxy")
 
+    def _sync_format_button(self, btn: FieldButton | None, prefix: str, fmt: str) -> None:
+        if btn is None:
+            return
+        tag, variant, green_fill = {
+            "wv": ("WV", "orange", False),
+            "mka": ("MKA", "blue", False),
+            "wav": ("WAV", "default", False),
+        }.get(fmt, ("TP7", "default", True))
+        btn.setText(f"{prefix}: {tag}")
+        btn.set_active_accent(None)
+        btn.set_variant(variant)
+        if green_fill:
+            g = self._palette.green
+            btn.setStyleSheet(
+                f"background-color: {g}; color: #FFFFFF; border: 1px solid {g}; "
+                "border-radius: 2px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.4px;"
+            )
+
     def _sync_repack_format_buttons(self) -> None:
-        if self._repack_format == "wv":
-            batch_lbl, variant, green_fill = "REPACK TO: WV", "orange", False
-        elif self._repack_format == "mka":
-            batch_lbl, variant, green_fill = "REPACK TO: MKA", "blue", False
-        elif self._repack_format == "wav":
-            batch_lbl, variant, green_fill = "REPACK TO: WAV", "default", False
-        else:
-            batch_lbl, variant, green_fill = "REPACK TO: TP7", "default", True
-        btn = getattr(self, "batch_repack_fmt_btn", None)
-        if btn is not None:
-            btn.setText(batch_lbl)
-            btn.set_active_accent(None)
-            btn.set_variant(variant)
-            if green_fill:
-                g = self._palette.green
-                btn.setStyleSheet(
-                    f"background-color: {g}; color: #FFFFFF; border: 1px solid {g}; "
-                    "border-radius: 2px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.4px;"
-                )
+        self._sync_format_button(getattr(self, "batch_repack_fmt_btn", None), "REPACK TO", self._repack_format)
 
     def _sync_backup_format_button(self) -> None:
-        if self._backup_format == "wv":
-            lbl, variant, green_fill = "PACK: WV", "orange", False
-        elif self._backup_format == "mka":
-            lbl, variant, green_fill = "PACK: MKA", "blue", False
-        else:
-            lbl, variant, green_fill = "PACK: TP7", "default", True
-        btn = getattr(self, "tp7_backup_fmt_btn", None)
-        if btn is not None:
-            btn.setText(lbl)
-            btn.set_active_accent(None)
-            btn.set_variant(variant)
-            if green_fill:
-                g = self._palette.green
-                btn.setStyleSheet(
-                    f"background-color: {g}; color: #FFFFFF; border: 1px solid {g}; "
-                    "border-radius: 2px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.4px;"
-                )
+        self._sync_format_button(getattr(self, "tp7_backup_fmt_btn", None), "PACK", self._backup_format)
 
     def _cycle_backup_format(self) -> None:
         cycle = ["mka", "flac", "wv"] if is_mka_supported() else ["flac", "wv"]
@@ -1694,6 +1678,7 @@ class StlipSevenFieldWindow(QMainWindow):
             elif op == "inspect_wav":
                 self._current_wav_path = None
                 self._analysis_data = None
+                self._reveal_target = None
                 if hasattr(self, "wav_path_edit"):
                     self.wav_path_edit.clear()
                     self.wav_path_edit.setToolTip("")
@@ -2801,6 +2786,9 @@ class StlipSevenFieldWindow(QMainWindow):
         self._on_tp7_selection_changed()
 
     def _apply_tp7_inspect(self, data: dict[str, Any]) -> None:
+        self._current_wav_path = None
+        self._analysis_data = None
+        self._reveal_target = None
         f_info = data.get("file") or {}
         h_info = data.get("header") or {}
         peak_info = data.get("peak") or {}
@@ -2830,6 +2818,15 @@ class StlipSevenFieldWindow(QMainWindow):
             self.wav_path_edit.setText(header_name)
             self.wav_path_edit.setToolTip(str(f_info.get("display_path") or header_name))
             self.wav_path_edit.setCursorPosition(0)
+        if hasattr(self, "bpm_edit"):
+            self.bpm_edit.setPlaceholderText(f"AUTO ({float(bpm):.1f})" if bpm else "AUTO")
+        if hasattr(self, "key_edit"):
+            self.key_edit.setPlaceholderText("AUTO")
+        if hasattr(self, "project_name_edit"):
+            self.project_name_edit.setPlaceholderText(f"AUTO ({Path(header_name).stem})")
+        if hasattr(self, "extract_btn"):
+            self.extract_btn.setEnabled(False)
+        self._update_post_export_buttons()
 
         if pairs:
             for idx, strip in enumerate(self.meter_strips):

@@ -3359,16 +3359,22 @@ File ID: 105
 
             # Failed inspect_wav clears stale filename & disables EXTRACT STEMS
             win._current_wav_path = Path("ui")
+            win._reveal_target = (drop_wv, True)
             win.wav_path_edit.setText("ui")
             win.extract_btn.setEnabled(True)
             win._on_worker_event(
                 {"event": "error", "operation": "inspect_wav", "code": "NOT_FOUND", "message": "File not found: ui"}
             )
             self.assertIsNone(win._current_wav_path)
+            self.assertIsNone(win._reveal_target)
             self.assertEqual(win.wav_path_edit.text(), "")
             self.assertFalse(win.extract_btn.isEnabled())
 
-            # Remote TP-7 inspect populates analyzer filename field without setting local _current_wav_path
+            # Remote TP-7 inspect clears prior local file state and keeps local export/reveal disabled
+            win._current_wav_path = drop_wv
+            win._analysis_data = {"source_path": str(drop_wv)}
+            win._reveal_target = (drop_wv, True)
+            win.extract_btn.setEnabled(True)
             win._apply_tp7_inspect(
                 {
                     "file": {"filename": "remote_take.wav", "display_path": "recordings/remote_take.wav"},
@@ -3376,9 +3382,15 @@ File ID: 105
                     "peak": {"pairs": [{"pair_index": 1, "peak_db": -6.0, "has_audio": True}]},
                 }
             )
+            win._set_busy(False)
+            win._reapply_in_memory()
             self.assertEqual(win.wav_path_edit.text(), "remote_take.wav")
             self.assertEqual(win.wav_path_edit.toolTip(), "recordings/remote_take.wav")
             self.assertIsNone(win._current_wav_path)
+            self.assertIsNone(win._analysis_data)
+            self.assertIsNone(win._reveal_target)
+            self.assertFalse(win.extract_btn.isEnabled())
+            self.assertFalse(win.reveal_finder_btn.isEnabled())
 
             # Switching Console -> Compact must restore _mixer_deck horizontal Expanding policy
             from PyQt6.QtWidgets import QSizePolicy
@@ -3392,14 +3404,19 @@ File ID: 105
             self.assertEqual(win.meter_strips[0].meter_canvas.maximumWidth(), 16777215)
             self.assertEqual(win.meter_strips[0].name_edit.maximumWidth(), 16777215)
 
-            # `stlipseven-ui ui` ignores a redundant literal "ui" arg when no such file exists
+            # `stlipseven-ui ui` and `stlipseven ui ui` ignore a redundant literal "ui" arg when no such file exists
+            import stlipseven.cli as cli_mod
             import stlipseven.ui as ui_pkg
 
-            captured_ns: list[object] = []
-            with mock.patch.object(ui_pkg, "launch_from_namespace", side_effect=lambda ns: (captured_ns.append(ns), 0)[1]):
+            captured_wav_paths: list[object] = []
+            with mock.patch.object(
+                app_mod,
+                "run_ui_app",
+                side_effect=lambda **kw: (captured_wav_paths.append(kw.get("wav_path")), 0)[1],
+            ):
                 self.assertEqual(ui_pkg.main(["ui"]), 0)
-            self.assertEqual(len(captured_ns), 1)
-            self.assertIsNone(captured_ns[0].wav_file)  # type: ignore[attr-defined]
+                self.assertEqual(cli_mod.main(["ui", "ui"]), 0)
+            self.assertEqual(captured_wav_paths, [None, None])
 
             # #3: batch_repack completion while busy queues scan_library (and preserves failure OLED override)
             win._source_mode = "library"
