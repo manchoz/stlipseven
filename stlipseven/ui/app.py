@@ -3221,7 +3221,9 @@ class _MacOSAppEventFilter(QObject):
         if event is None:
             return False
         etype = event.type()
-        if etype == QEvent.Type.FileOpen and isinstance(event, QFileOpenEvent):
+        if etype == QEvent.Type.Quit:
+            self._window._quitting = True
+        elif etype == QEvent.Type.FileOpen and isinstance(event, QFileOpenEvent):
             local_file = event.file() or event.url().toLocalFile()
             if local_file:
                 self._window._bring_to_front()

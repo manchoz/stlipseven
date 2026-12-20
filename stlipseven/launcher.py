@@ -26,11 +26,24 @@ def should_dispatch_cli(argv0: str) -> bool:
 
 
 def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
-    """Dispatch to either ``stlipseven.cli`` or ``stlipseven.ui`` based on env or ``argv[0]``."""
+    """Dispatch to CoreMIDI helper, ``stlipseven.cli``, or ``stlipseven.ui``."""
     raw_argv0 = prog if prog is not None else (sys.argv[0] if sys.argv else "")
     raw_args = list(sys.argv[1:] if argv is None else argv)
     clean_args = _strip_psn_args(raw_args)
     env_cli_mode = os.environ.pop("STLIPSEVEN_CLI_MODE", None) == "1"
+
+    if (
+        os.environ.get("_STLIPSEVEN_COREMIDI_SUBPROC") == "1"
+        and len(clean_args) >= 2
+        and clean_args[0] == "-c"
+    ):
+        prev_argv = sys.argv[:]
+        try:
+            sys.argv = ["-c", *clean_args[2:]]
+            exec(clean_args[1], {"__name__": "__main__"})
+        finally:
+            sys.argv = prev_argv
+        return 0
 
     if env_cli_mode or should_dispatch_cli(raw_argv0):
         from stlipseven.cli import main as cli_main

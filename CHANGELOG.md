@@ -7,13 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Added
+- Standalone macOS `StlipSeven.app` bundle and compressed `.dmg` build pipeline (`packaging/build_macos.py`, `packaging/stlipseven.spec`, `packaging/entitlements.plist`) bundling Python, `PyQt6`, `libmtp.dylib`, `mkvmerge`/`mkvextract`, `wavpack`/`wvunpack`, and `flac`, with unified launcher (`stlipseven/launcher.py`), frozen runtime discovery (`stlipseven/runtime.py`), update checker (`stlipseven/updates.py`), Homebrew Cask (`Casks/stlipseven.rb`), and GitHub Actions release workflow (`.github/workflows/release.yml`).
+- `.tp7` UTI export (`UTExportedTypeDeclarations`) and CLI symlink installer (`install_cli_symlink()`).
 - Lossless multitrack archiving & bit-exact restoration (`stlipseven backup`, `stlipseven tp7 backup`, `stlipseven restore`) supporting `.tp7/` per-pair FLAC bundles (`afconvert` / `flac` / `.wav.xz` fallback) and single-file `.wv` WavPack (`-h -x1`) archives, plus direct `inspect` and `convert` from `.tp7/` and `.wv` archives.
-- Optional `PyQt6` Field desktop application (`stlipseven ui` / `stlipseven-ui`, `stlipseven[ui]`) with Field White & Field Black themes, Console & Compact layouts, `CONVERT` / `TP-7 USB` / `BACKUP` views, stereo Peak/RMS meters, motorized TP-7 reels, Standard & `EXT` recording tables, and bundled SIL OFL 1.1 `Source Code Pro` + macOS `SF Mono` fonts.
-- macOS `StlipSeven.app` bundle generator & installer (`stlipseven install-app`) with compiled Mach-O launcher (`dlopen` + `Py_BytesMain`), `.wav`/`.tp7`/`.wv` Dock drop support, and native macOS menu bar.
+- Optional `PyQt6` Field desktop application (`stlipseven ui` / `stlipseven-ui`, `stlipseven[ui]`) with Field White & Field Black themes, Console & Compact layouts, unified `LIBRARY` / `TP-7 USB` views, stereo Peak/RMS meters, motorized TP-7 reels, Standard & `EXT` recording tables, and bundled SIL OFL 1.1 `Source Code Pro` + macOS `SF Mono` fonts.
+- macOS `StlipSeven.app` bundle generator & installer (`stlipseven install-app`) with compiled Mach-O launcher (`dlopen` + `Py_BytesMain`), `.wav`/`.tp7`/`.wv`/`.mka` Dock drop support, and native macOS menu bar.
 - Persistent stdlib JSON configuration (`stlipseven/config.py`, `stlipseven config show|path|reset`, `--no-config`, `STLIPSEVEN_CONFIG`) shared by CLI and Field UI, with `Path.home()` default output and browse directories.
 
 ### Fixed
+- Frozen CoreMIDI subprocess dispatch (`_STLIPSEVEN_COREMIDI_SUBPROC=1 -c ...`) in `stlipseven/launcher.py`.
+- macOS Dock Quit / `Cmd+Tab`+`Q` / Logout termination handling (`QEvent.Type.Quit` in `_MacOSAppEventFilter`).
+- Safe, idempotent `install_cli_symlink()` and resolved `cli_executable_path()` preventing circular self-symlinks and real-file overwrites.
+- Dylib isolation and deduplication (`libbrew_*.dylib` prefixing, realpath dedupe, `LC_RPATH` stripping, and zero-leak checks) in `packaging/build_macos.py`, eliminating PyQt6 `QtCore` / OpenSSL / `libusb` collisions and duplicate ICU libraries.
+- Post-staple `.dmg.sha256` computation and CI tag-to-`__version__` verification in `.github/workflows/release.yml`.
 - Safe `Ctrl-C` MTP transfer cancellation via 1 MiB `LIBMTP_GetPartialObject` chunking (avoiding `libmtp` `ptp_usb_event` `0x8` segfault on non-zero `LIBMTP_progressfunc_t` return).
 - Fallback Ableton `.als` `<ScaleInformation>` parity and Logic `ProjectData` CI guards when DAW templates are not installed locally.
 

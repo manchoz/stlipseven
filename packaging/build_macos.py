@@ -33,7 +33,6 @@ NATIVE_DYLIB_CANDIDATES = (
     "/usr/local/lib/libmtp.dylib",
     "/opt/local/lib/libmtp.dylib",
 )
-SYSTEM_LIB_PREFIXES = ("/usr/lib/", "/System/Library/", "@rpath/", "@loader_path/", "@executable_path/")
 EXTERNAL_LIB_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/opt/local/")
 
 
@@ -95,11 +94,43 @@ def _parse_otool_deps(macho_path: Path) -> list[str]:
         dep = stripped.split(" (compatibility version", 1)[0].strip()
         if not dep:
             continue
-        # First entry on a dylib is its own LC_ID_DYLIB; skip it.
-        if idx == 0 and macho_path.suffix == ".dylib":
+        # First entry on a dylib (including extensionless framework binaries) is its own LC_ID_DYLIB; skip it.
+        if idx == 0 and (macho_path.suffix == ".dylib" or Path(dep).name == macho_path.name):
             continue
         deps.append(dep)
     return deps
+
+
+def _parse_otool_rpaths(macho_path: Path) -> list[str]:
+    """Return `LC_RPATH` paths reported by `otool -l` in order (deduplicated)."""
+    proc = subprocess.run(
+        ["otool", "-l", str(macho_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    rpaths: list[str] = []
+    seen: set[str] = set()
+    expect_path = False
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if stripped == "cmd LC_RPATH":
+            expect_path = True
+        elif expect_path and stripped.startswith("path "):
+            rpath = stripped[len("path ") :].split(" (offset ", 1)[0].strip()
+            if rpath and rpath not in seen:
+                seen.add(rpath)
+                rpaths.append(rpath)
+            expect_path = False
+    return rpaths
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _resolve_rpath_dep(dep: str, source_macho: Path) -> Path | None:
@@ -152,9 +183,13 @@ def bundle_and_relocate_native_tools(app_path: Path) -> None:
     cli_shim.chmod(0o755)
     print(f"Created CLI shim: {cli_shim}")
 
-    # Track copied Mach-O files: dest_path -> original_source_path
+    # Snapshot pre-existing PyInstaller/PyQt6 entries so we never mutate them in place.
+    preexisting_fw: dict[str, Path] = {p.name: p for p in fw_dir.iterdir()}
+
+    # Track copied Mach-O files and canonical flat names inside Contents/Frameworks.
     copied_bins: list[tuple[Path, Path]] = []
-    copied_dylibs: dict[str, tuple[Path, Path]] = {}  # basename -> (dest, orig_src)
+    copied_dylibs: dict[str, tuple[Path, Path]] = {}  # canonical_name -> (dest, orig_src)
+    canonical_by_src: dict[Path, str] = {}  # resolved_src -> canonical_name
 
     # 2. Copy CLI binaries
     for tool_name in NATIVE_BINARIES:
@@ -172,6 +207,7 @@ def bundle_and_relocate_native_tools(app_path: Path) -> None:
     shutil.copy2(libmtp_src, libmtp_dest)
     _make_writable(libmtp_dest)
     copied_dylibs[libmtp_dest.name] = (libmtp_dest, libmtp_src)
+    canonical_by_src[libmtp_src] = libmtp_dest.name
     canonical_libmtp = fw_dir / "libmtp.dylib"
     if canonical_libmtp.name != libmtp_dest.name:
         if canonical_libmtp.is_symlink() or canonical_libmtp.exists():
@@ -179,7 +215,7 @@ def bundle_and_relocate_native_tools(app_path: Path) -> None:
         canonical_libmtp.symlink_to(libmtp_dest.name)
     print(f"Bundled dylib: {libmtp_dest.name} ({libmtp_src})")
 
-    # 4. Recursively discover and copy non-system dylib dependencies
+    # 4. Recursively discover and copy unique non-system dylib dependencies
     queue: list[tuple[Path, Path]] = list(copied_bins) + list(copied_dylibs.values())
     rewrites: list[tuple[Path, str, str]] = []  # (target_macho, old_dep, new_dep)
 
@@ -200,19 +236,37 @@ def bundle_and_relocate_native_tools(app_path: Path) -> None:
 
             if resolved_src is None:
                 continue
-            # Preserve the symlink name expected by the loader if it's in EXTERNAL_LIB_PREFIXES
-            target_name = Path(dep).name if dep.startswith(EXTERNAL_LIB_PREFIXES) else resolved_src.name
-            new_ref = f"{rel_prefix}/{target_name}"
-            rewrites.append((dest_macho, dep, new_ref))
 
-            if target_name not in copied_dylibs:
-                lib_dest = fw_dir / target_name
-                if not lib_dest.exists():
-                    shutil.copy2(resolved_src, lib_dest)
-                    _make_writable(lib_dest)
-                copied_dylibs[target_name] = (lib_dest, resolved_src)
+            canonical_name = canonical_by_src.get(resolved_src)
+            if canonical_name is None:
+                base_name = (
+                    resolved_src.name
+                    if resolved_src.suffix == ".dylib"
+                    else f"libbrew_{resolved_src.name}.dylib"
+                )
+                preexisting = preexisting_fw.get(base_name)
+                if preexisting is not None:
+                    if (
+                        preexisting.is_file()
+                        and not preexisting.is_symlink()
+                        and _sha256_file(preexisting) == _sha256_file(resolved_src)
+                    ):
+                        canonical_by_src[resolved_src] = base_name
+                        rewrites.append((dest_macho, dep, f"{rel_prefix}/{base_name}"))
+                        continue
+                    canonical_name = f"libbrew_{base_name}"
+                else:
+                    canonical_name = base_name
+
+                lib_dest = fw_dir / canonical_name
+                shutil.copy2(resolved_src, lib_dest)
+                _make_writable(lib_dest)
+                canonical_by_src[resolved_src] = canonical_name
+                copied_dylibs[canonical_name] = (lib_dest, resolved_src)
                 queue.append((lib_dest, resolved_src))
-                print(f"  + dep dylib: {target_name}")
+                print(f"  + dep dylib: {canonical_name}")
+
+            rewrites.append((dest_macho, dep, f"{rel_prefix}/{canonical_name}"))
 
     # 5. Rewrite LC_ID_DYLIB on copied dylibs
     for lib_name, (lib_dest, _orig_src) in copied_dylibs.items():
@@ -227,18 +281,27 @@ def bundle_and_relocate_native_tools(app_path: Path) -> None:
         seen_rewrites.add(key)
         _run(["install_name_tool", "-change", old_dep, new_dep, str(target_macho)])
 
-    # 7. Verify zero Homebrew / /usr/local / /opt/local references remain
-    leaks: list[str] = []
+    # 7. Strip external LC_RPATH entries from copied binaries and dylibs
     check_targets = [p for p, _ in copied_bins] + [p for p, _ in copied_dylibs.values()]
+    for target in check_targets:
+        for rpath in _parse_otool_rpaths(target):
+            if rpath.startswith(EXTERNAL_LIB_PREFIXES):
+                _run(["install_name_tool", "-delete_rpath", rpath, str(target)])
+
+    # 8. Verify zero Homebrew / /usr/local / /opt/local references remain in deps or LC_RPATH
+    leaks: list[str] = []
     for target in check_targets:
         for dep in _parse_otool_deps(target):
             if dep.startswith(EXTERNAL_LIB_PREFIXES):
                 leaks.append(f"{target.name} -> {dep}")
+        for rpath in _parse_otool_rpaths(target):
+            if rpath.startswith(EXTERNAL_LIB_PREFIXES):
+                leaks.append(f"{target.name} LC_RPATH -> {rpath}")
     if leaks:
         raise RuntimeError(
-            "Unrelocated external dylib references remain:\n  " + "\n  ".join(leaks)
+            "Unrelocated external dylib or LC_RPATH references remain:\n  " + "\n  ".join(leaks)
         )
-    print(f"Relocation verified: 0 external dylib leaks across {len(check_targets)} Mach-O files.")
+    print(f"Relocation verified: 0 external dylib/LC_RPATH leaks across {len(check_targets)} Mach-O files.")
 
 
 def write_third_party_licenses(app_path: Path) -> None:
@@ -396,6 +459,22 @@ def run_smoke_tests(app_path: Path) -> None:
         if not wv_restored.is_file() or wv_restored.stat().st_size != wav.stat().st_size:
             raise RuntimeError("Smoke test failed: .wv restore did not match original WAV size")
 
+    # Verify frozen CoreMIDI subprocess dispatch (`_STLIPSEVEN_COREMIDI_SUBPROC=1 -c ...`)
+    midi_env = dict(clean_env)
+    midi_env["_STLIPSEVEN_COREMIDI_SUBPROC"] = "1"
+    midi_proc = _run(
+        [
+            str(gui_bin),
+            "-c",
+            'import json, stlipseven.midi as m; print(json.dumps({"ok": isinstance(m._has_tp7_midi_endpoint_in_process(), bool)}))',
+            "/tmp",
+        ],
+        env=midi_env,
+        capture=True,
+    )
+    if '"ok": true' not in midi_proc.stdout:
+        raise RuntimeError(f"Frozen CoreMIDI subprocess check failed: {midi_proc.stdout!r}")
+
     # Verify headless GUI launches cleanly under offscreen Qt platform plugin
     gui_env = dict(clean_env)
     gui_env["QT_QPA_PLATFORM"] = "offscreen"
@@ -414,6 +493,15 @@ def run_smoke_tests(app_path: Path) -> None:
             proc.wait(timeout=2.0)
 
     print("All frozen smoke tests passed!")
+
+
+def write_dmg_sha256(dmg_path: Path) -> Path:
+    """Compute and write `<dmg_path>.sha256` after optional notarization/stapling."""
+    sha256 = _sha256_file(dmg_path)
+    sha_file = dmg_path.with_suffix(dmg_path.suffix + ".sha256")
+    sha_file.write_text(f"{sha256}  {dmg_path.name}\n", encoding="utf-8")
+    print(f"SHA-256: {sha256}")
+    return sha_file
 
 
 def create_dmg(app_path: Path, dmg_path: Path) -> Path:
@@ -447,11 +535,7 @@ def create_dmg(app_path: Path, dmg_path: Path) -> Path:
             ]
         )
 
-    sha256 = hashlib.sha256(dmg_path.read_bytes()).hexdigest()
-    sha_file = dmg_path.with_suffix(dmg_path.suffix + ".sha256")
-    sha_file.write_text(f"{sha256}  {dmg_path.name}\n", encoding="utf-8")
     print(f"Created DMG: {dmg_path} ({dmg_path.stat().st_size / (1024 * 1024):.1f} MB)")
-    print(f"SHA-256: {sha256}")
     return dmg_path
 
 
@@ -515,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
         dmg_path = dist_dir / f"StlipSeven-{__version__}-macos-{arch}.dmg"
         create_dmg(app_path, dmg_path)
         maybe_notarize_dmg(dmg_path)
+        write_dmg_sha256(dmg_path)
 
     print("=== Done ===")
     return 0

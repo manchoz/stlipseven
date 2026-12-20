@@ -112,7 +112,7 @@ def cli_executable_path() -> Path | None:
                 return cand
         return None
     found = shutil.which("stlipseven")
-    return Path(found) if found else None
+    return Path(found).resolve() if found else None
 
 
 # ---------------------------------------------------------------------------

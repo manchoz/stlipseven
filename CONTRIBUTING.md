@@ -158,7 +158,8 @@ PYINSTALLER_CONFIG_DIR=/tmp/pyinstaller_cache uv run --no-sync python3 packaging
 
 Verify zero external dylib leaks and signature integrity:
 ```zsh
-otool -L dist/StlipSeven.app/Contents/Resources/bin/* dist/StlipSeven.app/Contents/Frameworks/libmtp*.dylib
+otool -L dist/StlipSeven.app/Contents/Resources/bin/* dist/StlipSeven.app/Contents/Frameworks/lib*.dylib | rg "/opt/homebrew|/usr/local|/opt/local" || echo "0 otool -L leaks"
+otool -l dist/StlipSeven.app/Contents/Resources/bin/* dist/StlipSeven.app/Contents/Frameworks/lib*.dylib | rg -A2 "LC_RPATH" | rg "/opt/homebrew|/usr/local|/opt/local" || echo "0 LC_RPATH leaks"
 codesign --verify --deep --strict dist/StlipSeven.app
 ```
 
@@ -170,7 +171,7 @@ codesign --verify --deep --strict dist/StlipSeven.app
    uv run --no-sync ruff check .
    uv run --no-sync python3 -m unittest discover -s tests -v
    ```
-3. Tag and push to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) (builds `arm64` and `x86_64` DMGs and uploads them + `.sha256` files to GitHub Releases):
+3. Tag and push to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) (verifies the tag matches `v<stlipseven.__version__>`, builds `arm64` and `x86_64` DMGs, computes post-staple `.sha256` files, and uploads them to GitHub Releases):
    ```zsh
    git tag -a "v$(python3 -c 'import stlipseven; print(stlipseven.__version__)')" -m "Release v..."
    git push origin main --tags

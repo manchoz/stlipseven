@@ -2,7 +2,7 @@
 # Copyright (C) 2026 StlipSeven Contributors
 """StlipSeven: Field-recorder multitrack archive manager and roughcut stem extractor."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from .backup import (
     collect_repack_sources,

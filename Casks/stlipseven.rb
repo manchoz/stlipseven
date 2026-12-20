@@ -1,7 +1,7 @@
 cask "stlipseven" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.2.1"
+  version "0.3.0"
   sha256 arm:   "REPLACE_WITH_ARM64_SHA256",
          intel: "REPLACE_WITH_X86_64_SHA256"
 

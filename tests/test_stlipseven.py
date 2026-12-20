@@ -3318,6 +3318,27 @@ File ID: 105
                 mock_front.assert_called_once()
                 mock_load_wav.assert_called_once_with(str(drop_wav))
 
+            # macOS stay-alive close vs QEvent.Type.Quit handling
+            from PyQt6.QtCore import QCoreApplication
+
+            app.installEventFilter(ev_filter)
+            try:
+                win._stay_alive_on_close = True
+                win._quitting = False
+                win.show()
+                win.close()
+                self.assertFalse(win._quitting)
+                self.assertFalse(win.isVisible())
+
+                win.show()
+                QCoreApplication.sendEvent(app, QEvent(QEvent.Type.Quit))
+                win.close()
+                self.assertTrue(win._quitting)
+            finally:
+                app.removeEventFilter(ev_filter)
+                win._stay_alive_on_close = False
+                win._quitting = False
+
             drop_wv = self.tmp_dir / "rec.wv"
             drop_wv.write_bytes(b"wvpk")
             self.assertEqual(
@@ -4485,7 +4506,6 @@ File ID: 105
             TP7_BUNDLE_UTI,
             build_info_plist_dict,
             install_cli_symlink,
-            uninstall_cli_symlink,
         )
 
         # 1. Info.plist includes UTExportedTypeDeclarations for .tp7 bundles
@@ -4549,8 +4569,20 @@ File ID: 105
             self.assertEqual(launcher.main(["--version"], prog="/Applications/StlipSeven.app/Contents/MacOS/StlipSeven"), 5)
             mock_cli_env.assert_called_once_with(["--version"])
             self.assertNotIn("STLIPSEVEN_CLI_MODE", __import__("os").environ)
+        with (
+            mock.patch.dict("os.environ", {"_STLIPSEVEN_COREMIDI_SUBPROC": "1"}, clear=False),
+            mock.patch("stlipseven.cli.main") as mock_cli_sub,
+            mock.patch("stlipseven.ui.main") as mock_ui_sub,
+        ):
+            rc = launcher.main(
+                ["-c", "import sys; assert sys.argv == ['-c', '/tmp/pkg']", "/tmp/pkg"],
+                prog="/Applications/StlipSeven.app/Contents/MacOS/StlipSeven",
+            )
+            self.assertEqual(rc, 0)
+            mock_cli_sub.assert_not_called()
+            mock_ui_sub.assert_not_called()
 
-        # 4. CLI symlink install / uninstall
+        # 4. CLI symlink install is idempotent on self-PATH and preserves regular files
         fake_cli_src = self.tmp_dir / "fake_stlipseven"
         fake_cli_src.write_bytes(b"#!/bin/sh\n")
         fake_cli_src.chmod(0o755)
@@ -4560,9 +4592,31 @@ File ID: 105
         self.assertTrue(link_path.is_symlink())
         self.assertEqual(link_path.resolve(), fake_cli_src.resolve())
         self.assertFalse(in_path)
-        self.assertTrue(uninstall_cli_symlink(bin_dir, cli_path=fake_cli_src))
-        self.assertFalse(link_path.exists())
-        self.assertFalse(uninstall_cli_symlink(bin_dir, cli_path=fake_cli_src))
+
+        with (
+            mock.patch.dict("os.environ", {"PATH": str(bin_dir)}, clear=False),
+            mock.patch.object(sys, "frozen", False, create=True),
+        ):
+            link_path_2, in_path_2 = install_cli_symlink(bin_dir)
+            self.assertEqual(link_path_2, link_path)
+            self.assertTrue(link_path_2.is_symlink())
+            self.assertEqual(link_path_2.resolve(), fake_cli_src.resolve())
+            self.assertTrue(in_path_2)
+
+        real_bin_dir = self.tmp_dir / "real_bin"
+        real_bin_dir.mkdir()
+        real_cli = real_bin_dir / "stlipseven"
+        real_cli.write_bytes(b"#!/bin/sh\necho keep\n")
+        real_cli.chmod(0o755)
+        with (
+            mock.patch.dict("os.environ", {"PATH": str(real_bin_dir)}, clear=False),
+            mock.patch.object(sys, "frozen", False, create=True),
+        ):
+            preserved, preserved_on_path = install_cli_symlink(real_bin_dir)
+            self.assertEqual(preserved, real_cli.resolve())
+            self.assertFalse(preserved.is_symlink())
+            self.assertEqual(preserved.read_bytes(), b"#!/bin/sh\necho keep\n")
+            self.assertTrue(preserved_on_path)
 
         # 5. updates.py semver parsing & GitHub release payload
         self.assertEqual(updates.parse_version_tuple("v1.2.3"), (1, 2, 3))

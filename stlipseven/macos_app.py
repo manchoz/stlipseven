@@ -345,7 +345,8 @@ def install_cli_symlink(
     """
     from .runtime import cli_executable_path
 
-    source = Path(cli_path).expanduser().resolve() if cli_path else cli_executable_path()
+    raw_source = Path(cli_path).expanduser() if cli_path else cli_executable_path()
+    source = raw_source.resolve() if raw_source is not None else None
     if source is None or not source.exists():
         raise FileNotFoundError("Could not locate the `stlipseven` CLI executable to link.")
 
@@ -360,6 +361,12 @@ def install_cli_symlink(
         try:
             directory.mkdir(parents=True, exist_ok=True)
             link_path = directory / "stlipseven"
+            try:
+                already_matches = link_path.exists() and link_path.resolve() == source
+            except OSError:
+                already_matches = False
+            if already_matches:
+                return (link_path, _dir_is_in_path(directory))
             if link_path.is_symlink() or link_path.exists():
                 if link_path.is_dir() and not link_path.is_symlink():
                     raise IsADirectoryError(f"Refusing to overwrite directory: {link_path}")
@@ -373,32 +380,3 @@ def install_cli_symlink(
             continue
 
     raise OSError(f"Could not install `stlipseven` symlink: {last_error}")
-
-
-def uninstall_cli_symlink(
-    target_dir: str | Path | None = None,
-    *,
-    cli_path: str | Path | None = None,
-) -> bool:
-    """Remove a ``stlipseven`` symlink if it points to the current CLI executable."""
-    from .runtime import cli_executable_path
-
-    source = Path(cli_path).expanduser().resolve() if cli_path else cli_executable_path()
-    dirs = (
-        [Path(target_dir).expanduser().resolve()]
-        if target_dir is not None
-        else [Path("/usr/local/bin"), Path.home() / ".local" / "bin"]
-    )
-    removed = False
-    for directory in dirs:
-        link_path = directory / "stlipseven"
-        if not link_path.is_symlink():
-            continue
-        try:
-            points_to = link_path.resolve()
-        except OSError:
-            points_to = None
-        if source is None or points_to == source:
-            link_path.unlink()
-            removed = True
-    return removed

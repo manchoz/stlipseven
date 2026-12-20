@@ -36,6 +36,15 @@ jobs:
       - name: Sync dependencies (UI + packaging)
         run: uv sync --extra ui --group packaging
 
+      - name: Verify Git tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          EXPECTED="v$(uv run --no-sync python -c 'import stlipseven; print(stlipseven.__version__)')"
+          if [ "$EXPECTED" != "$GITHUB_REF_NAME" ]; then
+            echo "Error: tag '$GITHUB_REF_NAME' does not match stlipseven.__version__ ('$EXPECTED')." >&2
+            exit 1
+          fi
+
       - name: Import Developer ID certificate (optional)
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}

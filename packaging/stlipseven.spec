@@ -122,7 +122,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False if sys.platform == "darwin" else False,
+    console=False,
     icon=str(ICNS_PATH) if (sys.platform == "darwin" and ICNS_PATH.is_file()) else None,
 )
 
