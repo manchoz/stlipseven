@@ -41,4 +41,4 @@ PYINSTALLER_CONFIG_DIR=/tmp/pyinstaller_cache uv run --no-sync python3 packaging
 - Step-level `env:` is not populated when evaluating that same step's `if:` expression. Guard optional Developer ID secrets inside the shell step (`if [ -z "$APPLE_CERTIFICATE_BASE64" ]; then ...`).
 - Tag pushes (`refs/tags/v*`) fail fast unless `GITHUB_REF_NAME == "v" + stlipseven.__version__`.
 - Required secrets for notarized builds: `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`.
-- After a `v*` tag release finishes, replace `REPLACE_WITH_ARM64_SHA256` and `REPLACE_WITH_X86_64_SHA256` in `Casks/stlipseven.rb` with the published `.sha256` values.
+- After a `v*` tag release finishes, replace `REPLACE_WITH_ARM64_SHA256` in `Casks/stlipseven.rb` with the published `arm64` `.sha256` value (Apple Silicon only; Intel macOS builds were dropped because Homebrew retired Intel binary bottles).

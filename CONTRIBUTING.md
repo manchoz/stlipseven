@@ -171,13 +171,13 @@ codesign --verify --deep --strict dist/StlipSeven.app
    uv run --no-sync ruff check .
    uv run --no-sync python3 -m unittest discover -s tests -v
    ```
-3. Tag and push to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) (verifies the tag matches `v<stlipseven.__version__>`, builds `arm64` and `x86_64` DMGs, computes post-staple `.sha256` files, and uploads them to GitHub Releases):
+3. Tag and push to trigger [`.github/workflows/release.yml`](.github/workflows/release.yml) (verifies the tag matches `v<stlipseven.__version__>`, builds the `arm64` DMG, computes its post-staple `.sha256` file, and uploads both to GitHub Releases):
    ```zsh
    git tag -a "v$(python3 -c 'import stlipseven; print(stlipseven.__version__)')" -m "Release v..."
    git push origin main --tags
    ```
    *(Optional Developer ID signing/notarization uses GitHub secrets `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID`.)*
-4. Update `sha256` (`arm:` and `intel:`) in [`Casks/stlipseven.rb`](Casks/stlipseven.rb) with the published checksums from the release job.
+4. Update `sha256` in [`Casks/stlipseven.rb`](Casks/stlipseven.rb) with the published `arm64` checksum from the release job.
 5. Optional PyPI publish:
    ```zsh
    rm -rf dist/

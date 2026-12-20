@@ -40,7 +40,7 @@ Ableton Live (`.als`) and Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`) projec
 ## Installation
 
 ### Native macOS App (`.dmg` / Homebrew Cask — no Python or Homebrew tools required)
-Download `StlipSeven-<version>-macos-arm64.dmg` (Apple Silicon) or `StlipSeven-<version>-macos-x86_64.dmg` (Intel) from [GitHub Releases](https://github.com/manchoz/stlipseven/releases), drag **StlipSeven.app** into **Applications**, or install via Homebrew Cask:
+Download `StlipSeven-<version>-macos-arm64.dmg` (Apple Silicon) from [GitHub Releases](https://github.com/manchoz/stlipseven/releases), drag **StlipSeven.app** into **Applications**, or install via Homebrew Cask:
 
 ```bash
 brew tap manchoz/stlipseven https://github.com/manchoz/stlipseven

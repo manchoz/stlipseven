@@ -11,16 +11,7 @@ permissions:
 
 jobs:
   build-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
 
     steps:
       - uses: actions/checkout@v4
@@ -74,15 +65,15 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: uv run --no-sync python packaging/build_macos.py --arch "${{ matrix.arch }}"
+        run: uv run --no-sync python packaging/build_macos.py --arch arm64
 
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: stlipseven-macos-${{ matrix.arch }}
+          name: stlipseven-macos-arm64
           path: |
-            dist/StlipSeven-*-macos-${{ matrix.arch }}.dmg
-            dist/StlipSeven-*-macos-${{ matrix.arch }}.dmg.sha256
+            dist/StlipSeven-*-macos-arm64.dmg
+            dist/StlipSeven-*-macos-arm64.dmg.sha256
 
   publish-release:
     needs: build-macos
