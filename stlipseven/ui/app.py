@@ -498,6 +498,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self._set_source_mode(self._source_mode, trigger_scan=False)
         self._sync_profile_button()
         self._sync_repack_format_buttons()
+        self._sync_backup_format_button()
         self._update_post_export_buttons()
         self._ui_ready = True
 
@@ -742,6 +743,9 @@ class StlipSevenFieldWindow(QMainWindow):
         self.tp7_inspect_btn = FieldButton("INSPECT", variant="default", parent=tp7_actions_w, palette=self._palette)
         self.tp7_inspect_btn.clicked.connect(self.inspect_selected_tp7)
         self.tp7_inspect_btn.setEnabled(False)
+        self.tp7_backup_fmt_btn = FieldButton("PACK: MKA", variant="blue", parent=tp7_actions_w, palette=self._palette)
+        self.tp7_backup_fmt_btn.setToolTip("Cycle backup pack format: MKA, TP7 (FLAC), or WV")
+        self.tp7_backup_fmt_btn.clicked.connect(self._cycle_backup_format)
         self.tp7_backup_btn = FieldButton("BACKUP SELECTED", variant="default", parent=tp7_actions_w, palette=self._palette)
         self.tp7_backup_btn.clicked.connect(self.backup_selected_tp7)
         self.tp7_backup_btn.setEnabled(False)
@@ -752,6 +756,7 @@ class StlipSevenFieldWindow(QMainWindow):
         self.tp7_pull_btn.clicked.connect(self.pull_selected_tp7)
         self.tp7_pull_btn.setEnabled(False)
         tp7_actions.addWidget(self.tp7_inspect_btn, 0)
+        tp7_actions.addWidget(self.tp7_backup_fmt_btn, 0)
         tp7_actions.addWidget(self.tp7_backup_btn, 1)
         tp7_actions.addWidget(self.tp7_backup_all_btn, 1)
         tp7_actions.addWidget(self.tp7_pull_btn, 0)
@@ -985,7 +990,7 @@ class StlipSevenFieldWindow(QMainWindow):
             self._mixer_deck.setMinimumWidth(0)
             self._mixer_deck.setMaximumWidth(16777215)
             self._mixer_deck.setSizePolicy(
-                self._mixer_deck.sizePolicy().horizontalPolicy(),
+                QSizePolicy.Policy.Expanding,
                 QSizePolicy.Policy.Fixed,
             )
             self._meters_box.setDirection(QBoxLayout.Direction.TopToBottom)
@@ -1201,6 +1206,7 @@ class StlipSevenFieldWindow(QMainWindow):
             self.tp7_view_btn,
             self.scan_tp7_btn,
             self.tp7_inspect_btn,
+            self.tp7_backup_fmt_btn,
             self.tp7_backup_btn,
             self.tp7_backup_all_btn,
             self.tp7_pull_btn,
@@ -1215,6 +1221,7 @@ class StlipSevenFieldWindow(QMainWindow):
             btn.set_palette(self._palette)
         self.theme_toggle_btn.setText("◐ BLACK" if self._palette.name == "white" else "◐ WHITE")
         self._sync_repack_format_buttons()
+        self._sync_backup_format_button()
         self._style_tp7_notice()
         if self._source_mode == "library" and self._library_items:
             self._populate_library_table()
@@ -1279,6 +1286,7 @@ class StlipSevenFieldWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _set_source_mode(self, mode: str, trigger_scan: bool = True) -> None:
+        prev_mode = getattr(self, "_source_mode", None)
         raw = str(mode or "library").strip().lower()
         if raw == "tp7":
             self._source_mode = "tp7"
@@ -1292,6 +1300,13 @@ class StlipSevenFieldWindow(QMainWindow):
         h_hdr = self.browser_table.horizontalHeader()
         if h_hdr is not None:
             h_hdr.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        if prev_mode is not None and prev_mode != self._source_mode:
+            was_blocked = self.browser_table.blockSignals(True)
+            try:
+                self.browser_table.clearSelection()
+                self.browser_table.setRowCount(0)
+            finally:
+                self.browser_table.blockSignals(was_blocked)
         self._arrange_body_decks()
         self._sync_window_size()
         if is_tp7:
@@ -1333,6 +1348,34 @@ class StlipSevenFieldWindow(QMainWindow):
                     f"background-color: {g}; color: #FFFFFF; border: 1px solid {g}; "
                     "border-radius: 2px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.4px;"
                 )
+
+    def _sync_backup_format_button(self) -> None:
+        if self._backup_format == "wv":
+            lbl, variant, green_fill = "PACK: WV", "orange", False
+        elif self._backup_format == "mka":
+            lbl, variant, green_fill = "PACK: MKA", "blue", False
+        else:
+            lbl, variant, green_fill = "PACK: TP7", "default", True
+        btn = getattr(self, "tp7_backup_fmt_btn", None)
+        if btn is not None:
+            btn.setText(lbl)
+            btn.set_active_accent(None)
+            btn.set_variant(variant)
+            if green_fill:
+                g = self._palette.green
+                btn.setStyleSheet(
+                    f"background-color: {g}; color: #FFFFFF; border: 1px solid {g}; "
+                    "border-radius: 2px; padding: 4px 10px; font-size: 10px; font-weight: 700; letter-spacing: 0.4px;"
+                )
+
+    def _cycle_backup_format(self) -> None:
+        cycle = ["mka", "flac", "wv"] if is_mka_supported() else ["flac", "wv"]
+        if self._backup_format not in cycle:
+            self._backup_format = cycle[0]
+        else:
+            self._backup_format = cycle[(cycle.index(self._backup_format) + 1) % len(cycle)]
+        self._sync_backup_format_button()
+        self._save_preferences()
 
     def _on_delete_source_toggled(self) -> None:
         self._delete_source = bool(self.delete_source_btn.isChecked())
@@ -1543,6 +1586,8 @@ class StlipSevenFieldWindow(QMainWindow):
         self.tp7_inspect_btn.setEnabled((not self._busy) and has_tp7_sel)
         if hasattr(self, "tp7_pull_btn"):
             self.tp7_pull_btn.setEnabled((not self._busy) and has_tp7_sel)
+        if hasattr(self, "tp7_backup_fmt_btn"):
+            self.tp7_backup_fmt_btn.setEnabled(not self._busy)
         if hasattr(self, "tp7_backup_btn"):
             self.tp7_backup_btn.setEnabled((not self._busy) and has_tp7_sel)
         if hasattr(self, "tp7_backup_all_btn"):
@@ -1646,6 +1691,16 @@ class StlipSevenFieldWindow(QMainWindow):
                 self._show_tp7_notice(banner_text, kind="amber")
             elif op.startswith("tp7"):
                 self._show_tp7_notice(banner_text, kind="red")
+            elif op == "inspect_wav":
+                self._current_wav_path = None
+                self._analysis_data = None
+                if hasattr(self, "wav_path_edit"):
+                    self.wav_path_edit.clear()
+                    self.wav_path_edit.setToolTip("")
+                if hasattr(self, "extract_btn"):
+                    self.extract_btn.setEnabled(False)
+                if hasattr(self, "_update_post_export_buttons"):
+                    self._update_post_export_buttons()
             return
         if kind == "result":
             data = payload.get("data")
@@ -2311,11 +2366,10 @@ class StlipSevenFieldWindow(QMainWindow):
             if item is None:
                 continue
             raw = item.data(Qt.ItemDataRole.UserRole)
-            if raw is not None:
-                fid = int(raw)
-                if fid not in seen:
-                    seen.add(fid)
-                    fids.append(fid)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                if raw not in seen:
+                    seen.add(raw)
+                    fids.append(raw)
         return fids
 
     def _selected_tp7_file_ids(self) -> list[int]:
@@ -2333,6 +2387,8 @@ class StlipSevenFieldWindow(QMainWindow):
         self.tp7_inspect_btn.setEnabled((not self._busy) and has_sel)
         if hasattr(self, "tp7_pull_btn"):
             self.tp7_pull_btn.setEnabled((not self._busy) and has_sel)
+        if hasattr(self, "tp7_backup_fmt_btn"):
+            self.tp7_backup_fmt_btn.setEnabled(not self._busy)
         if hasattr(self, "tp7_backup_btn"):
             self.tp7_backup_btn.setText(
                 f"BACKUP ({len(fids)})" if len(fids) > 1 else "BACKUP SELECTED"
@@ -2371,13 +2427,12 @@ class StlipSevenFieldWindow(QMainWindow):
             return
         fids = self._selected_tp7_file_ids()
         selector = ",".join(str(fid) for fid in fids) if fids else "latest"
-        bkp_fmt = self._repack_format if self._repack_format in ("mka", "flac", "wv") else self._backup_format
         self._dispatch_async(
             "tp7_backup",
             {
                 "selector": selector,
                 "output_dir": self._resolved_library_dir(),
-                "backup_format": bkp_fmt,
+                "backup_format": self._backup_format,
                 "threshold_db": self._threshold_db,
                 "include_silent": bool(self.include_silent_btn.isChecked()),
                 "preserve_subfolders": True,
@@ -2390,13 +2445,12 @@ class StlipSevenFieldWindow(QMainWindow):
     def backup_all_tp7(self) -> None:
         if self._busy:
             return
-        bkp_fmt = self._repack_format if self._repack_format in ("mka", "flac", "wv") else self._backup_format
         self._dispatch_async(
             "tp7_backup",
             {
                 "selector": "all",
                 "output_dir": self._resolved_library_dir(),
-                "backup_format": bkp_fmt,
+                "backup_format": self._backup_format,
                 "threshold_db": self._threshold_db,
                 "include_silent": bool(self.include_silent_btn.isChecked()),
                 "preserve_subfolders": True,
@@ -2762,8 +2816,9 @@ class StlipSevenFieldWindow(QMainWindow):
         total_n = len(pairs) if pairs else max(1, ch // 2)
         bpm = h_info.get("bpm")
         stage = f"REMOTE INSPECT // {bpm:.1f} BPM" if bpm else "REMOTE INSPECT // COMPLETE"
+        header_name = str(f_info.get("filename") or f_info.get("display_path") or "TP-7 WAV")
         self.oled.set_status(
-            header=str(f_info.get("filename") or f_info.get("display_path") or "TP-7 WAV"),
+            header=header_name,
             format_badge=fmt_badge,
             duration_text=dur,
             active_text=f"{active_n}/{total_n} ACTIVE",
@@ -2771,6 +2826,10 @@ class StlipSevenFieldWindow(QMainWindow):
             progress=1.0,
             accent="blue",
         )
+        if hasattr(self, "wav_path_edit"):
+            self.wav_path_edit.setText(header_name)
+            self.wav_path_edit.setToolTip(str(f_info.get("display_path") or header_name))
+            self.wav_path_edit.setCursorPosition(0)
 
         if pairs:
             for idx, strip in enumerate(self.meter_strips):

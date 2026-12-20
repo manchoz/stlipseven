@@ -12,6 +12,7 @@ SVG asset generators work with zero optional UI dependencies installed.
 
 from __future__ import annotations
 
+import sys
 from html import escape as xml_escape
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
 
 ICON_CONCEPTS: tuple[str, ...] = ("split_t",)
 DEFAULT_ICON_CONCEPT: str = "split_t"
+# Scale the 484x484 stroked outer plate (968px @ 1024) down to the macOS 824x824 Dock grid.
+_MACOS_DOCK_ICON_SCALE: float = 824.0 / 968.0
 
 _WHITE_TOKENS: dict[str, str] = {
     "bg_plate": "#ECECE8",
@@ -231,6 +234,8 @@ def render_app_icon_qimage(
     theme: str | FieldPalette = "white",
     concept: str = DEFAULT_ICON_CONCEPT,
     size: int = 512,
+    *,
+    macos_inset: bool = False,
 ) -> Any:
     """Render the geometric split-T app icon into a transparent ARGB32 ``QImage``."""
     QtCore, QtGui = _qt_mods()
@@ -242,6 +247,10 @@ def render_app_icon_qimage(
     painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
     scale = float(size) / 512.0
     painter.scale(scale, scale)
+    if macos_inset:
+        painter.translate(256.0, 256.0)
+        painter.scale(_MACOS_DOCK_ICON_SCALE, _MACOS_DOCK_ICON_SCALE)
+        painter.translate(-256.0, -256.0)
     _qt_paint_outer_plate(painter, t)
     _qt_paint_split_t(painter, t)
     painter.end()
@@ -322,7 +331,12 @@ def build_app_qicon(
     _, QtGui = _qt_mods()
     icon = QtGui.QIcon()
     for sz in (16, 32, 64, 128, 256, 512):
-        qimg = render_app_icon_qimage(theme=theme, concept=concept, size=sz)
+        qimg = render_app_icon_qimage(
+            theme=theme,
+            concept=concept,
+            size=sz,
+            macos_inset=(sys.platform == "darwin"),
+        )
         icon.addPixmap(QtGui.QPixmap.fromImage(qimg))
     return icon
 

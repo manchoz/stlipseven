@@ -3256,6 +3256,30 @@ File ID: 105
                 win._cycle_repack_format()
                 self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: WAV")
 
+                from stlipseven.config import load_config
+
+                win._backup_format = "mka"
+                win._sync_backup_format_button()
+                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: MKA")
+                win._cycle_backup_format()
+                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: TP7")
+                self.assertEqual(load_config().backup_format, "flac")
+                win._cycle_backup_format()
+                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: WV")
+                self.assertEqual(load_config().backup_format, "wv")
+                win._cycle_backup_format()
+                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: MKA")
+                self.assertEqual(load_config().backup_format, "mka")
+
+            with mock.patch("stlipseven.ui.app.is_mka_supported", return_value=False):
+                win._backup_format = "mka"
+                win._cycle_backup_format()
+                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: TP7")
+                win._cycle_backup_format()
+                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: WV")
+                win._cycle_backup_format()
+                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: TP7")
+
             # macOS native menu bar & QFileOpenEvent filter wiring
             from PyQt6.QtCore import QEvent, QUrl
 
@@ -3305,12 +3329,77 @@ File ID: 105
                 str(drop_wv.resolve()),
             )
 
-            # #4: TP-7 backup dispatches into the active Library directory
+            # #4: TP-7 backup dispatches into the active Library directory with _backup_format (independent of _repack_format)
+            win._repack_format = "wav"
+            win._backup_format = "wv"
             with mock.patch.object(win, "_dispatch_async") as mock_disp:
                 win.backup_selected_tp7()
                 mock_disp.assert_called_once()
                 self.assertEqual(mock_disp.call_args[0][0], "tp7_backup")
                 self.assertEqual(mock_disp.call_args[0][1]["output_dir"], win._resolved_library_dir())
+                self.assertEqual(mock_disp.call_args[0][1]["backup_format"], "wv")
+
+            win._repack_format = "mka"
+            win._backup_format = "flac"
+            with mock.patch.object(win, "_dispatch_async") as mock_disp:
+                win.backup_all_tp7()
+                mock_disp.assert_called_once()
+                self.assertEqual(mock_disp.call_args[0][0], "tp7_backup")
+                self.assertEqual(mock_disp.call_args[0][1]["selector"], "all")
+                self.assertEqual(mock_disp.call_args[0][1]["backup_format"], "flac")
+
+            # Switching LIBRARY (with a path-string row selected) -> TP-7 must not crash on int(path)
+            win._set_source_mode("library", trigger_scan=False)
+            win._populate_library_table()
+            win.browser_table.selectRow(0)
+            app.processEvents()
+            win._set_source_mode("tp7", trigger_scan=False)
+            app.processEvents()
+            self.assertEqual(win._source_mode, "tp7")
+
+            # Failed inspect_wav clears stale filename & disables EXTRACT STEMS
+            win._current_wav_path = Path("ui")
+            win.wav_path_edit.setText("ui")
+            win.extract_btn.setEnabled(True)
+            win._on_worker_event(
+                {"event": "error", "operation": "inspect_wav", "code": "NOT_FOUND", "message": "File not found: ui"}
+            )
+            self.assertIsNone(win._current_wav_path)
+            self.assertEqual(win.wav_path_edit.text(), "")
+            self.assertFalse(win.extract_btn.isEnabled())
+
+            # Remote TP-7 inspect populates analyzer filename field without setting local _current_wav_path
+            win._apply_tp7_inspect(
+                {
+                    "file": {"filename": "remote_take.wav", "display_path": "recordings/remote_take.wav"},
+                    "header": {"sample_rate": 48000, "bit_depth": 24, "channels": 2, "duration_seconds": 5.0},
+                    "peak": {"pairs": [{"pair_index": 1, "peak_db": -6.0, "has_audio": True}]},
+                }
+            )
+            self.assertEqual(win.wav_path_edit.text(), "remote_take.wav")
+            self.assertEqual(win.wav_path_edit.toolTip(), "recordings/remote_take.wav")
+            self.assertIsNone(win._current_wav_path)
+
+            # Switching Console -> Compact must restore _mixer_deck horizontal Expanding policy
+            from PyQt6.QtWidgets import QSizePolicy
+
+            win.set_compact(False)
+            app.processEvents()
+            self.assertEqual(win._mixer_deck.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Fixed)
+            win.set_compact(True)
+            app.processEvents()
+            self.assertEqual(win._mixer_deck.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Expanding)
+            self.assertEqual(win.meter_strips[0].meter_canvas.maximumWidth(), 16777215)
+            self.assertEqual(win.meter_strips[0].name_edit.maximumWidth(), 16777215)
+
+            # `stlipseven-ui ui` ignores a redundant literal "ui" arg when no such file exists
+            import stlipseven.ui as ui_pkg
+
+            captured_ns: list[object] = []
+            with mock.patch.object(ui_pkg, "launch_from_namespace", side_effect=lambda ns: (captured_ns.append(ns), 0)[1]):
+                self.assertEqual(ui_pkg.main(["ui"]), 0)
+            self.assertEqual(len(captured_ns), 1)
+            self.assertIsNone(captured_ns[0].wav_file)  # type: ignore[attr-defined]
 
             # #3: batch_repack completion while busy queues scan_library (and preserves failure OLED override)
             win._source_mode = "library"

@@ -8,6 +8,7 @@ import argparse
 import math
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from .. import __version__
 
@@ -136,6 +137,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         parser = build_ui_parser()
         args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+        if args.wav_file == "ui" and not Path(args.wav_file).exists():
+            args.wav_file = None
         return launch_from_namespace(args)
     except KeyboardInterrupt:
         return 130

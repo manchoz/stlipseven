@@ -870,9 +870,9 @@ class TX6StereoMeterStrip(QFrame):
 
             self.meter_canvas.set_compact(True)
             self.meter_canvas.setMinimumWidth(86)
-            self.meter_canvas.setMaximumWidth(130)
+            self.meter_canvas.setMaximumWidth(16777215)
             self.name_edit.setMinimumWidth(78)
-            self.name_edit.setMaximumWidth(124)
+            self.name_edit.setMaximumWidth(16777215)
             self.peak_label.setFixedWidth(54)
             self.peak_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.status_pill.setFixedWidth(44)

@@ -22,9 +22,18 @@ Ableton Live (`.als`) and Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`) projec
 - **Stem Extraction for `roughcut` (`stlipseven extract`)**: Extracts active 2-channel `.wav` stems plus a `stems.json` sidecar (BPM, key/confidence, cue markers, track names, and source archive metadata) directly from `.wav`, `.mka`, `.tp7/`, or `.wv` sources.
 - **Lossless Archiving, Repacking & Bit-Exact Restoration**: Archives local WAVs or TP-7 USB recordings (`stlipseven backup`, `stlipseven tp7 backup`), restores bit-identical interleaved multitrack `.wav` files (`stlipseven restore`), and translates losslessly between `.mka`, `.tp7/`, `.wv`, and `.wav` (`stlipseven repack`, with a zero-reencode fast path for `.tp7/` ↔ `.mka`).
 - **Direct TP-7 USB / MTP Access**: Lists recordings, inspects remote WAV headers and peak levels without downloading (`tp7 inspect --peak`), pulls files, or backs up incrementally in a single MTP session—automatically switching a TP-7 from USB Audio/MIDI mode to MTP on macOS.
-- **Teenage Engineering Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` archive manager in **Field White** and **Field Black** themes with Console and Compact Strip layouts, a unified **2-mode workspace (`LIBRARY` | `TP-7 USB`)**, explicit `SCAN` / `STOP` / `RESCAN` folder browsing, color-coded format pills (`MKA`, `TP7`, `WV`, `WAV`), `FMT | RECORDING | DATE | SIZE` default + `EXT` columns, multi-select batch `REPACK` / `EXTRACT STEMS`, 6-channel TX-6 LED meters with `CH L-R` headers and metronome BPM-anchor toggles, `SILENCE GATE` slider, and a **`DAW Exporter`** modal.
+- **Teenage Engineering Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` archive manager in **Field White** and **Field Black** themes with Console and Compact Strip layouts, a unified **2-mode workspace (`LIBRARY` | `TP-7 USB`)**, explicit `SCAN` / `STOP` / `RESCAN` folder browsing, color-coded format pills (`MKA`, `TP7`, `WV`, `WAV`), `FMT | RECORDING | DATE | SIZE` default + `EXT` columns, multi-select batch `REPACK` / `EXTRACT STEMS`, persistent `PACK: MKA/TP7/WV` TP-7 backup format selector, 6-channel TX-6 LED meters with `CH L-R` headers and metronome BPM-anchor toggles, `SILENCE GATE` slider, and a **`DAW Exporter`** modal.
 - **Persistent Preferences & Home Defaults**: Library, stems, backup, and DAW output folders default to your home directory (`~`) and persist across CLI and UI sessions (`stlipseven config show | path | reset`, `--no-config` to bypass).
 - **Zero Core Python Dependencies**: Core CLI and library run on the Python 3.10+ standard library (`GPL-3.0-or-later`); the desktop UI is an optional extra (`stlipseven[ui]`), and legacy DAW exporters are lazily imported only when invoked.
+
+---
+
+## Screenshots
+
+| TP-7 USB Console Mode (Field White) | Library Compact Mode (Field Black) |
+| :---: | :---: |
+| ![StlipSeven Field Desktop UI — TP-7 USB Console mode in Field White](docs/screenshots/v2-tp7-white.png) | ![StlipSeven Field Desktop UI — Library Compact mode in Field Black](docs/screenshots/v2-archive-compact.png) |
+| Remote USB/MTP recording list, `PACK: MKA/TP7/WV` backup format selector, `REMOTE INSPECT`, and 6-channel TX-6 meters. | Local archive browser with format pills, batch `REPACK TO: MKA`, and full-width horizontal LED meter strips. |
 
 ---
 
