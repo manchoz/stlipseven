@@ -4475,6 +4475,131 @@ File ID: 105
         self.assertTrue(c_ext["data"]["cancelled"])
         self.assertEqual(len(extract_calls), 1)
 
+    def test_native_packaging_runtime_launcher_updates_and_uti(self) -> None:
+        import stat
+        import sys
+        from unittest import mock
+
+        from stlipseven import backup as backup_mod, launcher, mtp as mtp_mod, runtime, updates
+        from stlipseven.macos_app import (
+            TP7_BUNDLE_UTI,
+            build_info_plist_dict,
+            install_cli_symlink,
+            uninstall_cli_symlink,
+        )
+
+        # 1. Info.plist includes UTExportedTypeDeclarations for .tp7 bundles
+        plist = build_info_plist_dict(version="2.0.0")
+        utis = plist["UTExportedTypeDeclarations"]
+        self.assertIsInstance(utis, list)
+        self.assertEqual(utis[0]["UTTypeIdentifier"], TP7_BUNDLE_UTI)
+        self.assertEqual(utis[0]["UTTypeTagSpecification"]["public.filename-extension"], ["tp7"])
+        tp7_doc = next(
+            d for d in plist["CFBundleDocumentTypes"] if "tp7" in d.get("CFBundleTypeExtensions", [])
+        )
+        self.assertEqual(tp7_doc["LSItemContentTypes"], [TP7_BUNDLE_UTI])
+
+        # 2. runtime.py frozen binary/library discovery takes precedence in backup & mtp
+        fake_app = self.tmp_dir / "StlipSeven.app"
+        fake_exe = fake_app / "Contents" / "MacOS" / "StlipSeven"
+        fake_bin = fake_app / "Contents" / "Resources" / "bin"
+        fake_fw = fake_app / "Contents" / "Frameworks"
+        fake_exe.parent.mkdir(parents=True)
+        fake_bin.mkdir(parents=True)
+        fake_fw.mkdir(parents=True)
+        fake_exe.write_bytes(b"")
+        fake_cli_tool = fake_bin / "mkvmerge"
+        fake_cli_tool.write_bytes(b"#!/bin/sh\n")
+        fake_cli_tool.chmod(fake_cli_tool.stat().st_mode | stat.S_IXUSR)
+        fake_mtp_tool = fake_bin / "mtp-files"
+        fake_mtp_tool.write_bytes(b"#!/bin/sh\n")
+        fake_mtp_tool.chmod(fake_mtp_tool.stat().st_mode | stat.S_IXUSR)
+        fake_lib = fake_fw / "libmtp.dylib"
+        fake_lib.write_bytes(b"")
+
+        with (
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.object(sys, "executable", str(fake_exe)),
+            mock.patch.object(sys, "platform", "darwin"),
+        ):
+            self.assertTrue(runtime.is_frozen())
+            self.assertEqual(runtime.app_bundle_path(), fake_app.resolve())
+            self.assertEqual(runtime.bundled_bin_dir(), fake_bin.resolve())
+            self.assertEqual(runtime.bundled_lib_dir(), fake_fw.resolve())
+            self.assertEqual(runtime.find_bundled_binary("mkvmerge"), str(fake_cli_tool.resolve()))
+            self.assertEqual(runtime.find_bundled_library(("libmtp.dylib",)), str(fake_lib.resolve()))
+            self.assertEqual(backup_mod.find_audio_binary("mkvmerge"), str(fake_cli_tool.resolve()))
+            self.assertEqual(mtp_mod.find_mtp_binary("mtp-files"), str(fake_mtp_tool.resolve()))
+
+        # 3. launcher.py argv[0] dispatch and -psn_ stripping
+        self.assertTrue(launcher.should_dispatch_cli("/Applications/StlipSeven.app/Contents/MacOS/stlipseven"))
+        self.assertFalse(launcher.should_dispatch_cli("/Applications/StlipSeven.app/Contents/MacOS/StlipSeven"))
+        self.assertEqual(launcher._strip_psn_args(["-psn_0_12345", "demo.wav"]), ["demo.wav"])
+
+        with mock.patch("stlipseven.cli.main", return_value=7) as mock_cli:
+            self.assertEqual(launcher.main(["-psn_0_1", "--version"], prog="/bin/stlipseven"), 7)
+            mock_cli.assert_called_once_with(["--version"])
+        with mock.patch("stlipseven.ui.main", return_value=9) as mock_ui:
+            self.assertEqual(launcher.main(["-psn_0_99"], prog="/Applications/StlipSeven.app/Contents/MacOS/StlipSeven"), 9)
+            mock_ui.assert_called_once_with([])
+        with (
+            mock.patch.dict("os.environ", {"STLIPSEVEN_CLI_MODE": "1"}, clear=False),
+            mock.patch("stlipseven.cli.main", return_value=5) as mock_cli_env,
+        ):
+            self.assertEqual(launcher.main(["--version"], prog="/Applications/StlipSeven.app/Contents/MacOS/StlipSeven"), 5)
+            mock_cli_env.assert_called_once_with(["--version"])
+            self.assertNotIn("STLIPSEVEN_CLI_MODE", __import__("os").environ)
+
+        # 4. CLI symlink install / uninstall
+        fake_cli_src = self.tmp_dir / "fake_stlipseven"
+        fake_cli_src.write_bytes(b"#!/bin/sh\n")
+        fake_cli_src.chmod(0o755)
+        bin_dir = self.tmp_dir / "local_bin"
+        link_path, in_path = install_cli_symlink(bin_dir, cli_path=fake_cli_src)
+        self.assertEqual(link_path, bin_dir.resolve() / "stlipseven")
+        self.assertTrue(link_path.is_symlink())
+        self.assertEqual(link_path.resolve(), fake_cli_src.resolve())
+        self.assertFalse(in_path)
+        self.assertTrue(uninstall_cli_symlink(bin_dir, cli_path=fake_cli_src))
+        self.assertFalse(link_path.exists())
+        self.assertFalse(uninstall_cli_symlink(bin_dir, cli_path=fake_cli_src))
+
+        # 5. updates.py semver parsing & GitHub release payload
+        self.assertEqual(updates.parse_version_tuple("v1.2.3"), (1, 2, 3))
+        self.assertEqual(updates.parse_version_tuple("0.3"), (0, 3, 0))
+        self.assertIsNone(updates.parse_version_tuple("nightly"))
+        info = updates.parse_release_payload(
+            {
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/manchoz/stlipseven/releases/tag/v9.9.9",
+                "assets": [
+                    {
+                        "name": "StlipSeven-9.9.9-macos-arm64.dmg",
+                        "browser_download_url": "https://github.com/manchoz/stlipseven/releases/download/v9.9.9/StlipSeven-9.9.9-macos-arm64.dmg",
+                    },
+                    {
+                        "name": "StlipSeven-9.9.9-macos-x86_64.dmg",
+                        "browser_download_url": "https://github.com/manchoz/stlipseven/releases/download/v9.9.9/StlipSeven-9.9.9-macos-x86_64.dmg",
+                    },
+                ],
+                "body": "Native app release",
+            },
+            current_version="0.2.1",
+        )
+        self.assertTrue(info.has_update)
+        self.assertEqual(info.latest_version, "9.9.9")
+        self.assertIsNotNone(info.dmg_url)
+        same_info = updates.parse_release_payload({"tag_name": "v0.2.1"}, current_version="0.2.1")
+        self.assertFalse(same_info.has_update)
+
+        # 6. prevent_idle_sleep context manager is safe and returns a bool
+        with runtime.prevent_idle_sleep("StlipSeven unit test") as acquired:
+            self.assertIsInstance(acquired, bool)
+
+        # 7. notify_desktop safely no-ops off macOS
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assertFalse(runtime.notify_desktop("Title", "Body"))
+
 
 if __name__ == "__main__":
     unittest.main()

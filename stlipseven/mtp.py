@@ -55,7 +55,12 @@ class TP7MtpError(RuntimeError):
 
 
 def find_mtp_binary(name: str) -> str | None:
-    """Locate a libmtp CLI binary (e.g. mtp-files, mtp-getfile) on PATH or Homebrew paths."""
+    """Locate a libmtp CLI binary (e.g. mtp-files, mtp-getfile) bundled, on PATH, or Homebrew paths."""
+    from .runtime import find_bundled_binary
+
+    bundled = find_bundled_binary(name)
+    if bundled:
+        return bundled
     found = shutil.which(name)
     if found:
         return found
@@ -201,7 +206,14 @@ def _load_libmtp() -> ctypes.CDLL | None:
     if _LIBMTP_CACHE is not None:
         return _LIBMTP_CACHE
 
+    from .runtime import find_bundled_library
+
     candidates: list[str] = []
+    bundled = find_bundled_library(
+        ("libmtp.dylib", "libmtp.9.dylib", "libmtp.so", "libmtp.so.9", "mtp.dll", "libmtp.dll")
+    )
+    if bundled:
+        candidates.append(bundled)
     found = ctypes.util.find_library("mtp")
     if found:
         candidates.append(found)

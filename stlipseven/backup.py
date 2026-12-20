@@ -67,7 +67,12 @@ class BackupError(RuntimeError):
 
 
 def find_audio_binary(name: str) -> str | None:
-    """Locate an audio CLI binary (`afconvert`, `flac`, `wavpack`, `wvunpack`)."""
+    """Locate an audio CLI binary (`afconvert`, `flac`, `wavpack`, `wvunpack`, `mkvmerge`, `mkvextract`)."""
+    from .runtime import find_bundled_binary
+
+    bundled = find_bundled_binary(name)
+    if bundled:
+        return bundled
     found = shutil.which(name)
     if found:
         return found

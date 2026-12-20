@@ -1390,18 +1390,21 @@ def _handle_tp7(args: argparse.Namespace) -> int:
                     active_bar[0].update(sent, total)
 
             try:
-                results = backup_tp7_recordings(
-                    destination_dir=dest_dir,
-                    selector=target_sel,
-                    backup_format=backup_format,
-                    threshold_db=threshold_db,
-                    include_silent=args.include_silent,
-                    profile=profile,
-                    preserve_subfolders=not args.flat,
-                    force=args.force,
-                    on_stage=_on_tp7_backup_stage,
-                    on_file_progress=None if args.json else _on_tp7_backup_progress,
-                )
+                from .runtime import prevent_idle_sleep
+
+                with prevent_idle_sleep("StlipSeven TP-7 backup"):
+                    results = backup_tp7_recordings(
+                        destination_dir=dest_dir,
+                        selector=target_sel,
+                        backup_format=backup_format,
+                        threshold_db=threshold_db,
+                        include_silent=args.include_silent,
+                        profile=profile,
+                        preserve_subfolders=not args.flat,
+                        force=args.force,
+                        on_stage=_on_tp7_backup_stage,
+                        on_file_progress=None if args.json else _on_tp7_backup_progress,
+                    )
             finally:
                 if active_bar[0] is not None:
                     active_bar[0].finish()
@@ -1645,26 +1648,29 @@ def _handle_repack(args: argparse.Namespace) -> int:
 
         sources = collect_repack_sources(src_dir, from_format=args.from_format)
         results: list[RepackResult] = []
-        for item_path, _item_fmt in sources:
-            if args.output_dir is None:
-                item_out = None
-            elif args.flat:
-                item_out = Path(args.output_dir).expanduser().resolve()
-            else:
-                rel_parent = item_path.parent.relative_to(src_dir)
-                item_out = Path(args.output_dir).expanduser().resolve() / rel_parent
-            res = repack_backup(
-                item_path,
-                to_format=args.to,
-                output_dir=item_out,
-                force=bool(args.force),
-                delete_source=bool(args.delete_source),
-                threshold_db=float(args.threshold_db),
-                include_silent=bool(args.include_silent),
-                profile=str(args.profile),
-                on_stage=stage_cb,
-            )
-            results.append(res)
+        from .runtime import prevent_idle_sleep
+
+        with prevent_idle_sleep("StlipSeven batch repack"):
+            for item_path, _item_fmt in sources:
+                if args.output_dir is None:
+                    item_out = None
+                elif args.flat:
+                    item_out = Path(args.output_dir).expanduser().resolve()
+                else:
+                    rel_parent = item_path.parent.relative_to(src_dir)
+                    item_out = Path(args.output_dir).expanduser().resolve() / rel_parent
+                res = repack_backup(
+                    item_path,
+                    to_format=args.to,
+                    output_dir=item_out,
+                    force=bool(args.force),
+                    delete_source=bool(args.delete_source),
+                    threshold_db=float(args.threshold_db),
+                    include_silent=bool(args.include_silent),
+                    profile=str(args.profile),
+                    on_stage=stage_cb,
+                )
+                results.append(res)
 
         repacked_count = sum(1 for r in results if not r.skipped)
         skipped_count = sum(1 for r in results if r.skipped)

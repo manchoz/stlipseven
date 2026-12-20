@@ -44,6 +44,7 @@ from ..mtp import (
     query_tp7_midi_greet,
     switch_tp7_to_mtp_via_midi,
 )
+from ..runtime import prevent_idle_sleep
 from .contract import (
     OperationType,
     SourceMode,
@@ -804,41 +805,42 @@ class UIController:
         results: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         total = len(raw_paths)
-        for idx, raw_p in enumerate(raw_paths, start=1):
-            if self._cancel_event.is_set():
-                break
-            src = Path(str(raw_p)).expanduser().resolve()
-            emit(
-                UIStageEvent(
-                    operation="batch_repack",
-                    stage="backup",
-                    message=f"[{idx}/{total}] Repacking '{src.name}' -> .{raw_fmt}...",
-                    request_id=req_id,
-                ).to_dict()
-            )
-            try:
-                res = repack_fn(
-                    source_path=src,
-                    to_format=raw_fmt,
-                    output_dir=output_dir,
-                    force=force,
-                    delete_source=delete_source,
-                    threshold_db=threshold_db,
-                    include_silent=include_silent,
-                    profile=profile,
+        with prevent_idle_sleep("StlipSeven batch repack"):
+            for idx, raw_p in enumerate(raw_paths, start=1):
+                if self._cancel_event.is_set():
+                    break
+                src = Path(str(raw_p)).expanduser().resolve()
+                emit(
+                    UIStageEvent(
+                        operation="batch_repack",
+                        stage="backup",
+                        message=f"[{idx}/{total}] Repacking '{src.name}' -> .{raw_fmt}...",
+                        request_id=req_id,
+                    ).to_dict()
                 )
-                results.append(res.to_dict())
-            except Exception as exc:  # noqa: BLE001
-                errors.append({"path": str(src), "error": str(exc)})
-            emit(
-                UIProgressEvent(
-                    operation="batch_repack",
-                    stage="backup",
-                    fraction=idx / float(total),
-                    overall_fraction=idx / float(total),
-                    request_id=req_id,
-                ).to_dict()
-            )
+                try:
+                    res = repack_fn(
+                        source_path=src,
+                        to_format=raw_fmt,
+                        output_dir=output_dir,
+                        force=force,
+                        delete_source=delete_source,
+                        threshold_db=threshold_db,
+                        include_silent=include_silent,
+                        profile=profile,
+                    )
+                    results.append(res.to_dict())
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"path": str(src), "error": str(exc)})
+                emit(
+                    UIProgressEvent(
+                        operation="batch_repack",
+                        stage="backup",
+                        fraction=idx / float(total),
+                        overall_fraction=idx / float(total),
+                        request_id=req_id,
+                    ).to_dict()
+                )
 
         cancelled = self._cancel_event.is_set()
         emit(
@@ -1555,7 +1557,8 @@ class UIController:
         if _accepts_kwarg(download_fn, "on_progress"):
             kwargs["on_progress"] = _on_progress
 
-        local_path, tp7_file = download_fn(**kwargs)
+        with prevent_idle_sleep("StlipSeven TP-7 download"):
+            local_path, tp7_file = download_fn(**kwargs)
         self.state.wav_path = str(local_path)
         self.state.output_dir = str(dest_dir)
 
@@ -1629,7 +1632,8 @@ class UIController:
         if _accepts_kwarg(backup_tp7_fn, "on_file_progress"):
             kwargs["on_file_progress"] = _on_file_progress
 
-        results = backup_tp7_fn(**kwargs)
+        with prevent_idle_sleep("StlipSeven TP-7 backup"):
+            results = backup_tp7_fn(**kwargs)
         tracker.ensure_complete()
         self.state.output_dir = str(dest_dir)
 

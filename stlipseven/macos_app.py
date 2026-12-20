@@ -19,6 +19,7 @@ APP_NAME = "StlipSeven"
 APP_DISPLAY_NAME = "StlipSeven Field"
 APP_BUNDLE_NAME = "StlipSeven.app"
 DEFAULT_BUNDLE_ID = "com.stlipseven.field"
+TP7_BUNDLE_UTI = "com.stlipseven.tp7-bundle"
 
 
 def default_applications_dir() -> Path:
@@ -53,13 +54,13 @@ def _resolve_libpython_path() -> Path | None:
     return None
 
 
-def build_info_plist(
+def build_info_plist_dict(
     version: str = __version__,
     *,
     bundle_id: str = DEFAULT_BUNDLE_ID,
-) -> bytes:
-    """Build XML `Info.plist` bytes for `StlipSeven.app`."""
-    plist_data = {
+) -> dict[str, object]:
+    """Build the ``Info.plist`` dictionary for ``StlipSeven.app`` (shared by dev & PyInstaller builds)."""
+    return {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": APP_DISPLAY_NAME,
         "CFBundleExecutable": APP_NAME,
@@ -75,6 +76,17 @@ def build_info_plist(
         "LSMinimumSystemVersion": "12.0",
         "NSHighResolutionCapable": True,
         "NSSupportsAutomaticGraphicsSwitching": True,
+        "UTExportedTypeDeclarations": [
+            {
+                "UTTypeIdentifier": TP7_BUNDLE_UTI,
+                "UTTypeDescription": "StlipSeven TP-7 Backup Bundle",
+                "UTTypeConformsTo": ["com.apple.package", "public.composite-content"],
+                "UTTypeIconFile": "stlipseven.icns",
+                "UTTypeTagSpecification": {
+                    "public.filename-extension": ["tp7"],
+                },
+            }
+        ],
         "CFBundleDocumentTypes": [
             {
                 "CFBundleTypeName": "WAV Audio Recording",
@@ -88,6 +100,7 @@ def build_info_plist(
                 "CFBundleTypeRole": "Viewer",
                 "LSHandlerRank": "Owner",
                 "LSTypeIsPackage": True,
+                "LSItemContentTypes": [TP7_BUNDLE_UTI],
                 "CFBundleTypeExtensions": ["tp7"],
             },
             {
@@ -104,7 +117,19 @@ def build_info_plist(
             },
         ],
     }
-    return plistlib.dumps(plist_data, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def build_info_plist(
+    version: str = __version__,
+    *,
+    bundle_id: str = DEFAULT_BUNDLE_ID,
+) -> bytes:
+    """Build XML `Info.plist` bytes for `StlipSeven.app`."""
+    return plistlib.dumps(
+        build_info_plist_dict(version=version, bundle_id=bundle_id),
+        fmt=plistlib.FMT_XML,
+        sort_keys=True,
+    )
 
 
 _C_LAUNCHER_SOURCE = r"""
@@ -292,3 +317,88 @@ def uninstall_macos_app(dest_dir: str | Path | None = None) -> bool:
         shutil.rmtree(bundle_path)
         return True
     return False
+
+
+def _dir_is_in_path(directory: Path) -> bool:
+    resolved = str(directory.resolve())
+    path_env = os.environ.get("PATH", "")
+    for entry in path_env.split(os.pathsep):
+        if not entry:
+            continue
+        try:
+            if str(Path(entry).expanduser().resolve()) == resolved:
+                return True
+        except OSError:
+            if entry.rstrip(os.sep) == str(directory).rstrip(os.sep):
+                return True
+    return False
+
+
+def install_cli_symlink(
+    target_dir: str | Path | None = None,
+    *,
+    cli_path: str | Path | None = None,
+) -> tuple[Path, bool]:
+    """Install a ``stlipseven`` symlink into ``target_dir`` (or ``/usr/local/bin`` / ``~/.local/bin``).
+
+    Returns ``(symlink_path, dir_is_on_path)``.
+    """
+    from .runtime import cli_executable_path
+
+    source = Path(cli_path).expanduser().resolve() if cli_path else cli_executable_path()
+    if source is None or not source.exists():
+        raise FileNotFoundError("Could not locate the `stlipseven` CLI executable to link.")
+
+    candidates: list[Path]
+    if target_dir is not None:
+        candidates = [Path(target_dir).expanduser().resolve()]
+    else:
+        candidates = [Path("/usr/local/bin"), Path.home() / ".local" / "bin"]
+
+    last_error: OSError | None = None
+    for directory in candidates:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            link_path = directory / "stlipseven"
+            if link_path.is_symlink() or link_path.exists():
+                if link_path.is_dir() and not link_path.is_symlink():
+                    raise IsADirectoryError(f"Refusing to overwrite directory: {link_path}")
+                link_path.unlink()
+            link_path.symlink_to(source)
+            return (link_path, _dir_is_in_path(directory))
+        except OSError as exc:
+            last_error = exc
+            if target_dir is not None:
+                raise
+            continue
+
+    raise OSError(f"Could not install `stlipseven` symlink: {last_error}")
+
+
+def uninstall_cli_symlink(
+    target_dir: str | Path | None = None,
+    *,
+    cli_path: str | Path | None = None,
+) -> bool:
+    """Remove a ``stlipseven`` symlink if it points to the current CLI executable."""
+    from .runtime import cli_executable_path
+
+    source = Path(cli_path).expanduser().resolve() if cli_path else cli_executable_path()
+    dirs = (
+        [Path(target_dir).expanduser().resolve()]
+        if target_dir is not None
+        else [Path("/usr/local/bin"), Path.home() / ".local" / "bin"]
+    )
+    removed = False
+    for directory in dirs:
+        link_path = directory / "stlipseven"
+        if not link_path.is_symlink():
+            continue
+        try:
+            points_to = link_path.resolve()
+        except OSError:
+            points_to = None
+        if source is None or points_to == source:
+            link_path.unlink()
+            removed = True
+    return removed

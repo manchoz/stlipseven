@@ -39,6 +39,18 @@ Ableton Live (`.als`) and Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`) projec
 
 ## Installation
 
+### Native macOS App (`.dmg` / Homebrew Cask — no Python or Homebrew tools required)
+Download `StlipSeven-<version>-macos-arm64.dmg` (Apple Silicon) or `StlipSeven-<version>-macos-x86_64.dmg` (Intel) from [GitHub Releases](https://github.com/manchoz/stlipseven/releases), drag **StlipSeven.app** into **Applications**, or install via Homebrew Cask:
+
+```bash
+brew tap manchoz/stlipseven https://github.com/manchoz/stlipseven
+brew install --cask stlipseven
+```
+
+The standalone app bundles Python, PyQt6, `libmtp`, `mkvmerge`/`mkvextract`, `wavpack`/`wvunpack`, and `flac` inside `StlipSeven.app`, and shares one runtime for both the GUI and the `stlipseven` CLI (also installable from the app menu via **Install 'stlipseven' Command Line Tool…**).
+
+> **Note:** Until Developer ID notarization is enabled, first-time DMG launches may require right-click → **Open** (or `xattr -dr com.apple.quarantine /Applications/StlipSeven.app`).
+
 ### Using `uv` (recommended) or `pipx`
 ```bash
 # CLI & library only (zero external Python dependencies)

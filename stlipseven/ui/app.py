@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -392,6 +393,8 @@ def _format_size_compact(num_bytes: int) -> str:
 class StlipSevenFieldWindow(QMainWindow):
     """Field console window (Console 1120x650 & Compact 500x780)."""
 
+    _update_check_done = pyqtSignal(object, str)
+
     def __init__(
         self,
         controller: UIController | None = None,
@@ -488,6 +491,10 @@ class StlipSevenFieldWindow(QMainWindow):
                 break
         self._pending_initial_wav: Path | None = self._current_wav_path
         self._pending_initial_tp7: bool = bool(from_tp7)
+        self._quitting: bool = False
+        self._stay_alive_on_close: bool = False
+        self._update_check_in_flight: bool = False
+        self._update_check_done.connect(self._on_update_check_done)
 
         self.setWindowTitle("StlipSeven // Field — Archive Manager")
         self._build_ui()
@@ -1686,11 +1693,25 @@ class StlipSevenFieldWindow(QMainWindow):
                     self.extract_btn.setEnabled(False)
                 if hasattr(self, "_update_post_export_buttons"):
                     self._update_post_export_buttons()
+            if hasattr(self, "_maybe_notify_completion") and op in (
+                "tp7_backup",
+                "tp7_pull",
+                "batch_repack",
+                "batch_extract",
+            ):
+                self._maybe_notify_completion(op, None, error=oled_line)
             return
         if kind == "result":
             data = payload.get("data")
             if isinstance(data, dict):
                 self._handle_operation_result(op, data)
+                if hasattr(self, "_maybe_notify_completion") and op in (
+                    "tp7_backup",
+                    "tp7_pull",
+                    "batch_repack",
+                    "batch_extract",
+                ):
+                    self._maybe_notify_completion(op, data, error=None)
 
     def _handle_operation_result(self, op: str, data: dict[str, Any]) -> None:
         if op == "scan_library":
@@ -3016,10 +3037,20 @@ class StlipSevenFieldWindow(QMainWindow):
         )
         file_menu.addAction(about_act)
 
+        updates_act = QAction("Check for Updates...", self)
+        updates_act.setMenuRole(QAction.MenuRole.ApplicationSpecificRole)
+        updates_act.triggered.connect(self._check_for_updates)
+        file_menu.addAction(updates_act)
+
+        cli_act = QAction("Install 'stlipseven' Command Line Tool...", self)
+        cli_act.setMenuRole(QAction.MenuRole.ApplicationSpecificRole)
+        cli_act.triggered.connect(self._install_cli_tool)
+        file_menu.addAction(cli_act)
+
         quit_act = QAction("Quit StlipSeven Field", self)
         quit_act.setMenuRole(QAction.MenuRole.QuitRole)
         quit_act.setShortcut(QKeySequence("Ctrl+Q"))
-        quit_act.triggered.connect(lambda: QApplication.quit())
+        quit_act.triggered.connect(self._request_quit)
         file_menu.addAction(quit_act)
 
         view_menu = menu_bar.addMenu("View")
@@ -3048,6 +3079,118 @@ class StlipSevenFieldWindow(QMainWindow):
         front_act.triggered.connect(self._bring_to_front)
         window_menu.addAction(front_act)
 
+    def _maybe_notify_completion(
+        self,
+        op: str,
+        data: dict[str, Any] | None,
+        *,
+        error: str | None = None,
+    ) -> None:
+        if self.isActiveWindow():
+            return
+        from ..runtime import notify_desktop
+
+        if error:
+            notify_desktop("StlipSeven Field", error)
+            return
+        if not data:
+            return
+        if op == "tp7_backup":
+            backed = int(data.get("backed_up") or 0)
+            skipped = int(data.get("skipped") or 0)
+            notify_desktop("TP-7 Backup Complete", f"{backed} backed up, {skipped} skipped.")
+        elif op == "tp7_pull":
+            name = Path(str(data.get("local_path") or "recording.wav")).name
+            notify_desktop("TP-7 Download Complete", f"Downloaded {name}.")
+        elif op == "batch_repack":
+            ok = int(data.get("completed_count") or 0)
+            err = int(data.get("error_count") or 0)
+            fmt = str(data.get("to_format") or "").upper()
+            notify_desktop("Batch Repack Complete", f"{ok} ok, {err} failed ({fmt}).")
+        elif op == "batch_extract":
+            ok = int(data.get("completed_count") or 0)
+            err = int(data.get("error_count") or 0)
+            notify_desktop("Batch Extract Complete", f"{ok} ok, {err} failed.")
+
+    def _check_for_updates(self) -> None:
+        if self._update_check_in_flight:
+            return
+        self._update_check_in_flight = True
+        self.oled.set_stage("CHECKING FOR UPDATES...", accent="blue")
+
+        def _worker() -> None:
+            try:
+                from ..updates import check_for_updates
+
+                info = check_for_updates(__version__)
+                self._update_check_done.emit(info, "")
+            except Exception as exc:  # noqa: BLE001
+                self._update_check_done.emit(None, str(exc))
+
+        threading.Thread(target=_worker, name="stlipseven-update-check", daemon=True).start()
+
+    def _on_update_check_done(self, info: Any, error: str) -> None:
+        self._update_check_in_flight = False
+        if error:
+            self.oled.set_stage("UPDATE CHECK FAILED", accent="amber")
+            QMessageBox.warning(self, "Check for Updates", error)
+            return
+        if info is None:
+            return
+        if getattr(info, "has_update", False):
+            latest = getattr(info, "latest_version", "")
+            url = getattr(info, "dmg_url", None) or getattr(info, "release_url", "")
+            self.oled.set_stage(f"UPDATE AVAILABLE // v{latest}", accent="green")
+            reply = QMessageBox.question(
+                self,
+                "Update Available",
+                f"StlipSeven v{latest} is available (you have v{__version__}).\n\n"
+                "Open the release page to download it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes and url:
+                QDesktopServices.openUrl(QUrl(str(url)))
+        else:
+            self.oled.set_stage(f"UP TO DATE // v{__version__}", accent="green")
+            QMessageBox.information(
+                self,
+                "Check for Updates",
+                f"You are running the latest version (v{__version__}).",
+            )
+
+    def _install_cli_tool(self) -> None:
+        from ..macos_app import install_cli_symlink
+
+        try:
+            link_path, in_path = install_cli_symlink()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(
+                self,
+                "Install Command Line Tool",
+                f"Could not install the `stlipseven` CLI tool:\n\n{exc}",
+            )
+            return
+
+        note = (
+            "You can now run `stlipseven` from any Terminal window."
+            if in_path
+            else f"Add `{link_path.parent}` to your PATH to run `stlipseven` by name."
+        )
+        QMessageBox.information(
+            self,
+            "Command Line Tool Installed",
+            f"Installed symlink:\n{link_path}\n\n{note}",
+        )
+
+    def _request_quit(self) -> None:
+        self._quitting = True
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.quit()
+        else:
+            self.close()
+
     def _bring_to_front(self) -> None:
         if self.isMinimized():
             self.showNormal()
@@ -3057,6 +3200,12 @@ class StlipSevenFieldWindow(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event: Any) -> None:
+        if self._stay_alive_on_close and not self._quitting:
+            self._save_preferences()
+            self.hide()
+            if event is not None and hasattr(event, "ignore"):
+                event.ignore()
+            return
         self._shutdown_worker()
         super().closeEvent(event)
 
@@ -3116,6 +3265,11 @@ def run_ui_app(
         output_dir=output_dir,
         wav_path=wav_path,
     )
+    is_macos_cocoa = sys.platform == "darwin" and app.platformName() == "cocoa"
+    if is_macos_cocoa:
+        app.setQuitOnLastWindowClosed(False)
+        window._stay_alive_on_close = True
+
     app_event_filter = _MacOSAppEventFilter(window)
     app.installEventFilter(app_event_filter)
 
@@ -3123,7 +3277,11 @@ def run_ui_app(
     prev_sigint_handler: Any = None
     installed_sigint_handler = False
 
-    app.aboutToQuit.connect(window._shutdown_worker)
+    def _on_about_to_quit() -> None:
+        window._quitting = True
+        window._shutdown_worker()
+
+    app.aboutToQuit.connect(_on_about_to_quit)
 
     sigint_timer = QTimer(window)
     sigint_timer.setInterval(200)
@@ -3133,6 +3291,7 @@ def run_ui_app(
     def _on_sigint(_signum: int, _frame: Any) -> None:
         nonlocal interrupted
         interrupted = True
+        window._quitting = True
         sigint_timer.stop()
         window._shutdown_worker()
         window.close()
@@ -3151,14 +3310,16 @@ def run_ui_app(
         rc = int(app.exec())
     except KeyboardInterrupt:
         interrupted = True
+        window._quitting = True
         window._shutdown_worker()
         window.close()
     finally:
         sigint_timer.stop()
         app.removeEventFilter(app_event_filter)
+        window._quitting = True
         window._shutdown_worker()
         try:
-            app.aboutToQuit.disconnect(window._shutdown_worker)
+            app.aboutToQuit.disconnect(_on_about_to_quit)
         except (TypeError, RuntimeError):
             pass
         if installed_sigint_handler:
