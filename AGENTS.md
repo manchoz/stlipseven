@@ -133,3 +133,17 @@ When executing `/learn` or updating docs at task completion, obey strict token-b
 - **APFS case-safe CLI shim:** Use `Contents/MacOS/stlipseven-cli` exporting `STLIPSEVEN_CLI_MODE=1` (popped immediately in `launcher.main()` so `stlipseven ui` does not recurse); `should_dispatch_cli()` matches case-sensitively.
 - **PyInstaller absolute imports:** Entry-point `stlipseven/launcher.py` must use absolute imports (`from stlipseven.cli import main`, `from stlipseven.ui import main`), never relative imports.
 - **Frozen precedence & sandboxed builds:** `find_audio_binary()`, `find_mtp_binary()`, and `_load_libmtp()` check `runtime.find_bundled_*` first. Pass `PYINSTALLER_CONFIG_DIR=/tmp/pyinstaller_cache` in sandboxed builds; run only `hdiutil create` outside the sandbox if needed.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked in `manchoz/stlipseven` GitHub Issues via `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Uses `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
