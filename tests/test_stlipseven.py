@@ -13,6 +13,7 @@ import os
 import plistlib
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -61,6 +62,101 @@ from stlipseven.mtp import (
     select_tp7_files,
 )
 
+# ---------------------------------------------------------------------------
+# Synthetic X8 session fixtures (issue #2). Independent mono/stereo WAVs with a
+# BWF bext chunk so discovery can validate originator + time reference.
+# ---------------------------------------------------------------------------
+
+_X8_ORIGINATOR = "TASCAM X8"
+_X8_TIME_REF = 881600796
+
+
+def _bext_chunk(originator: str, time_ref: int | None, description: str = "") -> bytes:
+    """Build a 602-byte BWF bext chunk matching audio._parse_bext_chunk layout."""
+    body = bytearray(602)
+
+    def _put(offset: int, length: int, text: str) -> None:
+        raw = text.encode("utf-8")[:length]
+        body[offset : offset + len(raw)] = raw
+
+    _put(0, 256, description)
+    _put(256, 32, originator)
+    _put(320, 10, "2026-09-24")
+    _put(330, 8, "12:00:00")
+    if time_ref is not None:
+        struct.pack_into("<I", body, 338, time_ref & 0xFFFFFFFF)
+        struct.pack_into("<I", body, 342, (time_ref >> 32) & 0xFFFFFFFF)
+    struct.pack_into("<H", body, 346, 2)  # bext version
+    return b"bext" + struct.pack("<I", len(body)) + bytes(body)
+
+
+def _write_x8_wav(
+    path: Path,
+    channels: int,
+    *,
+    sample_rate: int = 44100,
+    bit_depth: int = 24,
+    frames: int = 1000,
+    originator: str | None = _X8_ORIGINATOR,
+    time_ref: int | None = _X8_TIME_REF,
+    silent: bool = False,
+    float_fmt: bool = False,
+    rf64: bool = False,
+    write_bext: bool = True,
+) -> Path:
+    """Write a deterministic synthetic recorder WAV (optionally BWF/RF64/float)."""
+    sampwidth = bit_depth // 8
+    block_align = channels * sampwidth
+    byte_rate = sample_rate * block_align
+    data_size = frames * block_align
+    audio_fmt = 0x0003 if float_fmt else 0x0001
+    fmt = struct.pack(
+        "<HHIIHH", audio_fmt, channels, sample_rate, byte_rate, block_align, bit_depth
+    )
+    if silent:
+        payload = b"\x00" * data_size
+    else:
+        payload = bytes((i * 7 + 3) % 251 + 1 for i in range(data_size))
+    bext = _bext_chunk(originator or "", time_ref) if write_bext else b""
+    if rf64:
+        riff_size = 4 + (8 + 28) + (8 + 16) + len(bext) + (8 + data_size)
+        ds64 = struct.pack("<QQQ", riff_size, data_size, frames) + b"\x00" * 4
+        header = struct.pack("<4sI4s", b"RF64", 0xFFFFFFFF, b"WAVE")
+        header += b"ds64" + struct.pack("<I", 28) + ds64
+        fmt_chunk = b"fmt " + struct.pack("<I", 16) + fmt
+        data_chunk = b"data" + struct.pack("<I", 0xFFFFFFFF) + payload
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(header + fmt_chunk + bext + data_chunk)
+        return path
+    riff_size = 4 + (8 + 16) + len(bext) + (8 + data_size)
+    header = struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE")
+    fmt_chunk = b"fmt " + struct.pack("<I", 16) + fmt
+    data_chunk = b"data" + struct.pack("<I", data_size) + payload
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + fmt_chunk + bext + data_chunk)
+    return path
+
+
+class _TtyInput(io.StringIO):
+    """A stdin stand-in that reports itself as an interactive TTY."""
+
+    def isatty(self) -> bool:  # noqa: D401
+        return True
+
+
+def _run_cli_session(argv: list[str], stdin: io.StringIO | None = None) -> tuple[int, str, str]:
+    """Run cli_main with captured stdout/stderr and an optional patched stdin."""
+    out, err = io.StringIO(), io.StringIO()
+    old_stdin = sys.stdin
+    if stdin is not None:
+        sys.stdin = stdin
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli_main(argv)
+    finally:
+        sys.stdin = old_stdin
+    return rc, out.getvalue(), err.getvalue()
+
 
 class TestStlipSeven(unittest.TestCase):
     def setUp(self) -> None:
@@ -81,6 +177,250 @@ class TestStlipSeven(unittest.TestCase):
         else:
             os.environ["STLIPSEVEN_NO_CONFIG"] = self._prev_no_cfg_env
         self._tmp.cleanup()
+
+    # ------------------------------------------------------------------
+    # Session discovery & plan review (issue #2, parent #1)
+    # ------------------------------------------------------------------
+
+    def _make_valid_x8_project(self, folder: Path, prefix: str = "260924_0038") -> Path:
+        """Three aligned stereo pairs + an excluded MIX, all sharing BWF timing."""
+        for pair in ("1-2", "3-4", "5-6"):
+            _write_x8_wav(folder / f"{prefix}_{pair}.WAV", channels=2)
+        _write_x8_wav(folder / f"{prefix}_MIX.WAV", channels=2)
+        return folder
+
+    def test_session_create_discovery_and_plan_review(self) -> None:
+        """Discovery groups by (folder, prefix); plan shows tracks/layout/fingerprints; MIX excluded."""
+        root = self.tmp_dir / "x8root"
+        self._make_valid_x8_project(root / "takeA", prefix="260924_0038")
+        # A different take (different prefix) in the same folder stays separate.
+        _write_x8_wav(root / "takeA" / "260924_0039_1.WAV", channels=1)
+        # Identical prefix in a different folder is NOT merged across the boundary.
+        self._make_valid_x8_project(root / "takeB", prefix="260924_0038")
+
+        out_dir = self.tmp_dir / "session_out"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        # Non-TTY aborts (rc != 0) but still displays the plan and writes nothing.
+        self.assertNotEqual(rc, 0)
+        self.assertIn("interactive confirmation", err)
+        plan = json.loads(out)
+        self.assertEqual(plan["schema"], "stlipseven.session-plan")
+        self.assertEqual(plan["schema_version"], 1)
+        self.assertEqual(plan["output_dir"], str(out_dir.resolve()))
+
+        # Three projects: takeA/0038, takeA/0039, takeB/0038 (no cross-folder merge).
+        self.assertEqual(plan["project_count"], 3)
+        by_key = {(p["folder"], p["prefix"]): p for p in plan["projects"]}
+        self.assertEqual(len(by_key), 3)
+
+        proj = by_key[(str((root / "takeA").resolve()), "260924_0038")]
+        self.assertTrue(proj["valid"], proj["errors"])
+        # MIX excluded by default; three stereo pairs selected.
+        selected = proj["selected_tracks"]
+        self.assertEqual([t["logical_name"] for t in selected], ["Track 1-2", "Track 3-4", "Track 5-6"])
+        self.assertEqual([t["layout"] for t in selected], ["stereo", "stereo", "stereo"])
+        self.assertEqual([t["channels"] for t in selected], [2, 2, 2])
+        self.assertEqual([t["role"] for t in proj["excluded_sources"]], ["mix"])
+        # Logical mapping + fingerprints + intended output path present.
+        for track in selected:
+            self.assertTrue(track["track_id"].startswith("track-"))
+            self.assertEqual(len(track["fingerprint_sha256"]), 64)
+            self.assertEqual(track["frame_count"], 1000)
+            self.assertEqual(track["bwf_time_reference"], _X8_TIME_REF)
+            self.assertEqual(track["sample_rate"], 44100)
+            self.assertEqual(track["bit_depth"], 24)
+        self.assertEqual(
+            proj["output_path"], str(out_dir.resolve() / "260924_0038.mka")
+        )
+        self.assertEqual(proj["validation"]["alignment"], "pass")
+        # No archives or plan artifacts written.
+        self.assertEqual(list(root.rglob("*.mka")), [])
+
+        # Mixed mono/stereo: mono channels are never paired or duplicated.
+        mixed = self.tmp_dir / "mixed"
+        _write_x8_wav(mixed / "TASCAM_0001_1.WAV", channels=1)
+        _write_x8_wav(mixed / "TASCAM_0001_2.WAV", channels=1)
+        _write_x8_wav(mixed / "TASCAM_0001_3-4.WAV", channels=2)
+        rc, out, _ = _run_cli_session(["session", "create", str(mixed)], stdin=io.StringIO(""))
+        proj = json.loads(out)["projects"][0]
+        self.assertTrue(proj["valid"], proj["errors"])
+        layouts = {t["logical_name"]: t["layout"] for t in proj["selected_tracks"]}
+        self.assertEqual(layouts, {"Track 1": "mono", "Track 2": "mono", "Track 3-4": "stereo"})
+        self.assertEqual([t["channels"] for t in proj["selected_tracks"]], [1, 1, 2])
+
+        # Numbering gaps and silent tracks are retained.
+        gaps = self.tmp_dir / "gaps"
+        _write_x8_wav(gaps / "TASCAM_0007_1.WAV", channels=1)
+        _write_x8_wav(gaps / "TASCAM_0007_5.WAV", channels=1, silent=True)
+        rc, out, _ = _run_cli_session(["session", "create", str(gaps)], stdin=io.StringIO(""))
+        proj = json.loads(out)["projects"][0]
+        self.assertTrue(proj["valid"], proj["errors"])
+        self.assertEqual([t["track_numbers"] for t in proj["selected_tracks"]], [[1], [5]])
+
+    def test_session_create_topology_validation(self) -> None:
+        """Duplicate/invalid/out-of-range/channel-mismatch/MIX-only fail closed with no writes."""
+
+        def plan_for(setup) -> dict:
+            folder = Path(tempfile.mkdtemp(prefix="topo_", dir=self.tmp_dir))
+            setup(folder)
+            rc, out, err = _run_cli_session(["session", "create", str(folder)], stdin=io.StringIO(""))
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(list(folder.rglob("*.mka")), [])
+            return json.loads(out)["projects"][0]
+
+        # Duplicate track assignment (mono 1 + pair 1-2 both claim track 1).
+        proj = plan_for(lambda f: (
+            _write_x8_wav(f / "P_1.WAV", channels=1),
+            _write_x8_wav(f / "P_1-2.WAV", channels=2),
+        ))
+        self.assertFalse(proj["valid"])
+        self.assertTrue(any("duplicate assignment of track 1" in e for e in proj["errors"]), proj["errors"])
+
+        # Invalid pairing (2-3 is not an allowed stereo link).
+        proj = plan_for(lambda f: _write_x8_wav(f / "P_2-3.WAV", channels=2))
+        self.assertFalse(proj["valid"])
+        self.assertTrue(any("invalid stereo pairing" in e for e in proj["errors"]), proj["errors"])
+
+        # Out-of-range track number.
+        proj = plan_for(lambda f: _write_x8_wav(f / "P_7.WAV", channels=1))
+        self.assertFalse(proj["valid"])
+        self.assertTrue(any("out of range" in e for e in proj["errors"]), proj["errors"])
+
+        # Filename/channel-count mismatch (mono name, stereo file).
+        proj = plan_for(lambda f: _write_x8_wav(f / "P_1.WAV", channels=2))
+        self.assertFalse(proj["valid"])
+        self.assertTrue(any("channel" in e for e in proj["errors"]), proj["errors"])
+
+        # MIX-only project (no non-MIX input track).
+        proj = plan_for(lambda f: _write_x8_wav(f / "P_MIX.WAV", channels=2))
+        self.assertFalse(proj["valid"])
+        self.assertTrue(any("no non-MIX input track" in e for e in proj["errors"]), proj["errors"])
+
+    def test_session_create_alignment_envelope_and_originator(self) -> None:
+        """Rate/format/timing/frame mismatches, float/RF64/bad-rate, and originator issues fail closed."""
+
+        def plan_for(setup) -> dict:
+            folder = Path(tempfile.mkdtemp(prefix="align_", dir=self.tmp_dir))
+            setup(folder)
+            rc, out, _ = _run_cli_session(["session", "create", str(folder)], stdin=io.StringIO(""))
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(list(folder.rglob("*.mka")), [])
+            return json.loads(out)["projects"][0]
+
+        def two_mono(f: Path, **kw) -> None:
+            _write_x8_wav(f / "P_1.WAV", channels=1, **kw)
+            _write_x8_wav(f / "P_2.WAV", channels=1, **kw)
+
+        # Conflicting BWF time references.
+        proj = plan_for(lambda f: (
+            _write_x8_wav(f / "P_1.WAV", channels=1, time_ref=100),
+            _write_x8_wav(f / "P_2.WAV", channels=1, time_ref=200),
+        ))
+        self.assertTrue(any("conflicting BWF time references" in e for e in proj["errors"]), proj["errors"])
+
+        # Unequal frame counts.
+        proj = plan_for(lambda f: (
+            _write_x8_wav(f / "P_1.WAV", channels=1, frames=1000),
+            _write_x8_wav(f / "P_2.WAV", channels=1, frames=2000),
+        ))
+        self.assertTrue(any("unequal frame counts" in e for e in proj["errors"]), proj["errors"])
+
+        # Sample-rate mismatch.
+        proj = plan_for(lambda f: (
+            _write_x8_wav(f / "P_1.WAV", channels=1, sample_rate=44100),
+            _write_x8_wav(f / "P_2.WAV", channels=1, sample_rate=48000),
+        ))
+        self.assertTrue(any("conflicting sample rates" in e for e in proj["errors"]), proj["errors"])
+
+        # Missing BWF time reference (no bext chunk) fails closed; the
+        # common-start override is a manual plan-edit feature, not automatic.
+        proj = plan_for(lambda f: two_mono(f, write_bext=False))
+        self.assertTrue(any("missing BWF time reference" in e for e in proj["errors"]), proj["errors"])
+
+        # 32-bit float rejected by the input envelope.
+        proj = plan_for(lambda f: two_mono(f, float_fmt=True, bit_depth=32))
+        self.assertTrue(any("sample format" in e or "bit depth" in e for e in proj["errors"]), proj["errors"])
+
+        # Unsupported sample rate rejected.
+        proj = plan_for(lambda f: two_mono(f, sample_rate=22050))
+        self.assertTrue(any("sample rate" in e and "not supported" in e for e in proj["errors"]), proj["errors"])
+
+        # RF64 (>4 GiB) rejected.
+        proj = plan_for(lambda f: two_mono(f, rf64=True))
+        self.assertTrue(any("RF64" in e for e in proj["errors"]), proj["errors"])
+
+        # Missing originator fails closed.
+        proj = plan_for(lambda f: two_mono(f, originator=None))
+        self.assertTrue(any("missing BWF originator" in e for e in proj["errors"]), proj["errors"])
+
+        # Conflicting originators fail closed.
+        proj = plan_for(lambda f: (
+            _write_x8_wav(f / "P_1.WAV", channels=1, originator="TASCAM X8"),
+            _write_x8_wav(f / "P_2.WAV", channels=1, originator="Other Recorder"),
+        ))
+        self.assertTrue(any("conflicting BWF originators" in e for e in proj["errors"]), proj["errors"])
+
+        # Extra non-single-pass material sharing the prefix fails closed.
+        proj = plan_for(lambda f: (
+            _write_x8_wav(f / "P_1.WAV", channels=1),
+            _write_x8_wav(f / "P_2.WAV", channels=1),
+            _write_x8_wav(f / "P_1_take2.WAV", channels=1),
+        ))
+        self.assertTrue(any("non-single-pass material" in e for e in proj["errors"]), proj["errors"])
+
+    def test_session_create_cli_safety_and_registration(self) -> None:
+        """Interactive reject/accept, non-TTY, shorthand preservation, help, and completions."""
+        root = self.tmp_dir / "safe"
+        self._make_valid_x8_project(root)
+
+        # Interactive rejection exits cleanly (rc 0) and writes nothing.
+        rc, out, err = _run_cli_session(["session", "create", str(root)], stdin=_TtyInput("n\n"))
+        self.assertEqual(rc, 0)
+        self.assertIn("Aborted", out + err)
+        self.assertEqual(list(root.rglob("*.mka")), [])
+
+        # Interactive acceptance fails closed (creation is a later ticket): no writes.
+        rc, out, err = _run_cli_session(["session", "create", str(root)], stdin=_TtyInput("y\n"))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("not yet available", err)
+        self.assertEqual(list(root.rglob("*.mka")), [])
+
+        # Missing folder is an actionable error, not a traceback.
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(self.tmp_dir / "does_not_exist")], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("not found", err)
+
+        # `session` is a registered subcommand (not swallowed by bare-path shorthand),
+        # and the bare-path shorthand still routes a WAV to `inspect`.
+        rc, _, err = _run_cli_session(["session"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 2)
+        self.assertIn("session subcommand", err)
+        demo = self.tmp_dir / "shorthand.wav"
+        generate_demo_tp7_wav(demo, duration_seconds=0.2, active_pairs=(1,))
+        rc, out, _ = _run_cli_session([str(demo), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0)
+        self.assertIn("active_pair_count", out)
+
+        # Help and bash/zsh/fish completions expose `session` without breaking others.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["help"])
+        self.assertEqual(rc, 0)
+        self.assertIn("stlipseven session", buf.getvalue())
+        for shell in ("bash", "zsh", "fish"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(["completions", shell])
+            self.assertEqual(rc, 0)
+            script = buf.getvalue()
+            self.assertIn("session", script)
+            self.assertIn("create", script)
+            for subcmd in ("inspect", "tp7", "backup", "repack"):
+                self.assertIn(subcmd, script)
 
     def test_12ch_wav_analysis_and_6_stereo_pairs(self) -> None:
         """12-channel WAV is analyzed as 6 stereo pairs, distinguishing active audio, analog noise floor, and digital zero."""

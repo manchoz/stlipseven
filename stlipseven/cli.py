@@ -59,6 +59,7 @@ from .mtp import (
     list_tp7_wav_files,
     query_tp7_midi_greet,
 )
+from .session import SessionError, discover_session_plan
 from .ui import add_ui_arguments, launch_from_namespace
 
 
@@ -930,7 +931,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         choices=list(_EXAMPLE_SECTIONS.keys()),
         default=None,
-        help="Optional topic to filter examples ('extract', 'backup', 'inspect', 'tp7', 'ui', 'config', 'completions', 'legacy').",
+        help="Optional topic to filter examples ('extract', 'backup', 'inspect', 'tp7', 'ui', 'config', 'completions', 'legacy', 'session').",
     )
 
     # 9. `config` subcommand
@@ -949,6 +950,43 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Output as machine-readable JSON.",
+    )
+
+    # 12. `session` subcommand (independent field-recorder WAVs -> session archives)
+    p_session = subparsers.add_parser(
+        "session",
+        help="Discover, validate, and review multi-file field-recorder session projects (e.g. Tascam X8).",
+        description=(
+            "Work with independent field-recorder WAVs (one file per track) as a single "
+            "session. 'create' discovers recorder projects, validates topology/formats/"
+            "alignment, and displays a reviewable JSON session plan. No archives are "
+            "written by this release; creation on approval arrives in a later version."
+        ),
+    )
+    session_sub = p_session.add_subparsers(dest="session_command")
+    p_session_create = session_sub.add_parser(
+        "create",
+        help="Discover recorder projects under a folder and display a reviewable session plan (writes nothing).",
+    )
+    p_session_create.add_argument(
+        "folder",
+        help="Folder to scan (recursively) for recorder projects (X8 layouts).",
+    )
+    p_session_create.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="Destination directory for session archives (default: saved config backup_output_dir or home).",
+    )
+    p_session_create.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore saved config.json and use built-in defaults.",
+    )
+    p_session_create.add_argument(
+        "--json",
+        action="store_true",
+        help="Output the session plan as JSON (the plan is always printed as JSON).",
     )
 
     return parser
@@ -1804,6 +1842,13 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Override BPM and key, and enable Ableton clip warping", "stlipseven legacy daw recording.wav --bpm 124 -k \"F minor\" --warp"),
         ),
     ),
+    "session": (
+        "Session Archives for Independent Field-Recorder WAVs (e.g. Tascam X8)",
+        (
+            ("Discover recorder projects and review the session plan (writes nothing)", "stlipseven session create ./recordings"),
+            ("Review the plan with an explicit output directory", "stlipseven session create ./recordings -o ./backups"),
+        ),
+    ),
 }
 
 
@@ -1927,6 +1972,71 @@ def _handle_help(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_session_create(args: argparse.Namespace) -> int:
+    """Review half of `session create <folder>`: discover, validate, display a
+    JSON plan, and confirm interactively. Writes no archives or plan artifacts."""
+    folder = Path(args.folder).expanduser()
+    if not folder.is_dir():
+        print(f"Error: folder not found or not a directory: {folder}", file=sys.stderr)
+        return 2
+    user_cfg = _effective_config(args)
+    raw_out = args.output_dir if args.output_dir else user_cfg.backup_output_dir
+    output_dir = Path(raw_out).expanduser().resolve() if raw_out else Path.home()
+
+    try:
+        plan = discover_session_plan(folder, output_dir)
+    except SessionError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"Error: cannot scan folder: {exc}", file=sys.stderr)
+        return 1
+
+    # Always display the reviewable plan as JSON on stdout.
+    print(json.dumps(plan.to_dict(), indent=2))
+
+    if not plan.projects:
+        print(f"No recorder projects discovered under {folder}.", file=sys.stderr)
+        return 0
+
+    # Fail closed: any validation error blocks approval and writes nothing.
+    if plan.has_errors:
+        for proj in plan.projects:
+            for err in proj.errors:
+                print(f"Error [{proj.project_id}]: {err}", file=sys.stderr)
+        print("Session plan has validation errors; no archives written.", file=sys.stderr)
+        return 1
+
+    # Confirmation requires an interactive TTY; non-TTY aborts without writing.
+    if not sys.stdin.isatty():
+        print(
+            "Error: 'session create' requires interactive confirmation of the plan. "
+            "Run in a TTY to review and confirm (non-interactive --yes arrives with "
+            "archive creation in a later release). No archives written.",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(
+        f"Review the plan above. Approve {len(plan.projects)} session project(s)? [y/N] ",
+        end="",
+        file=sys.stderr,
+    )
+    sys.stderr.flush()
+    answer = sys.stdin.readline().strip().lower()
+    if answer not in ("y", "yes"):
+        print("Aborted. No archives written.")
+        return 0
+
+    # Approved, but automatic creation on approval is a later ticket: fail closed.
+    print(
+        "Plan approved, but session archive creation is not yet available in this "
+        "release. No archives written.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
 
@@ -1941,6 +2051,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "backup",
         "restore",
         "repack",
+        "session",
         "demo-wav",
         "ui",
         "install-app",
@@ -1987,6 +2098,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_restore(args)
         if args.command == "repack":
             return _handle_repack(args)
+        if args.command == "session":
+            if getattr(args, "session_command", None) == "create":
+                return _handle_session_create(args)
+            print(
+                "Error: specify a session subcommand (e.g. 'stlipseven session create <folder>').",
+                file=sys.stderr,
+            )
+            return 2
         if args.command == "demo-wav":
             return _handle_demo_wav(args)
         if args.command == "ui":
