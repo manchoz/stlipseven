@@ -7,6 +7,8 @@ A `.mka` file is a lossless, single-file archive of one TP-7 multitrack WAV reco
 
 It is a plain, standard Matroska Audio file. Any Matroska tool can open it. No custom EBML elements are used.
 
+> **Scope note:** This spec covers legacy per-file backups (the `manifest.json` attachment). StlipSeven also writes *session archives* — `.mka` files with a versioned `session.json` attachment and one track per independent field-recorder WAV — via `session create` (issue #3). That is a separate format specified in `stlipseven/session_archive.py`; the two are distinguished by their attachment name, never by file suffix.
+
 ## 2. Terminology
 | Term | Meaning |
 |---|---|

@@ -1,0 +1,935 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 StlipSeven Contributors
+"""Session archive creation, read-back verification, and inspection (issue #3, parent #1).
+
+Completes the approved single-project path of `session create <folder>`: an
+approved plan (interactive acceptance or `--yes`) creates one lossless Matroska
+session archive per project in the same invocation, and `inspect` recognizes
+session archives by their `session.json` attachment (content-based dispatch,
+never suffix alone) and reports them read-only.
+
+Archive layout (v1)
+-------------------
+* Each selected source WAV becomes **one** Matroska audio track with its real
+  mono/stereo channel count (mkvmerge stores integer PCM as `A_PCM/INT/LIT`).
+  Audio is never flattened into an anonymous multichannel stream.
+* All tracks start at container timeline zero; the original BWF time reference
+  is preserved in the manifest (project `alignment` block and per track).
+* A separate, explicitly versioned `session.json` attachment
+  (``schema`` = ``stlipseven.session-archive``) carries logical-track identity,
+  integrity evidence, and metadata. The legacy `manifest.json` attachment is
+  **absent**; legacy archive formats are untouched.
+* Every logical track has a persistent ``track_id`` mapped to a valid, nonzero,
+  unique current container TrackUID (``container_track_uid``). Names and order
+  are informational only: read-back verification maps manifest tracks to
+  container tracks **by TrackUID** (via `mkvmerge -J`), never by position or
+  name, and proves sample-for-sample fidelity by re-hashing each extracted
+  track's audio payload against the manifest SHA-256 and frame count.
+
+Creation pipeline (two mkvmerge passes, all output staged beside the target)
+---------------------------------------------------------------------------
+1. Mux payload-faithful WAV copies (raw `fmt ` chunk + byte-exact audio
+   payload, plan order) with ``--track-name 0:<track_id>``. Metadata chunks
+   stay out of the mux input because mkvmerge's WAV demuxer rejects some
+   recorder header layouts (e.g. odd-sized chunks); they are preserved raw
+   in `session.json` instead.
+2. Identify the fresh container (`mkvmerge -J`) and bind each ``track_id`` to
+   its random TrackUID (verified nonzero/unique).
+3. Build `session.json` (schema-validated) and remux pass 1 with the manifest
+   attached. Remuxing a Matroska input preserves TrackUIDs (verified against
+   MKVToolNix v104), so the manifest mapping stays current.
+4. Read-back verify the staged archive (attachment scan, UID-based container
+   cross-check, mkvextract payload SHA-256 + frame counts). Any failure
+   discards the staging directory; nothing is published.
+5. Publish atomically with a no-clobber hard link (falling back to a
+   re-checked rename on filesystems without hard links). Existing outputs are
+   never overwritten and sources are never modified or deleted.
+
+Metadata preservation
+---------------------
+Raw per-track `bext`, `cue `/LIST, and `acid` chunks are preserved as base64
+(full chunk bytes including the 8-byte chunk header) alongside parsed fields:
+BWF description/originator/references/date/time/time-reference, bext version,
+UMID (hex), coding history, cue markers (with adtl labels), and ACID
+tempo/root. Unknown chunk types are not promised. **Metadata limit:** the
+preserved raw chunks of one track may total at most ``SESSION_METADATA_LIMIT_BYTES``
+(256 KiB); exceeding the limit fails creation rather than dropping metadata.
+The limit keeps `session.json` far below the 16 MiB stdlib EBML
+attachment-scan ceiling (`_MAX_MKA_ATTACHMENTS_BYTES`), so tool-free
+inspection always works.
+"""
+
+from __future__ import annotations
+
+import base64
+import errno
+import hashlib
+import json
+import os
+import shutil
+import struct
+import tempfile
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+from . import backup as _backup
+from .audio import WavFormatError, _read_wav_headers
+from .backup import BackupError
+from .models import sanitize_path_component
+from .session import SessionProject, SessionSource
+
+SESSION_ARCHIVE_SCHEMA = "stlipseven.session-archive"
+SESSION_ARCHIVE_SCHEMA_VERSION = 1
+SESSION_MANIFEST_NAME = "session.json"
+LEGACY_MANIFEST_NAME = "manifest.json"
+
+# Per-track cap on preserved raw metadata chunk bytes (header + payload).
+SESSION_METADATA_LIMIT_BYTES = 256 * 1024
+# session.json must stay well below the 16 MiB stdlib EBML attachment-scan cap.
+_MAX_SESSION_MANIFEST_BYTES = 8 * 1024 * 1024
+
+_HASH_CHUNK_BYTES = 1024 * 1024
+
+# RIFF chunk ids preserved raw (base64) in the session manifest.
+_PRESERVED_CHUNK_IDS = {
+    b"bext": "bext",
+    b"cue ": "cue",
+    b"LIST": "list",
+    b"acid": "acid",
+}
+
+_HEX_SHA256_LEN = 64
+
+
+class SessionArchiveError(BackupError):
+    """Actionable failure while creating, validating, or inspecting a session archive."""
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _require_session_tool(name: str) -> str:
+    """Session archives are `.mka` only: missing MKVToolNix is a hard, actionable error."""
+    found = _backup.find_audio_binary(name)
+    if not found:
+        raise SessionArchiveError(
+            f"MKVToolNix (`{name}`) is required to create session archives "
+            "(`.mka` only; there is no fallback format).\n"
+            "Install it via Homebrew with:\n"
+            "  brew install mkvtoolnix"
+        )
+    return found
+
+
+def _hash_payload(path: Path, data_offset: int, data_size: int) -> str:
+    """Streamed SHA-256 over a WAV data chunk (the audio payload)."""
+    digest = hashlib.sha256()
+    remaining = data_size
+    with path.open("rb") as fp:
+        fp.seek(data_offset)
+        while remaining > 0:
+            chunk = fp.read(min(_HASH_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def _identify_audio_tracks(mka_path: Path, mkvmerge: str) -> list[dict[str, Any]]:
+    """Return the audio track entries of `mkvmerge -J` for *mka_path*."""
+    proc = _backup._run_mkv_tool([mkvmerge, "-J", str(mka_path)], "mkvmerge identify")
+    try:
+        info = json.loads(proc.stdout)
+    except Exception as exc:
+        raise SessionArchiveError(
+            f"Cannot identify tracks in '{mka_path.name}': {exc}"
+        ) from exc
+    return [t for t in info.get("tracks", []) if t.get("type") == "audio"]
+
+
+# ---------------------------------------------------------------------------
+# RIFF chunk walking, raw metadata collection, and mux-ready payload copies
+# ---------------------------------------------------------------------------
+
+
+def _walk_riff_chunks(path: Path, filename: str) -> Iterator[tuple[bytes, int, int]]:
+    """Yield (chunk_id, chunk_header_offset, payload_size) for each RIFF chunk.
+
+    `chunk_header_offset` points at the 8-byte chunk header. Corrupt chunk
+    sizes (declared beyond EOF) fail closed. RF64 data chunks (0xFFFFFFFF)
+    stop the walk; RF64 inputs are rejected at discovery anyway.
+    """
+    file_size = path.stat().st_size
+    with path.open("rb") as fp:
+        header = fp.read(12)
+        if len(header) < 12:
+            raise SessionArchiveError(f"{filename}: file too short to be a WAV file.")
+        riff_id, _riff_size, wave_id = struct.unpack("<4sI4s", header)
+        if riff_id not in (b"RIFF", b"RF64", b"BW64") or wave_id != b"WAVE":
+            raise SessionArchiveError(f"{filename}: not a RIFF/RF64 WAVE file.")
+        while fp.tell() + 8 <= file_size:
+            chunk_hdr = fp.read(8)
+            if len(chunk_hdr) < 8:
+                break
+            chunk_id, chunk_size = struct.unpack("<4sI", chunk_hdr)
+            chunk_start = fp.tell() - 8
+            payload_start = fp.tell()
+            remaining_file = file_size - payload_start
+            if chunk_id == b"data":
+                if chunk_size == 0xFFFFFFFF:
+                    break
+                advance = min(chunk_size, remaining_file)
+            else:
+                if chunk_size > remaining_file:
+                    raise SessionArchiveError(
+                        f"{filename}: corrupt WAV chunk {chunk_id!r} "
+                        f"(declared size {chunk_size} exceeds file bounds)"
+                    )
+                advance = chunk_size
+            yield chunk_id, chunk_start, advance
+            next_pos = payload_start + advance + (advance & 1)
+            if next_pos <= payload_start or next_pos > file_size:
+                break
+            fp.seek(next_pos)
+
+
+def _collect_raw_metadata_chunks(path: Path, filename: str) -> dict[str, list[bytes]]:
+    """Return full raw bytes (header + payload) of the preserved chunk types,
+    keyed by normalized name. Enforces the per-track metadata limit: exceeding
+    it raises instead of dropping metadata."""
+    collected: dict[str, list[bytes]] = {}
+    budget = SESSION_METADATA_LIMIT_BYTES
+    with path.open("rb") as fp:
+        for chunk_id, chunk_start, payload_size in _walk_riff_chunks(path, filename):
+            normalized = _PRESERVED_CHUNK_IDS.get(chunk_id)
+            if normalized is None:
+                continue
+            total = 8 + payload_size
+            if total > budget:
+                raise SessionArchiveError(
+                    f"{filename}: preserved metadata chunk '{normalized}' totals "
+                    f"{total} bytes, exceeding the per-track session metadata limit "
+                    f"of {SESSION_METADATA_LIMIT_BYTES} bytes. Reduce the metadata "
+                    "or raise SESSION_METADATA_LIMIT_BYTES; metadata is never "
+                    "silently dropped."
+                )
+            budget -= total
+            fp.seek(chunk_start)
+            collected.setdefault(normalized, []).append(fp.read(total))
+    return collected
+
+
+def _write_mux_ready_wav(src_path: Path, header: dict[str, Any], out_path: Path, filename: str) -> None:
+    """Write a minimal mux-ready WAV: the raw `fmt ` chunk plus the byte-exact
+    audio payload. mkvmerge's WAV demuxer rejects some recorder header layouts
+    (e.g. odd-sized metadata chunks); all metadata is preserved raw in
+    session.json, so the mux input carries only format + untouched payload."""
+    fmt_raw: bytes | None = None
+    for chunk_id, chunk_start, payload_size in _walk_riff_chunks(src_path, filename):
+        if chunk_id == b"fmt ":
+            with src_path.open("rb") as fp:
+                fp.seek(chunk_start)
+                fmt_raw = fp.read(8 + payload_size)
+            break
+    if fmt_raw is None:
+        raise SessionArchiveError(f"{filename}: missing 'fmt ' chunk")
+    data_offset = int(header["data_offset"])
+    data_size = int(header["data_size"])
+    fmt_padded = fmt_raw + (b"\x00" if len(fmt_raw) % 2 else b"")
+    riff_size = 4 + len(fmt_padded) + 8 + data_size + (data_size & 1)
+    with src_path.open("rb") as src_fp, out_path.open("wb") as out_fp:
+        out_fp.write(struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE"))
+        out_fp.write(fmt_padded)
+        out_fp.write(b"data" + struct.pack("<I", data_size))
+        src_fp.seek(data_offset)
+        remaining = data_size
+        while remaining > 0:
+            chunk = src_fp.read(min(_HASH_CHUNK_BYTES, remaining))
+            if not chunk:
+                raise SessionArchiveError(
+                    f"{filename}: source truncated while copying the audio payload"
+                )
+            out_fp.write(chunk)
+            remaining -= len(chunk)
+        if data_size & 1:
+            out_fp.write(b"\x00")
+
+
+def _parse_bext_extras(raw_bext: bytes) -> dict[str, Any]:
+    """Parse bext version, UMID (hex), and coding history from raw chunk payload."""
+    extras: dict[str, Any] = {"version": None, "umid_hex": None, "coding_history": ""}
+    if len(raw_bext) >= 348:
+        (version,) = struct.unpack_from("<H", raw_bext, 346)
+        extras["version"] = version
+        if version >= 1 and len(raw_bext) >= 412:
+            umid = raw_bext[348:412]
+            if any(umid):
+                extras["umid_hex"] = umid.hex()
+    if len(raw_bext) > 602:
+        extras["coding_history"] = (
+            raw_bext[602:].decode("utf-8", errors="replace").strip("\x00").strip()
+        )
+    return extras
+
+
+def _build_track_metadata(header: dict[str, Any], raw: dict[str, list[bytes]]) -> dict[str, Any]:
+    """Assemble the per-track metadata block: raw base64 chunks + parsed fields."""
+    metadata: dict[str, Any] = {
+        "raw": {
+            name: [base64.b64encode(chunk).decode("ascii") for chunk in chunks]
+            for name, chunks in sorted(raw.items())
+        },
+        "bext": None,
+        "cue_markers": [c.to_dict() for c in header.get("cue_markers", [])],
+        "acid": None,
+    }
+    bwf = header.get("bwf")
+    if bwf is not None:
+        bext = bwf.to_dict()
+        raw_bext_list = raw.get("bext") or []
+        if raw_bext_list:
+            # Strip the 8-byte chunk header to reach the bext payload.
+            bext.update(_parse_bext_extras(raw_bext_list[0][8:]))
+        metadata["bext"] = bext
+    if header.get("metadata_bpm") is not None or header.get("metadata_root") is not None:
+        metadata["acid"] = {
+            "bpm": header.get("metadata_bpm"),
+            "root": header.get("metadata_root"),
+        }
+    return metadata
+
+
+# ---------------------------------------------------------------------------
+# session.json schema validation (explicit, never incidental key errors)
+# ---------------------------------------------------------------------------
+
+
+def _require(cond: bool, message: str, source: str) -> None:
+    if not cond:
+        raise SessionArchiveError(f"Invalid session manifest in '{source}': {message}")
+
+
+def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
+    """Explicitly validate a parsed session.json document against the v1 schema."""
+    _require(isinstance(data, dict), "top level must be a JSON object", source)
+    _require(
+        data.get("schema") == SESSION_ARCHIVE_SCHEMA,
+        f"schema must be {SESSION_ARCHIVE_SCHEMA!r} (got {data.get('schema')!r})",
+        source,
+    )
+    _require(
+        data.get("schema_version") == SESSION_ARCHIVE_SCHEMA_VERSION,
+        f"schema_version must be {SESSION_ARCHIVE_SCHEMA_VERSION} "
+        f"(got {data.get('schema_version')!r})",
+        source,
+    )
+    _require(
+        isinstance(data.get("project_id"), str) and bool(data["project_id"]),
+        "project_id must be a non-empty string",
+        source,
+    )
+    for key in ("sample_rate", "bit_depth", "frame_count", "metadata_limit_bytes"):
+        _require(
+            isinstance(data.get(key), int) and not isinstance(data.get(key), bool),
+            f"{key} must be an integer",
+            source,
+        )
+    _require(data["sample_rate"] > 0, "sample_rate must be positive", source)
+    _require(data["bit_depth"] > 0, "bit_depth must be positive", source)
+    _require(data["frame_count"] >= 0, "frame_count must be non-negative", source)
+    _require(
+        isinstance(data.get("sample_format"), str) and bool(data["sample_format"]),
+        "sample_format must be a non-empty string",
+        source,
+    )
+    alignment = data.get("alignment")
+    _require(isinstance(alignment, dict), "alignment must be an object", source)
+    _require(
+        isinstance(alignment.get("bwf_time_reference_samples"), int),
+        "alignment.bwf_time_reference_samples must be an integer",
+        source,
+    )
+    tracks = data.get("tracks")
+    _require(
+        isinstance(tracks, list) and len(tracks) > 0,
+        "tracks must be a non-empty array",
+        source,
+    )
+    seen_ids: set[str] = set()
+    seen_uids: set[int] = set()
+    for index, track in enumerate(tracks):
+        where = f"tracks[{index}]"
+        _require(isinstance(track, dict), f"{where} must be an object", source)
+        track_id = track.get("track_id")
+        _require(
+            isinstance(track_id, str) and bool(track_id),
+            f"{where}.track_id must be a non-empty string",
+            source,
+        )
+        _require(track_id not in seen_ids, f"duplicate track_id {track_id!r}", source)
+        seen_ids.add(track_id)
+        _require(
+            isinstance(track.get("logical_name"), str),
+            f"{where}.logical_name must be a string",
+            source,
+        )
+        _require(
+            isinstance(track.get("track_numbers"), list)
+            and all(isinstance(n, int) and not isinstance(n, bool) for n in track["track_numbers"]),
+            f"{where}.track_numbers must be an array of integers",
+            source,
+        )
+        layout = track.get("layout")
+        _require(layout in ("mono", "stereo"), f"{where}.layout must be 'mono' or 'stereo'", source)
+        channels = track.get("channels")
+        _require(
+            isinstance(channels, int) and not isinstance(channels, bool) and channels >= 1,
+            f"{where}.channels must be a positive integer",
+            source,
+        )
+        _require(
+            channels == (1 if layout == "mono" else 2),
+            f"{where}.channels ({channels}) contradicts layout {layout!r}",
+            source,
+        )
+        for key in ("sample_rate", "bit_depth", "frame_count"):
+            _require(
+                isinstance(track.get(key), int) and not isinstance(track.get(key), bool),
+                f"{where}.{key} must be an integer",
+                source,
+            )
+        _require(track["sample_rate"] > 0, f"{where}.sample_rate must be positive", source)
+        _require(track["bit_depth"] > 0, f"{where}.bit_depth must be positive", source)
+        _require(track["frame_count"] >= 0, f"{where}.frame_count must be non-negative", source)
+        digest = track.get("payload_sha256")
+        _require(
+            isinstance(digest, str)
+            and len(digest) == _HEX_SHA256_LEN
+            and all(c in "0123456789abcdef" for c in digest),
+            f"{where}.payload_sha256 must be 64 lowercase hex characters",
+            source,
+        )
+        _require(
+            isinstance(track.get("source_filename"), str) and bool(track["source_filename"]),
+            f"{where}.source_filename must be a non-empty string",
+            source,
+        )
+        uid = track.get("container_track_uid")
+        _require(
+            isinstance(uid, int) and not isinstance(uid, bool) and uid > 0,
+            f"{where}.container_track_uid must be a positive integer",
+            source,
+        )
+        _require(uid not in seen_uids, f"duplicate container_track_uid {uid}", source)
+        seen_uids.add(uid)
+        _require(
+            isinstance(track.get("container_track_number"), int)
+            and not isinstance(track.get("container_track_number"), bool)
+            and track["container_track_number"] > 0,
+            f"{where}.container_track_number must be a positive integer",
+            source,
+        )
+        bwf_tr = track.get("bwf_time_reference")
+        _require(
+            bwf_tr is None or (isinstance(bwf_tr, int) and not isinstance(bwf_tr, bool)),
+            f"{where}.bwf_time_reference must be an integer or null",
+            source,
+        )
+        _require(
+            isinstance(track.get("metadata"), dict),
+            f"{where}.metadata must be an object",
+            source,
+        )
+    return data
+
+
+def _parse_session_manifest(raw: bytes, source: str) -> dict[str, Any]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise SessionArchiveError(
+            f"Invalid session manifest in '{source}': session.json is not valid JSON ({exc})"
+        ) from exc
+    return _validate_session_manifest(data, source)
+
+
+def load_session_manifest(mka_path: Path) -> dict[str, Any]:
+    """Read + schema-validate the session.json attachment (stdlib EBML scan, no tools)."""
+    raw = _backup._read_mka_attachment(mka_path, SESSION_MANIFEST_NAME)
+    if raw is None:
+        raise SessionArchiveError(
+            f"Missing {SESSION_MANIFEST_NAME} attachment in '{mka_path}'; "
+            "not a StlipSeven session archive."
+        )
+    return _parse_session_manifest(raw, source=str(mka_path))
+
+
+def is_session_archive(path: str | Path) -> bool:
+    """Content-based detection: a file with a readable session.json attachment."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return False
+    return _backup._read_mka_attachment(p, SESSION_MANIFEST_NAME) is not None
+
+
+# ---------------------------------------------------------------------------
+# Read-back verification
+# ---------------------------------------------------------------------------
+
+
+def verify_session_archive(
+    mka_path: Path,
+    manifest: dict[str, Any] | None = None,
+    *,
+    verify_payloads: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Validate a session archive read-only. Returns (errors, checks).
+
+    The logical-to-container mapping is verified **by TrackUID** (never by
+    position, name, or assumed UID assignment). With `verify_payloads=True`
+    each track is extracted and its audio payload SHA-256 / frame count are
+    compared against the manifest (sample-for-sample proof).
+    """
+    errors: list[str] = []
+    checks: dict[str, str] = {}
+
+    # 1. Manifest attachment: present, parses, schema-valid; legacy absent.
+    raw = _backup._read_mka_attachment(mka_path, SESSION_MANIFEST_NAME)
+    if raw is None:
+        return [f"missing {SESSION_MANIFEST_NAME} attachment"], {"manifest_schema": "fail"}
+    if manifest is None:
+        try:
+            manifest = _parse_session_manifest(raw, source=str(mka_path))
+        except SessionArchiveError as exc:
+            return [str(exc)], {"manifest_schema": "fail"}
+    checks["manifest_schema"] = "pass"
+    if _backup._read_mka_attachment(mka_path, LEGACY_MANIFEST_NAME) is not None:
+        errors.append(
+            f"legacy {LEGACY_MANIFEST_NAME} attachment must be absent in a session archive"
+        )
+        checks["legacy_manifest_absent"] = "fail"
+    else:
+        checks["legacy_manifest_absent"] = "pass"
+
+    # 2. Container cross-check via mkvmerge -J (UID-based mapping).
+    mkvmerge = _backup.find_audio_binary("mkvmerge")
+    if mkvmerge is None:
+        checks["container_mapping"] = "skipped (MKVToolNix not installed)"
+        if verify_payloads:
+            errors.append("mkvmerge is required for container read-back verification")
+        return errors, checks
+
+    tracks = _identify_audio_tracks(mka_path, mkvmerge)
+    by_uid: dict[int, dict[str, Any]] = {}
+    for track in tracks:
+        props = track.get("properties") or {}
+        uid = props.get("uid")
+        if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+            if uid in by_uid:
+                errors.append(f"duplicate container TrackUID {uid}")
+            by_uid[uid] = track
+    expected_tracks = manifest["tracks"]
+    if len(tracks) != len(expected_tracks):
+        errors.append(
+            f"container has {len(tracks)} audio track(s) but the session manifest "
+            f"lists {len(expected_tracks)}"
+        )
+    for entry in expected_tracks:
+        track_id = entry["track_id"]
+        uid = entry["container_track_uid"]
+        container = by_uid.get(uid)
+        if container is None:
+            errors.append(
+                f"track '{track_id}': container TrackUID {uid} not found "
+                "(logical-to-container mapping is broken)"
+            )
+            continue
+        props = container.get("properties") or {}
+        if props.get("audio_channels") != entry["channels"]:
+            errors.append(
+                f"track '{track_id}': container channels {props.get('audio_channels')} "
+                f"!= manifest {entry['channels']}"
+            )
+        if props.get("audio_sampling_frequency") != entry["sample_rate"]:
+            errors.append(
+                f"track '{track_id}': container sample rate "
+                f"{props.get('audio_sampling_frequency')} != manifest {entry['sample_rate']}"
+            )
+        bits = props.get("audio_bits_per_sample")
+        if bits is not None and bits != entry["bit_depth"]:
+            errors.append(
+                f"track '{track_id}': container bit depth {bits} != manifest {entry['bit_depth']}"
+            )
+        expected_codec = (
+            "A_PCM/INT/LIT" if entry["sample_format"] == "pcm" else "A_PCM/FLOAT/IEEE"
+        )
+        if props.get("codec_id") != expected_codec:
+            errors.append(
+                f"track '{track_id}': container codec {props.get('codec_id')!r} "
+                f"!= expected {expected_codec!r}"
+            )
+        min_ts = props.get("minimum_timestamp")
+        if min_ts is not None and min_ts != 0:
+            errors.append(
+                f"track '{track_id}': does not start at timeline zero "
+                f"(minimum_timestamp={min_ts})"
+            )
+    checks["container_mapping"] = "fail" if errors else "pass"
+
+    # 3. Optional payload read-back: extract by UID-mapped track id and re-hash.
+    if verify_payloads:
+        mkvextract = _backup.find_audio_binary("mkvextract")
+        if mkvextract is None:
+            errors.append("mkvextract is required for payload read-back verification")
+            checks["payload_fidelity"] = "fail"
+            return errors, checks
+        payload_errors_before = len(errors)
+        with tempfile.TemporaryDirectory(prefix="stlipseven_session_verify_") as tmp_dir:
+            specs: list[tuple[int, Path, dict[str, Any]]] = []
+            for entry in expected_tracks:
+                container = by_uid.get(entry["container_track_uid"])
+                if container is None:
+                    continue
+                out_wav = Path(tmp_dir) / (
+                    sanitize_path_component(entry["track_id"], fallback="track") + ".wav"
+                )
+                specs.append((int(container["id"]), out_wav, entry))
+            if specs:
+                cmd = [mkvextract, str(mka_path), "tracks"]
+                cmd += [f"{track_id}:{out}" for track_id, out, _ in specs]
+                _backup._run_mkv_tool(cmd, "mkvextract (session read-back)")
+            for _track_id, out_wav, entry in specs:
+                tid = entry["track_id"]
+                if not out_wav.is_file():
+                    errors.append(f"track '{tid}': mkvextract produced no output")
+                    continue
+                try:
+                    with out_wav.open("rb") as fp:
+                        hdr = _read_wav_headers(fp)
+                except (OSError, WavFormatError) as exc:
+                    errors.append(f"track '{tid}': extracted track unreadable: {exc}")
+                    continue
+                if hdr["num_channels"] != entry["channels"]:
+                    errors.append(
+                        f"track '{tid}': extracted channels {hdr['num_channels']} "
+                        f"!= manifest {entry['channels']}"
+                    )
+                if hdr["sample_rate"] != entry["sample_rate"]:
+                    errors.append(
+                        f"track '{tid}': extracted sample rate {hdr['sample_rate']} "
+                        f"!= manifest {entry['sample_rate']}"
+                    )
+                if hdr["bit_depth"] != entry["bit_depth"]:
+                    errors.append(
+                        f"track '{tid}': extracted bit depth {hdr['bit_depth']} "
+                        f"!= manifest {entry['bit_depth']}"
+                    )
+                digest = _hash_payload(out_wav, int(hdr["data_offset"]), int(hdr["data_size"]))
+                if digest != entry["payload_sha256"]:
+                    errors.append(
+                        f"track '{tid}': payload SHA-256 mismatch after read-back "
+                        "(archive is not sample-for-sample identical to the source)"
+                    )
+                block_align = int(hdr["block_align"] or 0)
+                frames = int(hdr["data_size"]) // block_align if block_align > 0 else 0
+                if frames != entry["frame_count"]:
+                    errors.append(
+                        f"track '{tid}': extracted frame count {frames} "
+                        f"!= manifest {entry['frame_count']}"
+                    )
+        checks["payload_fidelity"] = "fail" if len(errors) > payload_errors_before else "pass"
+    return errors, checks
+
+
+# ---------------------------------------------------------------------------
+# Creation
+# ---------------------------------------------------------------------------
+
+
+def _build_track_entry(src: SessionSource) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Re-read one source at creation time, prove it matches the reviewed plan,
+    and build its manifest track entry (without container UID fields yet).
+
+    Returns (track_entry, parsed_header); the header drives the mux-ready copy.
+    """
+    path = src.path
+    try:
+        with path.open("rb") as fp:
+            header = _read_wav_headers(fp)
+    except (OSError, WavFormatError) as exc:
+        raise SessionArchiveError(
+            f"{src.filename}: cannot re-read source at creation time: {exc}"
+        ) from exc
+    digest = _hash_payload(path, int(header["data_offset"]), int(header["data_size"]))
+    if digest != src.fingerprint_sha256:
+        raise SessionArchiveError(
+            f"{src.filename}: source audio changed since plan review (SHA-256 mismatch); "
+            "re-run 'session create' to review a fresh plan"
+        )
+    block_align = int(header["block_align"] or 0)
+    frames = int(header["data_size"]) // block_align if block_align > 0 else 0
+    if frames != src.num_frames:
+        raise SessionArchiveError(
+            f"{src.filename}: source frame count changed since plan review "
+            f"({frames} != {src.num_frames}); re-run 'session create'"
+        )
+    raw_chunks = _collect_raw_metadata_chunks(path, src.filename)
+    entry = {
+        "track_id": src.track_id,
+        "logical_name": src.logical_name,
+        "track_numbers": list(src.track_numbers),
+        "layout": src.layout,
+        "channels": int(header["num_channels"]),
+        "sample_rate": int(header["sample_rate"]),
+        "bit_depth": int(header["bit_depth"]),
+        "sample_format": header["sample_format"],
+        "frame_count": frames,
+        "payload_sha256": digest,
+        "source_filename": src.filename,
+        "bwf_time_reference": src.bwf_time_reference,
+        "bwf_originator": src.bwf_originator,
+        "metadata": _build_track_metadata(header, raw_chunks),
+    }
+    return entry, header
+
+
+def create_session_archive(
+    project: SessionProject,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+) -> Path:
+    """Create one validated `.mka` session archive for an approved project.
+
+    Atomic, never overwrites an existing output, never modifies sources, and
+    discards all temporary output when any write or read-back validation fails.
+    Returns the published archive path.
+    """
+    if not project.sources:
+        raise SessionArchiveError(
+            f"project '{project.project_id}' has no selected tracks to archive"
+        )
+    target = project.output_path
+    if target.exists():
+        raise SessionArchiveError(
+            f"refusing to overwrite existing session archive: {target} "
+            "(session archives are never overwritten; choose a fresh output directory)"
+        )
+    mkvmerge = _require_session_tool("mkvmerge")
+    _require_session_tool("mkvextract")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.stem}_", dir=str(target.parent)))
+    try:
+        # Re-read sources and prove they still match the reviewed plan.
+        built = [_build_track_entry(src) for src in project.sources]
+        entries = [entry for entry, _header in built]
+
+        # Uniform project-level format/timing (re-verified against fresh reads).
+        rates = {e["sample_rate"] for e in entries}
+        depths = {e["bit_depth"] for e in entries}
+        formats = {e["sample_format"] for e in entries}
+        frames = {e["frame_count"] for e in entries}
+        time_refs = {e["bwf_time_reference"] for e in entries}
+        if len(rates) > 1 or len(depths) > 1 or len(formats) > 1:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': sources changed since plan review "
+                "(sample rate/bit depth/format are no longer uniform)"
+            )
+        if len(frames) > 1:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': sources changed since plan review "
+                f"(frame counts are no longer equal: {sorted(frames)})"
+            )
+        if len(time_refs) > 1 or None in time_refs:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': sources changed since plan review "
+                "(BWF time references are no longer uniform and present)"
+            )
+
+        # Pass 1: mux payload-faithful WAV copies (raw fmt + byte-exact data)
+        # as individual real-channel-count PCM tracks. Metadata chunks stay out
+        # of the mux input (mkvmerge rejects some recorder header layouts); they
+        # are preserved raw in session.json instead.
+        if on_stage:
+            on_stage(
+                f"Muxing {len(entries)} track(s) for session archive '{target.name}'..."
+            )
+        pass1 = staging / "audio.mka"
+        cmd = [mkvmerge, "-o", str(pass1)]
+        for (entry, header), src in zip(built, project.sources):
+            mux_wav = staging / (
+                sanitize_path_component(entry["track_id"], fallback="track") + ".wav"
+            )
+            _write_mux_ready_wav(src.path, header, mux_wav, src.filename)
+            cmd += ["--track-name", f"0:{entry['track_id']}", str(mux_wav)]
+        _backup._run_mkv_tool(cmd, "mkvmerge (session audio pass)")
+
+        # Bind each logical track_id to its fresh, random container TrackUID.
+        container_tracks = _identify_audio_tracks(pass1, mkvmerge)
+        if len(container_tracks) != len(entries):
+            raise SessionArchiveError(
+                f"mkvmerge produced {len(container_tracks)} audio track(s) for "
+                f"{len(entries)} source(s)"
+            )
+        by_name: dict[str, dict[str, Any]] = {}
+        for track in container_tracks:
+            props = track.get("properties") or {}
+            name = props.get("track_name")
+            uid = props.get("uid")
+            if not isinstance(name, str) or not name:
+                raise SessionArchiveError("mkvmerge returned a track without a track name")
+            if not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
+                raise SessionArchiveError(
+                    f"mkvmerge returned track {name!r} without a valid nonzero TrackUID"
+                )
+            if name in by_name:
+                raise SessionArchiveError(f"duplicate container track name {name!r}")
+            by_name[name] = track
+        used_uids: set[int] = set()
+        for entry in entries:
+            track = by_name.get(entry["track_id"])
+            if track is None:
+                raise SessionArchiveError(
+                    f"container track for logical track '{entry['track_id']}' not found "
+                    "after muxing"
+                )
+            props = track.get("properties") or {}
+            uid = int(props["uid"])
+            if uid in used_uids:
+                raise SessionArchiveError(f"duplicate container TrackUID {uid} after muxing")
+            used_uids.add(uid)
+            entry["container_track_uid"] = uid
+            entry["container_track_number"] = int(props.get("number") or 0)
+
+        # Versioned session.json manifest (legacy manifest.json is never written).
+        manifest = {
+            "schema": SESSION_ARCHIVE_SCHEMA,
+            "schema_version": SESSION_ARCHIVE_SCHEMA_VERSION,
+            "project_id": project.project_id,
+            "prefix": project.prefix,
+            "source_folder": str(project.folder),
+            "created_by": "stlipseven session create",
+            "sample_rate": entries[0]["sample_rate"],
+            "bit_depth": entries[0]["bit_depth"],
+            "sample_format": entries[0]["sample_format"],
+            "frame_count": entries[0]["frame_count"],
+            "alignment": {
+                "strategy": "common-timeline-zero",
+                "bwf_time_reference_samples": entries[0]["bwf_time_reference"],
+                "note": (
+                    "Every track starts at container timeline zero; the original BWF "
+                    "time reference is preserved here and per track."
+                ),
+            },
+            "metadata_limit_bytes": SESSION_METADATA_LIMIT_BYTES,
+            "tracks": entries,
+        }
+        _validate_session_manifest(manifest, source=f"{target.name} (pre-write)")
+        manifest_path = staging / SESSION_MANIFEST_NAME
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        if manifest_path.stat().st_size > _MAX_SESSION_MANIFEST_BYTES:
+            raise SessionArchiveError(
+                f"session.json is {manifest_path.stat().st_size} bytes, exceeding the "
+                f"{_MAX_SESSION_MANIFEST_BYTES}-byte attachment safety cap"
+            )
+
+        # Pass 2: remux with the manifest attached (TrackUIDs are preserved when
+        # remuxing a Matroska input, so the manifest mapping stays current).
+        if on_stage:
+            on_stage(f"Attaching session manifest to '{target.name}'...")
+        staged_archive = staging / "session.mka"
+        _backup._run_mkv_tool(
+            [
+                mkvmerge,
+                "-o",
+                str(staged_archive),
+                str(pass1),
+                "--attachment-name",
+                SESSION_MANIFEST_NAME,
+                "--attachment-mime-type",
+                "application/json",
+                "--attach-file",
+                str(manifest_path),
+            ],
+            "mkvmerge (session archive pass)",
+        )
+        if not staged_archive.is_file():
+            raise SessionArchiveError("mkvmerge did not produce the session archive")
+
+        # Full read-back validation before anything is published.
+        if on_stage:
+            on_stage(f"Verifying session archive '{target.name}' (read-back)...")
+        errors, _checks = verify_session_archive(
+            staged_archive, manifest, verify_payloads=True
+        )
+        if errors:
+            raise SessionArchiveError(
+                "session archive read-back validation failed; no archive written: "
+                + "; ".join(errors)
+            )
+
+        # Publish atomically without clobbering an existing output.
+        if target.exists():
+            raise SessionArchiveError(
+                f"refusing to overwrite existing session archive: {target}"
+            )
+        try:
+            os.link(staged_archive, target)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                raise SessionArchiveError(
+                    f"refusing to overwrite existing session archive: {target}"
+                ) from exc
+            # Filesystems without hard-link support: re-checked rename fallback.
+            if target.exists():
+                raise SessionArchiveError(
+                    f"refusing to overwrite existing session archive: {target}"
+                ) from exc
+            staged_archive.replace(target)
+        return target
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Read-only inspection
+# ---------------------------------------------------------------------------
+
+
+def inspect_session_archive(path: str | Path) -> dict[str, Any] | None:
+    """Return a read-only inspection report for a session archive, or None when
+    *path* is not a session archive (no session.json attachment). The archive
+    bytes and modification time are never touched."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return None
+    raw = _backup._read_mka_attachment(p, SESSION_MANIFEST_NAME)
+    if raw is None:
+        return None
+    report: dict[str, Any] = {
+        "archive_path": str(p.resolve()),
+        "archive_size_bytes": p.stat().st_size,
+        "schema": SESSION_ARCHIVE_SCHEMA,
+        "valid": False,
+        "errors": [],
+        "validation": {},
+        "manifest": None,
+    }
+    try:
+        manifest = _parse_session_manifest(raw, source=str(p))
+    except SessionArchiveError as exc:
+        report["errors"].append(str(exc))
+        report["validation"]["manifest_schema"] = "fail"
+        return report
+    report["manifest"] = manifest
+    report["project_id"] = manifest["project_id"]
+    report["schema_version"] = manifest["schema_version"]
+    errors, checks = verify_session_archive(p, manifest, verify_payloads=False)
+    report["errors"].extend(errors)
+    report["validation"] = checks
+    report["valid"] = not errors
+    return report

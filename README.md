@@ -174,13 +174,31 @@ stlipseven convert recording.wav --daw ableton -o ./Projects
 ```
 *(In the Field UI, click **`DAW Exporter`** in the bottom-right footer or choose **File → DAW Exporter...**.)*
 
+### 6. Session Archives from Independent Field-Recorder WAVs
+Field recorders such as the Tascam Portacapture X8 write one WAV per track (`<prefix>_<N>.WAV` mono, `<prefix>_<N>-<M>.WAV` stereo-linked pairs, `<prefix>_MIX.WAV` mix). `session create` groups them into projects, validates topology/formats/alignment, and shows a reviewable JSON plan before anything is written:
+
+```bash
+# Discover projects and review the plan (writes nothing without approval)
+stlipseven session create ./Recordings
+
+# Review with an explicit output directory, then approve interactively ([y/N])
+stlipseven session create ./Recordings -o ./Backups
+
+# Automation: accept the displayed plan and create archives non-interactively
+stlipseven session create ./Recordings --yes
+
+# Inspect a session archive (read-only; dispatched by its session.json manifest)
+stlipseven inspect ./Backups/260924_0038.mka
+```
+Approval creates one lossless `.mka` session archive per project (requires MKVToolNix): each source WAV becomes one Matroska track with its real mono/stereo channel count, and a versioned `session.json` attachment preserves logical track identity, per-track payload hashes, BWF timing, and raw `bext`/cue/LIST/ACID metadata. Non-TTY runs without `--yes`, rejection, and validation failures write nothing; existing archives are never overwritten.
+
 ---
 
 ## Persistent Configuration, Help & Shell Completions
 
 ```bash
 stlipseven config show         # Show active configuration (or: config path, config reset)
-stlipseven examples            # Curated usage recipes (topics: extract, backup, inspect, tp7, ui, config, completions, legacy)
+stlipseven examples            # Curated usage recipes (topics: extract, backup, inspect, tp7, session, ui, config, completions, legacy)
 stlipseven help                # Extended recursive help for all commands (or: stlipseven help extract, stlipseven help tp7)
 stlipseven completions zsh     # Generate completions for bash, zsh, or fish
 ```

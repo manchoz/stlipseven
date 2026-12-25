@@ -4,13 +4,16 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import math
 import os
 import plistlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -71,8 +74,19 @@ _X8_ORIGINATOR = "TASCAM X8"
 _X8_TIME_REF = 881600796
 
 
-def _bext_chunk(originator: str, time_ref: int | None, description: str = "") -> bytes:
-    """Build a 602-byte BWF bext chunk matching audio._parse_bext_chunk layout."""
+def _bext_chunk(
+    originator: str,
+    time_ref: int | None,
+    description: str = "",
+    *,
+    umid: bytes | None = None,
+    coding_history: str = "",
+) -> bytes:
+    """Build a BWF bext chunk matching audio._parse_bext_chunk layout.
+
+    With `umid`/`coding_history`, extends the fixed 602-byte body with a
+    version-2 UMID (offset 348) and trailing coding history text.
+    """
     body = bytearray(602)
 
     def _put(offset: int, length: int, text: str) -> None:
@@ -87,6 +101,10 @@ def _bext_chunk(originator: str, time_ref: int | None, description: str = "") ->
         struct.pack_into("<I", body, 338, time_ref & 0xFFFFFFFF)
         struct.pack_into("<I", body, 342, (time_ref >> 32) & 0xFFFFFFFF)
     struct.pack_into("<H", body, 346, 2)  # bext version
+    if umid is not None:
+        body[348 : 348 + min(len(umid), 64)] = umid[:64]
+    if coding_history:
+        body.extend(coding_history.encode("utf-8"))
     return b"bext" + struct.pack("<I", len(body)) + bytes(body)
 
 
@@ -103,8 +121,19 @@ def _write_x8_wav(
     float_fmt: bool = False,
     rf64: bool = False,
     write_bext: bool = True,
+    umid: bytes | None = None,
+    coding_history: str = "",
+    cue_markers: list[tuple[int, int, str]] | None = None,
+    bpm: float | None = None,
+    acid_root_midi: int = 48,
+    extra_chunks: tuple[bytes, ...] = (),
 ) -> Path:
-    """Write a deterministic synthetic recorder WAV (optionally BWF/RF64/float)."""
+    """Write a deterministic synthetic recorder WAV (optionally BWF/RF64/float).
+
+    `cue_markers` is a list of (cue_id, sample_offset, label); `bpm` adds an
+    ACID tempo chunk; `extra_chunks` appends raw pre-built RIFF chunks before
+    the data chunk (used for metadata-limit fixtures).
+    """
     sampwidth = bit_depth // 8
     block_align = channels * sampwidth
     byte_rate = sample_rate * block_align
@@ -117,24 +146,81 @@ def _write_x8_wav(
         payload = b"\x00" * data_size
     else:
         payload = bytes((i * 7 + 3) % 251 + 1 for i in range(data_size))
-    bext = _bext_chunk(originator or "", time_ref) if write_bext else b""
+    bext = (
+        _bext_chunk(originator or "", time_ref, umid=umid, coding_history=coding_history)
+        if write_bext
+        else b""
+    )
+    extra_list: list[bytes] = []
+    if cue_markers:
+        cue_payload = struct.pack("<I", len(cue_markers))
+        adtl_subs = b""
+        for cue_id, sample_offset, label in cue_markers:
+            cue_payload += struct.pack(
+                "<IIIIII",
+                cue_id,
+                sample_offset,
+                int.from_bytes(b"data", "little"),
+                0,
+                0,
+                sample_offset,
+            )
+            if label:
+                lbl = label.encode("utf-8") + b"\x00"
+                sub = struct.pack("<4sII", b"labl", 4 + len(lbl), cue_id) + lbl
+                if len(sub) % 2:
+                    sub += b"\x00"
+                adtl_subs += sub
+        extra_list.append(b"cue " + struct.pack("<I", len(cue_payload)) + cue_payload)
+        if adtl_subs:
+            adtl_body = b"adtl" + adtl_subs
+            extra_list.append(b"LIST" + struct.pack("<I", len(adtl_body)) + adtl_body)
+    if bpm is not None:
+        acid_payload = struct.pack(
+            "<IHHfIHHf", 1, acid_root_midi, 0, 0.0, 0, 4, 4, float(bpm)
+        )
+        extra_list.append(b"acid" + struct.pack("<I", len(acid_payload)) + acid_payload)
+    extra_list.extend(extra_chunks)
+
+    def _pad(chunk: bytes) -> bytes:
+        """RIFF chunks are word-aligned: pad odd-sized chunks with one NUL byte."""
+        return chunk + (b"\x00" if len(chunk) % 2 else b"")
+
+    fmt_chunk = b"fmt " + struct.pack("<I", 16) + fmt
     if rf64:
-        riff_size = 4 + (8 + 28) + (8 + 16) + len(bext) + (8 + data_size)
+        data_chunk = b"data" + struct.pack("<I", 0xFFFFFFFF) + payload
+        parts = [fmt_chunk, bext, *extra_list, data_chunk]
+        body_len = 8 + 28 + sum(len(_pad(c)) for c in parts if c)
+        riff_size = 4 + body_len
         ds64 = struct.pack("<QQQ", riff_size, data_size, frames) + b"\x00" * 4
         header = struct.pack("<4sI4s", b"RF64", 0xFFFFFFFF, b"WAVE")
         header += b"ds64" + struct.pack("<I", 28) + ds64
-        fmt_chunk = b"fmt " + struct.pack("<I", 16) + fmt
-        data_chunk = b"data" + struct.pack("<I", 0xFFFFFFFF) + payload
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(header + fmt_chunk + bext + data_chunk)
+        path.write_bytes(header + b"".join(_pad(c) for c in parts if c))
         return path
-    riff_size = 4 + (8 + 16) + len(bext) + (8 + data_size)
-    header = struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE")
-    fmt_chunk = b"fmt " + struct.pack("<I", 16) + fmt
     data_chunk = b"data" + struct.pack("<I", data_size) + payload
+    parts = [fmt_chunk, bext, *extra_list, data_chunk]
+    body = b"".join(_pad(c) for c in parts if c)
+    header = struct.pack("<4sI4s", b"RIFF", 4 + len(body), b"WAVE")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(header + fmt_chunk + bext + data_chunk)
+    path.write_bytes(header + body)
     return path
+
+
+def _wav_payload_bytes(path: Path) -> bytes:
+    """Test-side independent RIFF walk: return the data chunk payload bytes.
+
+    Used to derive expected payload hashes and prove sample-for-sample fidelity
+    without reusing any StlipSeven parsing code.
+    """
+    raw = path.read_bytes()
+    pos = 12
+    while pos + 8 <= len(raw):
+        cid, csize = struct.unpack_from("<4sI", raw, pos)
+        if cid == b"data":
+            return raw[pos + 8 : pos + 8 + csize]
+        pos += 8 + csize + (csize & 1)
+    return b""
 
 
 class _TtyInput(io.StringIO):
@@ -400,11 +486,19 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("Aborted", out + err)
         self.assertEqual(list(root.rglob("*.mka")), [])
 
-        # Interactive acceptance fails closed (creation is a later ticket): no writes.
-        rc, out, err = _run_cli_session(["session", "create", str(root)], stdin=_TtyInput("y\n"))
-        self.assertNotEqual(rc, 0)
-        self.assertIn("not yet available", err)
-        self.assertEqual(list(root.rglob("*.mka")), [])
+        # Interactive acceptance creates the archive when MKVToolNix is available
+        # and fails actionably (no writes) when it is not (issue #3).
+        accept_out = self.tmp_dir / "safe_accept_out"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(accept_out)], stdin=_TtyInput("y\n")
+        )
+        if is_mka_supported():
+            self.assertEqual(rc, 0, err)
+            self.assertTrue((accept_out / "260924_0038.mka").is_file())
+        else:
+            self.assertEqual(rc, 1)
+            self.assertIn("mkvtoolnix", err.lower())
+            self.assertEqual(list(root.rglob("*.mka")), [])
 
         # Missing folder is an actionable error, not a traceback.
         rc, out, err = _run_cli_session(
@@ -453,6 +547,306 @@ class TestStlipSeven(unittest.TestCase):
             self.assertIn("create", script)
             for subcmd in ("inspect", "tp7", "backup", "repack"):
                 self.assertIn(subcmd, script)
+
+    # ------------------------------------------------------------------
+    # Session archive creation & inspection (issue #3, parent #1)
+    # ------------------------------------------------------------------
+
+    def _make_rich_x8_project(self, folder: Path, prefix: str = "260924_0038") -> dict:
+        """Mixed mono/stereo project carrying UMID, coding history, cues, and tempo."""
+        umid = bytes(range(64))
+        coding = "A=PCM,F=44100,W=24,M=mono\r\n"
+        _write_x8_wav(
+            folder / f"{prefix}_1.WAV",
+            channels=1,
+            umid=umid,
+            coding_history=coding,
+            cue_markers=[(1, 100, "Hit"), (2, 500, "")],
+            bpm=123.5,
+        )
+        _write_x8_wav(folder / f"{prefix}_3-4.WAV", channels=2)
+        _write_x8_wav(folder / f"{prefix}_MIX.WAV", channels=2)
+        return {"umid": umid, "coding": coding}
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_approval_creates_validated_archive(self) -> None:
+        """Interactive approval creates one validated .mka; inspect reports it read-only."""
+        root = self.tmp_dir / "rich"
+        meta = self._make_rich_x8_project(root)
+        out_dir = self.tmp_dir / "session_out"
+        sources_before = {p.name: p.read_bytes() for p in root.rglob("*.WAV")}
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir)], stdin=_TtyInput("y\n")
+        )
+        self.assertEqual(rc, 0, err)
+        archive = out_dir / "260924_0038.mka"
+        self.assertTrue(archive.is_file(), err)
+        # The plan is displayed on stdout in the same invocation.
+        self.assertEqual(json.loads(out)["schema"], "stlipseven.session-plan")
+        self.assertIn("Created session archive", err)
+        # Sources are never modified or deleted.
+        self.assertEqual({p.name: p.read_bytes() for p in root.rglob("*.WAV")}, sources_before)
+
+        # Inspect dispatches by the session manifest and leaves the archive untouched.
+        before_bytes = archive.read_bytes()
+        before_mtime = archive.stat().st_mtime_ns
+        rc, out, err = _run_cli_session(["inspect", str(archive), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(archive.read_bytes(), before_bytes)
+        self.assertEqual(archive.stat().st_mtime_ns, before_mtime)
+        report = json.loads(out)
+        self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["project_id"], "260924_0038")
+        self.assertEqual(report["validation"]["manifest_schema"], "pass")
+        self.assertEqual(report["validation"]["legacy_manifest_absent"], "pass")
+        self.assertEqual(report["validation"]["container_mapping"], "pass")
+
+        manifest = report["manifest"]
+        self.assertEqual(manifest["schema"], "stlipseven.session-archive")
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["alignment"]["strategy"], "common-timeline-zero")
+        self.assertEqual(manifest["alignment"]["bwf_time_reference_samples"], _X8_TIME_REF)
+        self.assertEqual(manifest["frame_count"], 1000)
+        tracks = {t["track_id"]: t for t in manifest["tracks"]}
+        # MIX excluded; mono and stereo keep their real channel counts.
+        self.assertEqual(set(tracks), {"track-1", "track-3-4"})
+        expected = {
+            "track-1": (root / "260924_0038_1.WAV", 1, "mono"),
+            "track-3-4": (root / "260924_0038_3-4.WAV", 2, "stereo"),
+        }
+        uids = set()
+        for tid, (wav_path, channels, layout) in expected.items():
+            t = tracks[tid]
+            self.assertEqual(t["channels"], channels)
+            self.assertEqual(t["layout"], layout)
+            self.assertEqual(t["frame_count"], 1000)
+            self.assertEqual(t["sample_rate"], 44100)
+            self.assertEqual(t["bit_depth"], 24)
+            self.assertEqual(t["bwf_time_reference"], _X8_TIME_REF)
+            self.assertEqual(t["source_filename"], wav_path.name)
+            # Independently computed payload hash (test-side RIFF walk + SHA-256).
+            self.assertEqual(
+                t["payload_sha256"], hashlib.sha256(_wav_payload_bytes(wav_path)).hexdigest()
+            )
+            self.assertIsInstance(t["container_track_uid"], int)
+            self.assertGreater(t["container_track_uid"], 0)
+            uids.add(t["container_track_uid"])
+        self.assertEqual(len(uids), 2, "container TrackUIDs must be unique")
+
+        # Metadata: parsed fields + raw base64 chunks preserved.
+        t1 = tracks["track-1"]
+        bext = t1["metadata"]["bext"]
+        self.assertEqual(bext["originator"], _X8_ORIGINATOR)
+        self.assertEqual(bext["time_reference_samples"], _X8_TIME_REF)
+        self.assertEqual(bext["version"], 2)
+        self.assertEqual(bext["umid_hex"], meta["umid"].hex())
+        self.assertEqual(bext["coding_history"], meta["coding"].strip())
+        self.assertEqual(t1["metadata"]["acid"], {"bpm": 123.5, "root": "C"})
+        markers = {m["cue_id"]: m for m in t1["metadata"]["cue_markers"]}
+        self.assertEqual(set(markers), {1, 2})
+        self.assertEqual(markers[1]["sample_offset"], 100)
+        self.assertEqual(markers[1]["label"], "Hit")
+        self.assertEqual(markers[2]["sample_offset"], 500)
+        self.assertEqual(markers[2]["label"], "Cue 2")
+        raw = t1["metadata"]["raw"]
+        self.assertEqual(set(raw), {"bext", "cue", "list", "acid"})
+        # Raw bext chunk round-trips byte-exactly (independent fixture rebuild).
+        self.assertEqual(
+            base64.b64decode(raw["bext"][0]),
+            _bext_chunk(
+                _X8_ORIGINATOR, _X8_TIME_REF, umid=meta["umid"], coding_history=meta["coding"]
+            ),
+        )
+        self.assertTrue(base64.b64decode(raw["cue"][0]).startswith(b"cue "))
+        self.assertTrue(base64.b64decode(raw["list"][0]).startswith(b"LIST"))
+        self.assertTrue(base64.b64decode(raw["acid"][0]).startswith(b"acid"))
+        # The stereo track carries its own (plainer) metadata.
+        self.assertEqual(tracks["track-3-4"]["metadata"]["bext"]["umid_hex"], None)
+
+        # Independent sample-for-sample proof: extract each container track by its
+        # manifest TrackUID (test-side mkvmerge -J mapping) and compare payloads.
+        proc = subprocess.run(
+            ["mkvmerge", "-J", str(archive)], capture_output=True, text=True, check=True
+        )
+        info = json.loads(proc.stdout)
+        by_uid = {
+            t["properties"]["uid"]: t for t in info["tracks"] if t.get("type") == "audio"
+        }
+        extract_dir = Path(tempfile.mkdtemp(prefix="extract_", dir=self.tmp_dir))
+        for tid, (wav_path, _channels, _layout) in expected.items():
+            uid = tracks[tid]["container_track_uid"]
+            self.assertIn(uid, by_uid)
+            out_wav = extract_dir / f"{tid}.wav"
+            subprocess.run(
+                ["mkvextract", str(archive), "tracks", f"{by_uid[uid]['id']}:{out_wav}"],
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(_wav_payload_bytes(out_wav), _wav_payload_bytes(wav_path))
+
+        # Bare-path shorthand routes to inspect; dispatch is by content, not suffix.
+        rc, out, _ = _run_cli_session([str(archive), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["project_id"], "260924_0038")
+        disguised = self.tmp_dir / "archive.bin"
+        shutil.copyfile(archive, disguised)
+        rc, out, _ = _run_cli_session(["inspect", str(disguised), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["manifest"]["schema"], "stlipseven.session-archive")
+
+        # Text (non-JSON) inspection reports the project and logical tracks.
+        rc, out, _ = _run_cli_session(["inspect", str(archive)], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0)
+        self.assertIn("Project: 260924_0038", out)
+        self.assertIn("track-1", out)
+        self.assertIn("VALID", out)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_yes_flag_and_write_safety(self) -> None:
+        """--yes creates non-interactively; non-TTY/rejection/validation write nothing."""
+        root = self.tmp_dir / "yesroot"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "yes_out"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertTrue((out_dir / "260924_0038.mka").is_file())
+        self.assertEqual(json.loads(out)["schema"], "stlipseven.session-plan")
+
+        # Non-TTY without --yes: clean exit, clear notice, nothing written.
+        out2 = self.tmp_dir / "yes_out2"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out2)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("--yes", err)
+        self.assertFalse(out2.exists())
+
+        # Interactive rejection writes nothing.
+        out3 = self.tmp_dir / "yes_out3"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out3)], stdin=_TtyInput("n\n")
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("Aborted", out + err)
+        self.assertFalse(out3.exists())
+
+        # Validation failure writes nothing even with --yes.
+        bad = self.tmp_dir / "yes_bad"
+        _write_x8_wav(bad / "B_1.WAV", channels=1, time_ref=100)
+        _write_x8_wav(bad / "B_2.WAV", channels=1, time_ref=200)
+        out4 = self.tmp_dir / "yes_out4"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(bad), "-o", str(out4), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(out4.exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_never_overwrites_existing_archive(self) -> None:
+        """Existing outputs are never overwritten; failed runs leave no staging dirs."""
+        root = self.tmp_dir / "ovr"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "ovr_out"
+        rc, _, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        archive = out_dir / "260924_0038.mka"
+        before_bytes = archive.read_bytes()
+        before_mtime = archive.stat().st_mtime_ns
+
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("overwrite", err)
+        self.assertEqual(archive.read_bytes(), before_bytes)
+        self.assertEqual(archive.stat().st_mtime_ns, before_mtime)
+        self.assertEqual([p for p in out_dir.iterdir() if p.name.startswith(".")], [])
+
+    def test_session_create_missing_mkvtoolnix_fails_actionably(self) -> None:
+        """Missing MKVToolNix is an actionable error with no silent format fallback."""
+        root = self.tmp_dir / "notools"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "notools_out"
+        with mock.patch("stlipseven.backup.find_audio_binary", return_value=None):
+            rc, out, err = _run_cli_session(
+                ["session", "create", str(root), "-o", str(out_dir), "--yes"],
+                stdin=io.StringIO(""),
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("mkvtoolnix", err.lower())
+        self.assertIn("brew install mkvtoolnix", err)
+        self.assertIn("no fallback", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(out_dir.exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_metadata_limit_exceeded_fails(self) -> None:
+        """Exceeding the documented per-track metadata limit fails creation."""
+        root = self.tmp_dir / "bigmeta"
+        giant_cue = struct.pack("<4sI", b"cue ", 300_000) + b"\x00" * 300_000
+        _write_x8_wav(root / "B_1.WAV", channels=1, extra_chunks=(giant_cue,))
+        _write_x8_wav(root / "B_2.WAV", channels=1)
+        out_dir = self.tmp_dir / "bigmeta_out"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("metadata limit", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(out_dir.exists() and any(out_dir.rglob("*.mka")))
+        self.assertEqual([p for p in out_dir.iterdir() if p.name.startswith(".")] if out_dir.exists() else [], [])
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_inspect_schema_enforcement_and_legacy_dispatch(self) -> None:
+        """Corrupt session manifests fail explicitly; legacy .mka keeps legacy inspect."""
+        root = self.tmp_dir / "badschema"
+        self._make_valid_x8_project(root)
+        wav = root / "260924_0038_1-2.WAV"
+        bad_json = self.tmp_dir / "session.json"
+        bad_json.write_text(
+            json.dumps({"schema": "stlipseven.session-archive", "schema_version": 99}),
+            encoding="utf-8",
+        )
+        bad_mka = self.tmp_dir / "bad.mka"
+        subprocess.run(
+            [
+                "mkvmerge", "-o", str(bad_mka),
+                "--attachment-name", "session.json",
+                "--attachment-mime-type", "application/json",
+                "--attach-file", str(bad_json),
+                str(wav),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        rc, out, err = _run_cli_session(["inspect", str(bad_mka), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 1)
+        report = json.loads(out)
+        self.assertFalse(report["valid"])
+        self.assertTrue(
+            any("schema_version" in e for e in report["errors"]), report["errors"]
+        )
+        self.assertNotIn("Traceback", err)
+
+        # Legacy per-file .mka backups (manifest.json) are NOT session-dispatched.
+        demo = self.tmp_dir / "legacy.wav"
+        generate_demo_tp7_wav(demo, duration_seconds=0.2, active_pairs=(1,))
+        legacy_dir = self.tmp_dir / "legacy_out"
+        rc, _, err = _run_cli_session(
+            ["backup", str(demo), "--format", "mka", "-o", str(legacy_dir)],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        legacy_mka = next(legacy_dir.rglob("*.mka"))
+        rc, out, err = _run_cli_session(["inspect", str(legacy_mka), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        legacy_report = json.loads(out)
+        self.assertIn("active_pair_count", legacy_report)
+        self.assertNotIn("project_id", legacy_report)
 
     def test_12ch_wav_analysis_and_6_stereo_pairs(self) -> None:
         """12-channel WAV is analyzed as 6 stereo pairs, distinguishing active audio, analog noise floor, and digital zero."""

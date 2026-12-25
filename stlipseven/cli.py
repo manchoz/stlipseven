@@ -60,6 +60,7 @@ from .mtp import (
     query_tp7_midi_greet,
 )
 from .session import discover_session_plan
+from .session_archive import create_session_archive, inspect_session_archive
 from .ui import add_ui_arguments, launch_from_namespace
 
 
@@ -544,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
         "inspect",
         help="Inspect a TP-7 multitrack WAV, .tp7/ backup, .mka, or .wv archive and show levels for all stereo pairs.",
     )
-    p_inspect.add_argument("wav_file", help="Path to the TP-7 WAV file, .tp7/ backup bundle, .mka, or .wv archive to inspect.")
+    p_inspect.add_argument("wav_file", help="Path to the TP-7 WAV file, .tp7/ backup bundle, .mka (legacy or session) archive, or .wv archive to inspect.")
     p_inspect.add_argument(
         "-t",
         "--threshold-db",
@@ -955,18 +956,19 @@ def build_parser() -> argparse.ArgumentParser:
     # 12. `session` subcommand (independent field-recorder WAVs -> session archives)
     p_session = subparsers.add_parser(
         "session",
-        help="Discover, validate, and review multi-file field-recorder session projects (e.g. Tascam X8).",
+        help="Discover, validate, and archive multi-file field-recorder session projects (e.g. Tascam X8).",
         description=(
             "Work with independent field-recorder WAVs (one file per track) as a single "
             "session. 'create' discovers recorder projects, validates topology/formats/"
-            "alignment, and displays a reviewable JSON session plan. No archives are "
-            "written by this release; creation on approval arrives in a later version."
+            "alignment, and displays a reviewable JSON session plan. Interactive approval "
+            "or --yes creates one lossless .mka session archive per approved project in "
+            "the same invocation; anything else writes nothing."
         ),
     )
     session_sub = p_session.add_subparsers(dest="session_command")
     p_session_create = session_sub.add_parser(
         "create",
-        help="Discover recorder projects under a folder and display a reviewable session plan (writes nothing).",
+        help="Discover recorder projects, review the session plan, and create archives on approval.",
     )
     p_session_create.add_argument(
         "folder",
@@ -977,6 +979,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         default=None,
         help="Destination directory for session archives (default: saved config backup_output_dir or home).",
+    )
+    p_session_create.add_argument(
+        "--yes",
+        action="store_true",
+        help="Accept the displayed plan and create the session archive(s) without interactive confirmation (for automation).",
     )
     p_session_create.add_argument(
         "--no-config",
@@ -1129,7 +1136,60 @@ def _handle_convert(args: argparse.Namespace) -> int:
         return 1
 
 
+def _format_session_inspection(report: dict) -> str:
+    """Human-readable summary of a session archive inspection report."""
+    lines = [
+        f"Session archive: {report['archive_path']} ({report['archive_size_bytes']} bytes)"
+    ]
+    manifest = report.get("manifest")
+    if manifest is not None:
+        alignment = manifest.get("alignment") or {}
+        lines.append(
+            f"Project: {manifest['project_id']} "
+            f"(schema {manifest['schema']} v{manifest['schema_version']})"
+        )
+        lines.append(
+            f"Alignment: {alignment.get('strategy')} "
+            f"(BWF time reference {alignment.get('bwf_time_reference_samples')}, "
+            f"{manifest.get('frame_count')} frames, "
+            f"{manifest.get('sample_rate')} Hz/{manifest.get('bit_depth')}-bit "
+            f"{manifest.get('sample_format')})"
+        )
+        tracks = manifest.get("tracks") or []
+        lines.append(f"Logical tracks ({len(tracks)}):")
+        for t in tracks:
+            lines.append(
+                f"  {t['track_id']:<12} {t['logical_name']:<14} {t['layout']:<6} "
+                f"{t['channels']}ch {t['sample_rate']} Hz/{t['bit_depth']}-bit  "
+                f"{t['frame_count']} frames  uid={t['container_track_uid']}  "
+                f"source={t['source_filename']}"
+            )
+    lines.append(f"Status: {'VALID' if report['valid'] else 'INVALID'}")
+    for key, value in (report.get("validation") or {}).items():
+        lines.append(f"  {key}: {value}")
+    for error in report["errors"]:
+        lines.append(f"  error: {error}")
+    return "\n".join(lines)
+
+
 def _handle_inspect(args: argparse.Namespace) -> int:
+    # Session archives dispatch by their session.json manifest (content-based,
+    # never suffix alone) and are reported read-only; legacy paths are untouched.
+    try:
+        session_report = inspect_session_archive(args.wav_file)
+    except (BackupError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if session_report is not None:
+        if args.json:
+            print(json.dumps(session_report, indent=2))
+        else:
+            print(_format_session_inspection(session_report))
+        return 0 if session_report["valid"] else 1
+
     user_cfg = _effective_config(args)
     threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
     profile = args.profile if args.profile is not None else user_cfg.profile
@@ -1840,8 +1900,10 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     "session": (
         "Session Archives for Independent Field-Recorder WAVs (e.g. Tascam X8)",
         (
-            ("Discover recorder projects and review the session plan (writes nothing)", "stlipseven session create ./recordings"),
+            ("Discover recorder projects and review the session plan (writes nothing without approval)", "stlipseven session create ./recordings"),
             ("Review the plan with an explicit output directory", "stlipseven session create ./recordings -o ./backups"),
+            ("Accept the plan and create session archives non-interactively", "stlipseven session create ./recordings --yes"),
+            ("Inspect a session archive (read-only, dispatched by its session.json manifest)", "stlipseven inspect backups/260924_0038.mka"),
         ),
     ),
 }
@@ -1968,8 +2030,9 @@ def _handle_help(args: argparse.Namespace) -> int:
 
 
 def _handle_session_create(args: argparse.Namespace) -> int:
-    """Review half of `session create <folder>`: discover, validate, display a
-    JSON plan, and confirm interactively. Writes no archives or plan artifacts."""
+    """`session create <folder>`: discover, validate, display a JSON plan, and on
+    approval (interactive or --yes) create one validated .mka session archive per
+    project in the same invocation. Anything short of approval writes nothing."""
     folder = Path(args.folder).expanduser()
     if not folder.is_dir():
         print(f"Error: folder not found or not a directory: {folder}", file=sys.stderr)
@@ -2009,35 +2072,56 @@ def _handle_session_create(args: argparse.Namespace) -> int:
         print("Session plan has validation errors; no archives written.", file=sys.stderr)
         return 1
 
-    # Non-TTY: display the plan and exit cleanly (0) with a clear notice.
-    # Interactive confirmation is required to approve; creation is a later ticket.
-    if not sys.stdin.isatty():
+    if args.yes:
+        approved = True
+    elif not sys.stdin.isatty():
+        # Non-TTY without --yes: display the plan and exit cleanly (0), writing nothing.
         print(
             "Note: non-interactive terminal detected — displaying the session plan only. "
-            "Run in a TTY to review and confirm interactively (non-interactive --yes "
-            "arrives with archive creation in a later release). No archives written.",
+            "Re-run with --yes to accept the plan and create archives, or run in a TTY "
+            "to review and confirm interactively. No archives written.",
             file=sys.stderr,
         )
         return 0
+    else:
+        print(
+            f"Review the plan above. Approve {len(plan.projects)} session project(s)? [y/N] ",
+            end="",
+            file=sys.stderr,
+        )
+        sys.stderr.flush()
+        answer = sys.stdin.readline().strip().lower()
+        if answer not in ("y", "yes"):
+            print("Aborted. No archives written.")
+            return 0
+        approved = True
 
-    print(
-        f"Review the plan above. Approve {len(plan.projects)} session project(s)? [y/N] ",
-        end="",
-        file=sys.stderr,
-    )
-    sys.stderr.flush()
-    answer = sys.stdin.readline().strip().lower()
-    if answer not in ("y", "yes"):
-        print("Aborted. No archives written.")
+    if not approved:
         return 0
 
-    # Approved, but automatic creation on approval is a later ticket: fail closed.
-    print(
-        "Plan approved, but session archive creation is not yet available in this "
-        "release. No archives written.",
-        file=sys.stderr,
-    )
-    return 1
+    # Approved: create one validated session archive per project in this invocation.
+    failures = 0
+    for proj in plan.projects:
+        try:
+            archive = create_session_archive(
+                proj, on_stage=lambda msg: print(msg, file=sys.stderr)
+            )
+        except (BackupError, OSError) as exc:
+            print(f"Error [{proj.project_id}]: {exc}", file=sys.stderr)
+            failures += 1
+            continue
+        print(
+            f"Created session archive '{archive.name}' "
+            f"({archive.stat().st_size} bytes, {len(proj.sources)} track(s)) at {archive}",
+            file=sys.stderr,
+        )
+    if failures:
+        print(
+            f"{failures} session project(s) failed; no archive was written for them.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

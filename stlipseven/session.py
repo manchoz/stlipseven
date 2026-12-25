@@ -5,9 +5,9 @@
 Implements the review half of the `session create <folder>` workflow (issue #2,
 parent #1). A field recordist can discover recorder projects (Tascam Portacapture
 X8 layouts in v1), validate their topology / formats / alignment, and review a
-JSON session plan. **No archives are written by this module** — automatic creation
-on approval lands in a later ticket; this module fails closed instead of silently
-dropping unsupported material.
+JSON session plan. **This module writes nothing** — archive creation on approval
+(interactive or `--yes`) lives in `stlipseven/session_archive.py` (issue #3);
+this module fails closed instead of silently dropping unsupported material.
 
 X8 filename convention (v1 automatic discovery)
 -----------------------------------------------
