@@ -158,6 +158,20 @@ def _run_cli_session(argv: list[str], stdin: io.StringIO | None = None) -> tuple
     return rc, out.getvalue(), err.getvalue()
 
 
+def _session_invalid_plan(testcase: unittest.TestCase, setup, prefix: str) -> dict:
+    """Build an invalid session project in a fresh dir; assert it fails closed.
+
+    Returns the first project dict from the displayed plan. Shared by the
+    topology and alignment/envelope/originator rejection tests.
+    """
+    folder = Path(tempfile.mkdtemp(prefix=prefix, dir=testcase.tmp_dir))
+    setup(folder)
+    rc, out, _ = _run_cli_session(["session", "create", str(folder)], stdin=io.StringIO(""))
+    testcase.assertNotEqual(rc, 0)
+    testcase.assertEqual(list(folder.rglob("*.mka")), [])
+    return json.loads(out)["projects"][0]
+
+
 class TestStlipSeven(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="stlipseven_test_")
@@ -231,8 +245,18 @@ class TestStlipSeven(unittest.TestCase):
             self.assertEqual(track["bwf_time_reference"], _X8_TIME_REF)
             self.assertEqual(track["sample_rate"], 44100)
             self.assertEqual(track["bit_depth"], 24)
+        # Same prefix in two folders keeps separate projects AND separate
+        # intended output paths (no cross-folder merge at write time either).
+        proj_b = by_key[(str((root / "takeB").resolve()), "260924_0038")]
+        self.assertTrue(proj_b["valid"], proj_b["errors"])
+        self.assertNotEqual(proj["output_path"], proj_b["output_path"])
+        for p in (proj, proj_b):
+            self.assertTrue(p["output_path"].startswith(str(out_dir.resolve())))
+            self.assertTrue(p["output_path"].endswith(".mka"))
+        # A unique prefix keeps the clean <prefix>.mka intended output name.
+        proj_39 = by_key[(str((root / "takeA").resolve()), "260924_0039")]
         self.assertEqual(
-            proj["output_path"], str(out_dir.resolve() / "260924_0038.mka")
+            proj_39["output_path"], str(out_dir.resolve() / "260924_0039.mka")
         )
         self.assertEqual(proj["validation"]["alignment"], "pass")
         # No archives or plan artifacts written.
@@ -263,12 +287,7 @@ class TestStlipSeven(unittest.TestCase):
         """Duplicate/invalid/out-of-range/channel-mismatch/MIX-only fail closed with no writes."""
 
         def plan_for(setup) -> dict:
-            folder = Path(tempfile.mkdtemp(prefix="topo_", dir=self.tmp_dir))
-            setup(folder)
-            rc, out, err = _run_cli_session(["session", "create", str(folder)], stdin=io.StringIO(""))
-            self.assertNotEqual(rc, 0)
-            self.assertEqual(list(folder.rglob("*.mka")), [])
-            return json.loads(out)["projects"][0]
+            return _session_invalid_plan(self, setup, "topo")
 
         # Duplicate track assignment (mono 1 + pair 1-2 both claim track 1).
         proj = plan_for(lambda f: (
@@ -302,12 +321,7 @@ class TestStlipSeven(unittest.TestCase):
         """Rate/format/timing/frame mismatches, float/RF64/bad-rate, and originator issues fail closed."""
 
         def plan_for(setup) -> dict:
-            folder = Path(tempfile.mkdtemp(prefix="align_", dir=self.tmp_dir))
-            setup(folder)
-            rc, out, _ = _run_cli_session(["session", "create", str(folder)], stdin=io.StringIO(""))
-            self.assertNotEqual(rc, 0)
-            self.assertEqual(list(folder.rglob("*.mka")), [])
-            return json.loads(out)["projects"][0]
+            return _session_invalid_plan(self, setup, "align")
 
         def two_mono(f: Path, **kw) -> None:
             _write_x8_wav(f / "P_1.WAV", channels=1, **kw)
@@ -337,6 +351,11 @@ class TestStlipSeven(unittest.TestCase):
         # Missing BWF time reference (no bext chunk) fails closed; the
         # common-start override is a manual plan-edit feature, not automatic.
         proj = plan_for(lambda f: two_mono(f, write_bext=False))
+        self.assertTrue(any("missing BWF time reference" in e for e in proj["errors"]), proj["errors"])
+
+        # A zeroed BWF time reference (recorder left the field unset) also fails
+        # closed — a 0 timestamp does not demonstrate sample alignment.
+        proj = plan_for(lambda f: two_mono(f, time_ref=0))
         self.assertTrue(any("missing BWF time reference" in e for e in proj["errors"]), proj["errors"])
 
         # 32-bit float rejected by the input envelope.
@@ -393,6 +412,19 @@ class TestStlipSeven(unittest.TestCase):
         )
         self.assertEqual(rc, 2)
         self.assertIn("not found", err)
+
+        # Unrecognized WAVs (no X8 prefix match) are surfaced on stderr, not
+        # silently dropped, and are listed in the plan.
+        mixed_root = self.tmp_dir / "with_extra"
+        self._make_valid_x8_project(mixed_root)
+        _write_x8_wav(mixed_root / "random_field_note.wav", channels=1)
+        rc, out, err = _run_cli_session(["session", "create", str(mixed_root)], stdin=io.StringIO(""))
+        plan = json.loads(out)
+        self.assertEqual(
+            plan["unrecognized_files"], [str((mixed_root / "random_field_note.wav").resolve())]
+        )
+        self.assertIn("unrecognized WAV", err)
+        self.assertIn("random_field_note.wav", err)
 
         # `session` is a registered subcommand (not swallowed by bare-path shorthand),
         # and the bare-path shorthand still routes a WAV to `inspect`.

@@ -67,11 +67,6 @@ _X8_FILENAME_RE = re.compile(
 )
 
 
-class SessionError(Exception):
-    """Raised for unexpected session discovery failures (expected invalid input
-    is reported per-project in the plan instead of raising)."""
-
-
 @dataclass
 class _SpecInfo:
     """Parsed meaning of a filename ``<spec>`` token."""
@@ -79,7 +74,6 @@ class _SpecInfo:
     role: Literal["track", "mix"]
     track_numbers: tuple[int, ...]
     is_stereo: bool
-    expected_channels: int
     error: str | None = None
 
 
@@ -144,7 +138,6 @@ class SessionProject:
     sources: list[SessionSource] = field(default_factory=list)  # selected (non-MIX)
     excluded_sources: list[SessionSource] = field(default_factory=list)  # MIX etc.
     errors: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
     checks: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -163,7 +156,6 @@ class SessionProject:
             "output_path": str(self.output_path),
             "valid": self.is_valid,
             "errors": list(self.errors),
-            "warnings": list(self.warnings),
             "validation": dict(self.checks),
             "selected_tracks": [s.to_dict() for s in self.sources],
             "excluded_sources": [s.to_dict() for s in self.excluded_sources],
@@ -215,45 +207,41 @@ def _parse_x8_filename(name: str) -> tuple[str, str] | None:
 def _parse_spec(spec: str) -> _SpecInfo:
     """Interpret a spec token (MIX, mono track N, or stereo pair N-M)."""
     if spec == "MIX":
-        return _SpecInfo(role="mix", track_numbers=(), is_stereo=True, expected_channels=2)
+        return _SpecInfo(role="mix", track_numbers=(), is_stereo=True)
     if "-" in spec:
         left_s, right_s = spec.split("-", 1)
         try:
             left, right = int(left_s), int(right_s)
         except ValueError:
             return _SpecInfo(
-                role="track", track_numbers=(), is_stereo=True, expected_channels=2,
+                role="track", track_numbers=(), is_stereo=True,
                 error=f"invalid stereo pairing '{spec}' (expected 1-2, 3-4, or 5-6)",
             )
         if (left, right) not in VALID_STEREO_PAIRS:
             return _SpecInfo(
-                role="track", track_numbers=(left, right), is_stereo=True, expected_channels=2,
+                role="track", track_numbers=(left, right), is_stereo=True,
                 error=(
                     f"invalid stereo pairing '{spec}' "
                     f"(expected one of 1-2, 3-4, 5-6 within tracks {MIN_TRACK_NUMBER}..{MAX_TRACK_NUMBER})"
                 ),
             )
-        return _SpecInfo(
-            role="track", track_numbers=(left, right), is_stereo=True, expected_channels=2
-        )
+        return _SpecInfo(role="track", track_numbers=(left, right), is_stereo=True)
     try:
         number = int(spec)
     except ValueError:
         return _SpecInfo(
-            role="track", track_numbers=(), is_stereo=False, expected_channels=1,
+            role="track", track_numbers=(), is_stereo=False,
             error=f"invalid track number '{spec}'",
         )
     if not (MIN_TRACK_NUMBER <= number <= MAX_TRACK_NUMBER):
         return _SpecInfo(
-            role="track", track_numbers=(number,), is_stereo=False, expected_channels=1,
+            role="track", track_numbers=(number,), is_stereo=False,
             error=(
                 f"track number {number} out of range "
                 f"(expected {MIN_TRACK_NUMBER}..{MAX_TRACK_NUMBER})"
             ),
         )
-    return _SpecInfo(
-        role="track", track_numbers=(number,), is_stereo=False, expected_channels=1
-    )
+    return _SpecInfo(role="track", track_numbers=(number,), is_stereo=False)
 
 
 def _logical_identity(spec: _SpecInfo) -> tuple[str, str]:
@@ -388,13 +376,17 @@ def _validate_source_envelope(src: SessionSource) -> list[str]:
     return errors
 
 
+def _record(project: SessionProject, gate: str, errors: list[str]) -> None:
+    """Record one validation gate's outcome on the project."""
+    project.checks[gate] = "fail" if errors else "pass"
+    project.errors.extend(errors)
+
+
 def _validate_project(project: SessionProject) -> None:
     """Populate project.errors/checks for topology, envelope, alignment,
     originator, and recorder-state (extra material) gates."""
-    checks = project.checks
     sources = project.sources
-    mix = project.excluded_sources
-    every = [*sources, *mix]
+    every = [*sources, *project.excluded_sources]
 
     # -- Topology -----------------------------------------------------------
     topology_errors: list[str] = []
@@ -414,15 +406,13 @@ def _validate_project(project: SessionProject) -> None:
     # Spec/channel errors already recorded per-source; surface them here too.
     for src in every:
         topology_errors.extend(src.errors)
-    checks["topology"] = "fail" if topology_errors else "pass"
-    project.errors.extend(topology_errors)
+    _record(project, "topology", topology_errors)
 
     # -- Input envelope & filename/channel-count ----------------------------
     envelope_errors: list[str] = []
     for src in every:
         envelope_errors.extend(_validate_source_envelope(src))
-    checks["input_envelope"] = "fail" if envelope_errors else "pass"
-    project.errors.extend(envelope_errors)
+    _record(project, "input_envelope", envelope_errors)
 
     # -- Alignment (across all files incl. MIX) -----------------------------
     alignment_errors: list[str] = []
@@ -437,7 +427,9 @@ def _validate_project(project: SessionProject) -> None:
                 "conflicting sample format/bit depth across files: "
                 + ", ".join(f"{f}/{b}-bit" for f, b in sorted(formats))
             )
-        missing_tr = [s.filename for s in readable if s.bwf_time_reference is None]
+        # A time reference of 0 means the recorder left the field unset; it does
+        # not demonstrate alignment, so it fails closed like a missing reference.
+        missing_tr = [s.filename for s in readable if not s.bwf_time_reference]
         if missing_tr:
             alignment_errors.append(
                 "missing BWF time reference on: "
@@ -445,7 +437,7 @@ def _validate_project(project: SessionProject) -> None:
                 + " (automatic alignment cannot be verified; the common-start override "
                 "requires manual plan review)"
             )
-        present_trs = {s.bwf_time_reference for s in readable if s.bwf_time_reference is not None}
+        present_trs = {s.bwf_time_reference for s in readable if s.bwf_time_reference}
         if len(present_trs) > 1:
             alignment_errors.append(
                 f"conflicting BWF time references across files: {sorted(present_trs)} "
@@ -457,8 +449,7 @@ def _validate_project(project: SessionProject) -> None:
                 f"unequal frame counts across files: {sorted(frames)} "
                 "(no padding/trimming/offset guessing is performed)"
             )
-    checks["alignment"] = "fail" if alignment_errors else "pass"
-    project.errors.extend(alignment_errors)
+    _record(project, "alignment", alignment_errors)
 
     # -- Originator ---------------------------------------------------------
     originator_errors: list[str] = []
@@ -476,8 +467,7 @@ def _validate_project(project: SessionProject) -> None:
             f"conflicting BWF originators across files: {sorted(distinct)} "
             "(automatic X8 classification blocked; manual reclassification required)"
         )
-    checks["originator"] = "fail" if originator_errors else "pass"
-    project.errors.extend(originator_errors)
+    _record(project, "originator", originator_errors)
 
 
 # ---------------------------------------------------------------------------
@@ -566,5 +556,18 @@ def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
             project.checks.setdefault("recorder_state", "pass")
         _validate_project(project)
         plan.projects.append(project)
+
+    # Resolve output-path collisions so that same-prefix projects discovered in
+    # different folders never target the same archive file. This preserves the
+    # "never merge identical prefixes across folder boundaries" invariant at
+    # write time (creation in a later ticket relies on these intended paths).
+    path_counts: dict[Path, int] = {}
+    for proj in plan.projects:
+        path_counts[proj.output_path] = path_counts.get(proj.output_path, 0) + 1
+    for proj in plan.projects:
+        if path_counts[proj.output_path] > 1:
+            safe_name = sanitize_path_component(proj.prefix, fallback="session")
+            folder_tag = hashlib.sha256(str(proj.folder).encode("utf-8")).hexdigest()[:8]
+            proj.output_path = output_dir / f"{safe_name}_{folder_tag}.mka"
 
     return plan

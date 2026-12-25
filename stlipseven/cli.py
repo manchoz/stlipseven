@@ -59,7 +59,7 @@ from .mtp import (
     list_tp7_wav_files,
     query_tp7_midi_greet,
 )
-from .session import SessionError, discover_session_plan
+from .session import discover_session_plan
 from .ui import add_ui_arguments, launch_from_namespace
 
 
@@ -982,11 +982,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-config",
         action="store_true",
         help="Ignore saved config.json and use built-in defaults.",
-    )
-    p_session_create.add_argument(
-        "--json",
-        action="store_true",
-        help="Output the session plan as JSON (the plan is always printed as JSON).",
     )
 
     return parser
@@ -1985,15 +1980,22 @@ def _handle_session_create(args: argparse.Namespace) -> int:
 
     try:
         plan = discover_session_plan(folder, output_dir)
-    except SessionError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
     except OSError as exc:
         print(f"Error: cannot scan folder: {exc}", file=sys.stderr)
         return 1
 
     # Always display the reviewable plan as JSON on stdout.
     print(json.dumps(plan.to_dict(), indent=2))
+
+    # Surface unrecognized WAVs so no material is silently dropped from review.
+    if plan.unrecognized_files:
+        print(
+            f"Warning: {len(plan.unrecognized_files)} unrecognized WAV file(s) were not "
+            "included in any session project (no X8 project prefix match):",
+            file=sys.stderr,
+        )
+        for name in plan.unrecognized_files:
+            print(f"  {name}", file=sys.stderr)
 
     if not plan.projects:
         print(f"No recorder projects discovered under {folder}.", file=sys.stderr)
