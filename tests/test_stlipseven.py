@@ -216,9 +216,9 @@ class TestStlipSeven(unittest.TestCase):
         rc, out, err = _run_cli_session(
             ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
         )
-        # Non-TTY aborts (rc != 0) but still displays the plan and writes nothing.
-        self.assertNotEqual(rc, 0)
-        self.assertIn("interactive confirmation", err)
+        # Non-TTY exits cleanly (rc 0) with a clear notice, displays the plan, writes nothing.
+        self.assertEqual(rc, 0)
+        self.assertIn("non-interactive", err)
         plan = json.loads(out)
         self.assertEqual(plan["schema"], "stlipseven.session-plan")
         self.assertEqual(plan["schema_version"], 1)

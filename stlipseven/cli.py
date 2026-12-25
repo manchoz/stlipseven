@@ -2009,15 +2009,16 @@ def _handle_session_create(args: argparse.Namespace) -> int:
         print("Session plan has validation errors; no archives written.", file=sys.stderr)
         return 1
 
-    # Confirmation requires an interactive TTY; non-TTY aborts without writing.
+    # Non-TTY: display the plan and exit cleanly (0) with a clear notice.
+    # Interactive confirmation is required to approve; creation is a later ticket.
     if not sys.stdin.isatty():
         print(
-            "Error: 'session create' requires interactive confirmation of the plan. "
-            "Run in a TTY to review and confirm (non-interactive --yes arrives with "
-            "archive creation in a later release). No archives written.",
+            "Note: non-interactive terminal detected — displaying the session plan only. "
+            "Run in a TTY to review and confirm interactively (non-interactive --yes "
+            "arrives with archive creation in a later release). No archives written.",
             file=sys.stderr,
         )
-        return 2
+        return 0
 
     print(
         f"Review the plan above. Approve {len(plan.projects)} session project(s)? [y/N] ",
