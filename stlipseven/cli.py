@@ -60,7 +60,12 @@ from .mtp import (
     query_tp7_midi_greet,
 )
 from .session import discover_session_plan
-from .session_archive import create_session_archive, inspect_session_archive
+from .session_archive import (
+    create_session_archive,
+    inspect_session_archive,
+    is_session_archive,
+    restore_session_archive,
+)
 from .ui import add_ui_arguments, launch_from_namespace
 
 
@@ -739,20 +744,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_backup.add_argument("--json", action="store_true", help="Output backup result(s) as JSON.")
 
-    # 3c. `restore` subcommand (.tp7/ or .wv -> bit-exact multitrack WAV)
+    # 3c. `restore` subcommand (.tp7/ or .wv -> bit-exact multitrack WAV;
+    # session archive -> one WAV per logical track)
     p_restore = subparsers.add_parser(
         "restore",
-        help="Restore a .tp7/ FLAC bundle, .mka Matroska file, or .wv WavPack archive back into a multitrack WAV.",
+        help="Restore a .tp7/ FLAC bundle, .mka Matroska file, or .wv WavPack archive back into a multitrack WAV; a session archive restores as one WAV per logical track.",
     )
     p_restore.add_argument(
         "backup_path",
-        help="Path to a .tp7/ backup directory, its manifest.json, an .mka Matroska file, or a .wv WavPack archive.",
+        help="Path to a .tp7/ backup directory, its manifest.json, an .mka Matroska file (backup or session archive), or a .wv WavPack archive.",
     )
     p_restore.add_argument(
         "-o",
         "--output",
         default=None,
-        help="Output WAV path or directory (default: next to the backup with the original filename).",
+        help="Output WAV path or directory for backups (default: next to the backup with the original filename); for session archives, the output directory (default: a new <project>_restored/ next to the archive).",
     )
     p_restore.add_argument("--json", action="store_true", help="Output restore result as JSON.")
 
@@ -1678,6 +1684,34 @@ def _handle_backup(args: argparse.Namespace) -> int:
 
 
 def _handle_restore(args: argparse.Namespace) -> int:
+    # Session archives dispatch by their session.json manifest (content-based,
+    # never suffix alone) and restore as separate per-track WAVs; legacy
+    # .tp7/ / .mka / .wv backup paths are untouched.
+    if is_session_archive(args.backup_path):
+        try:
+            res = restore_session_archive(
+                args.backup_path,
+                args.output,
+                on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+            )
+        except (BackupError, OSError, ValueError) as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc)}, indent=2))
+            else:
+                print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"Restored session '{res.project_id}' ({len(res.tracks)} track(s)) -> {res.output_dir}")
+            for track in res.tracks:
+                print(
+                    f"  {track.logical_name} ({track.layout}, {track.channels}ch "
+                    f"{track.bit_depth}-bit/{track.sample_rate} Hz, {track.frame_count} frames): "
+                    f"{track.restored_path}"
+                )
+        return 0
+
     try:
         res: RestoreResult = restore_backup(
             backup_path=args.backup_path,
@@ -1839,6 +1873,7 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Compress a recording as a single .wv WavPack archive (requires `wavpack`)", "stlipseven backup recording.wav --format wv"),
             ("Back up all TP-7 recordings over USB MTP incrementally in one session", "stlipseven tp7 backup -o ./tp7_backups"),
             ("Restore a .mka, .tp7/, or .wv backup bit-identically back to multitrack .wav", "stlipseven restore ./backups/recording.mka -o ./restored.wav"),
+            ("Restore a session archive as one separate WAV per logical track", "stlipseven restore ./backups/260924_0038.mka"),
             ("Repack .tp7/ bundles in a folder to .mka losslessly (fast path, deleting verified sources)", "stlipseven repack ./backups --from flac --to mka --delete-source"),
         ),
     ),
