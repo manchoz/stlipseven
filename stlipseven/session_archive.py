@@ -153,6 +153,11 @@ class SessionArchiveError(BackupError):
     """Actionable failure while creating, validating, or inspecting a session archive."""
 
 
+def _overwrite_error(target: Path) -> SessionArchiveError:
+    """Standard no-clobber publish error shared by the session file publishers."""
+    return SessionArchiveError(f"refusing to overwrite existing file: {target}")
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -1005,11 +1010,8 @@ def create_session_archive(
                 + "; ".join(errors)
             )
 
-        # Publish atomically without clobbering an existing output.
-        if target.exists():
-            raise SessionArchiveError(
-                f"refusing to overwrite existing session archive: {target}"
-            )
+        # Publish atomically without clobbering an existing output (the helper
+        # performs the atomic no-clobber check).
         _backup.publish_no_clobber(
             staged_archive,
             target,
@@ -1443,11 +1445,7 @@ def restore_session_archive(
         created_dest = not dest_dir.exists()
         dest_dir.mkdir(parents=True, exist_ok=True)
         for _entry, _extracted, rebuilt, target in plan:
-            _backup.publish_no_clobber(
-                rebuilt,
-                target,
-                lambda p: SessionArchiveError(f"refusing to overwrite existing file: {p}"),
-            )
+            _backup.publish_no_clobber(rebuilt, target, _overwrite_error)
             moved.append(target)
 
         restored = [
@@ -1722,11 +1720,7 @@ def _publish_sidecar_no_clobber(path: Path, payload: dict[str, Any]) -> None:
             tmp_path = Path(fh.name)
             fh.write(text)
             fh.flush()
-        _backup.publish_no_clobber(
-            tmp_path,
-            path,
-            lambda p: SessionArchiveError(f"refusing to overwrite existing file: {p}"),
-        )
+        _backup.publish_no_clobber(tmp_path, path, _overwrite_error)
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -1841,13 +1835,7 @@ def extract_session_stems_with_sidecar(
         session_dir.mkdir(parents=True, exist_ok=True)
         for item in included:
             target = item.target
-            if target.exists():
-                raise SessionArchiveError(f"refusing to overwrite existing file: {target}")
-            _backup.publish_no_clobber(
-                item.restored_path,
-                target,
-                lambda p: SessionArchiveError(f"refusing to overwrite existing file: {p}"),
-            )
+            _backup.publish_no_clobber(item.restored_path, target, _overwrite_error)
             published.append(target)
 
         included_ids = {item.track_id for item in included}

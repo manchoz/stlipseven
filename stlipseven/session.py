@@ -855,11 +855,11 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
     root_folder = _plan_absolute_path(data, "root_folder", "plan")
     _plan_require(root_folder.is_dir(), f"plan: root folder is not a directory: {root_folder}")
     output_dir = _plan_absolute_path(data, "output_dir", "plan")
-    if output_dir != invocation_output_dir.resolve():
+    invocation_dir = invocation_output_dir.resolve()
+    if output_dir != invocation_dir:
         raise SessionPlanError(
             f"edited plan output_dir {output_dir} differs from the invocation's output "
-            f"directory {invocation_output_dir.resolve()}; re-run with -o to change the "
-            "output directory"
+            f"directory {invocation_dir}; re-run with -o to change the output directory"
         )
     projects_data = data.get("projects")
     _plan_require(isinstance(projects_data, list), "plan: 'projects' must be an array")
