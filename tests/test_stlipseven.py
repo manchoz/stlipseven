@@ -706,6 +706,18 @@ class TestStlipSeven(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def _assert_approval_rc(self, rc: int, err: str, out_dir: Path) -> None:
+        """Approval succeeds with MKVToolNix; without it, archive creation fails
+        actionably with no archives (plan-out, written before creation, may exist).
+        """
+        if is_mka_supported():
+            self.assertEqual(rc, 0, err)
+        else:
+            self.assertEqual(rc, 1)
+            self.assertIn("mkvtoolnix", err.lower())
+            existing = list(out_dir.rglob("*.mka")) if out_dir.exists() else []
+            self.assertEqual(existing, [])
+
     def test_session_create_edit_flag_safety(self) -> None:
         """--edit/--yes exclusivity, non-TTY abort, editor/JSON/schema failures."""
         root = self.tmp_dir / "edit_safe"
@@ -874,7 +886,7 @@ class TestStlipSeven(unittest.TestCase):
             "rename",
             _TtyInput("y\n"),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out_dir)
         self.assertTrue(plan_out.is_file())
         approved = json.loads(plan_out.read_text(encoding="utf-8"))
         self.assertEqual(approved["schema_version"], 2)
@@ -902,7 +914,7 @@ class TestStlipSeven(unittest.TestCase):
             "include-mix",
             _TtyInput("y\n"),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out2)
         proj2 = json.loads(plan_out2.read_text(encoding="utf-8"))["projects"][0]
         self.assertEqual(proj2["excluded_sources"], [])
         self.assertIn("mix", [t["role"] for t in proj2["selected_tracks"]])
@@ -922,7 +934,7 @@ class TestStlipSeven(unittest.TestCase):
             "exclude-first",
             _TtyInput("y\n"),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out3)
         proj3 = json.loads(plan_out3.read_text(encoding="utf-8"))["projects"][0]
         self.assertEqual(len(proj3["selected_tracks"]), 2)
         self.assertEqual(len(proj3["excluded_sources"]), 2)  # MIX + excluded pair
@@ -952,7 +964,7 @@ class TestStlipSeven(unittest.TestCase):
             "merge-projects",
             _TtyInput("y\n"),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out4)
         approved4 = json.loads(plan_out4.read_text(encoding="utf-8"))
         self.assertEqual(approved4["project_count"], 1)
         self.assertEqual(len(approved4["projects"][0]["selected_tracks"]), 3)
@@ -989,7 +1001,7 @@ class TestStlipSeven(unittest.TestCase):
             "common-start-override",
             _TtyInput("y\n"),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out_dir)
         approved = json.loads(plan_out.read_text(encoding="utf-8"))
         self.assertTrue(approved["projects"][0]["common_start_override"])
         if is_mka_supported():
@@ -1046,7 +1058,7 @@ class TestStlipSeven(unittest.TestCase):
             "originator-classification",
             _TtyInput("y\n"),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out4)
 
         # A missing originator may be accepted only through the reviewed plan.
         root5 = self.tmp_dir / "ov_missing_org"
@@ -1064,7 +1076,7 @@ class TestStlipSeven(unittest.TestCase):
             "originator-classification",
             _TtyInput("y\n"),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out5)
 
     def test_session_create_plan_out_audit(self) -> None:
         """--plan-out writes only the approved plan, no-clobber, prefs untouched."""
@@ -1086,7 +1098,7 @@ class TestStlipSeven(unittest.TestCase):
             ["session", "create", str(root), "-o", str(out_dir), "--yes", "--plan-out", str(plan_out)],
             stdin=io.StringIO(""),
         )
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, out_dir)
         self.assertTrue(plan_out.is_file())
         approved = json.loads(plan_out.read_text(encoding="utf-8"))
         self.assertEqual(approved["schema"], "stlipseven.session-plan")
@@ -1135,7 +1147,7 @@ class TestStlipSeven(unittest.TestCase):
         pref_dir = self.tmp_dir / "pref_out"
         save_config(StlipSevenConfig(backup_output_dir=str(pref_dir)))
         rc, _, err = _run_cli_session(["session", "create", str(root), "--yes"], stdin=io.StringIO(""))
-        self.assertEqual(rc, 0, err)
+        self._assert_approval_rc(rc, err, pref_dir)
         if is_mka_supported():
             self.assertTrue((pref_dir / "260924_0038.mka").is_file())
 
