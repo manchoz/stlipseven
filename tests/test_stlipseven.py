@@ -13,6 +13,7 @@ import json
 import math
 import os
 import plistlib
+import shlex
 import shutil
 import struct
 import subprocess
@@ -293,6 +294,81 @@ def _run_cli_session(argv: list[str], stdin: io.StringIO | None = None) -> tuple
     return rc, out.getvalue(), err.getvalue()
 
 
+# Fake $EDITOR script for issue-#6 plan-editing tests. Driven entirely through
+# the CLI boundary: STLIPSEVEN_TEST_EDIT_MODE selects the edit, and the script
+# receives the temporary plan file as its last argument.
+_FAKE_EDITOR_SCRIPT = '''
+import json, os, sys
+
+path = sys.argv[-1]
+mode = os.environ.get("STLIPSEVEN_TEST_EDIT_MODE", "noop")
+
+if mode == "fail":
+    sys.exit(3)
+if mode == "break-json":
+    with open(path, "w") as fh:
+        fh.write("{not json")
+    sys.exit(0)
+
+with open(path) as fh:
+    data = json.load(fh)
+
+if mode == "bump-schema":
+    data["schema_version"] = 99
+elif mode == "strip-fingerprint":
+    del data["projects"][0]["selected_tracks"][0]["fingerprint_sha256"]
+elif mode == "rename":
+    track = data["projects"][0]["selected_tracks"][0]
+    track["logical_name"] = "Edited Name"
+    track["track_id"] = "track-edited"
+elif mode == "include-mix":
+    proj = data["projects"][0]
+    proj["selected_tracks"].extend(proj["excluded_sources"])
+    proj["excluded_sources"] = []
+elif mode == "exclude-first":
+    proj = data["projects"][0]
+    proj["excluded_sources"].append(proj["selected_tracks"].pop(0))
+elif mode == "drop-first-track":
+    data["projects"][0]["selected_tracks"].pop(0)
+elif mode == "drop-project":
+    data["projects"].pop()
+elif mode == "merge-projects":
+    # Explicit cross-folder assembly: move the last project's sources into the
+    # first project, then remove the last project.
+    first = data["projects"][0]
+    last = data["projects"].pop()
+    first["selected_tracks"].extend(last["selected_tracks"])
+    first["excluded_sources"].extend(last["excluded_sources"])
+elif mode == "collide-outputs":
+    data["projects"][1]["output_path"] = data["projects"][0]["output_path"]
+elif mode == "escape-output-dir":
+    out = data["projects"][0]["output_path"]
+    data["projects"][0]["output_path"] = os.path.join(os.path.dirname(out), "..", "escaped.mka")
+elif mode == "common-start-override":
+    for proj in data["projects"]:
+        proj["common_start_override"] = True
+elif mode == "originator-classification":
+    for proj in data["projects"]:
+        proj["originator_classification"] = "Tascam Portacapture X8 (reviewed)"
+elif mode == "clear-errors":
+    for proj in data["projects"]:
+        proj["errors"] = []
+        proj["valid"] = True
+elif mode == "stale-source":
+    # Flip the final payload byte: the audio fingerprint changes while the
+    # frame count and file size stay identical.
+    target = os.environ["STLIPSEVEN_TEST_STALE_TARGET"]
+    with open(target, "r+b") as fh:
+        fh.seek(-1, os.SEEK_END)
+        last = fh.read(1)
+        fh.seek(-1, os.SEEK_END)
+        fh.write(bytes([last[0] ^ 0xFF]))
+
+with open(path, "w") as fh:
+    json.dump(data, fh, indent=2)
+'''
+
+
 def _session_invalid_plan(testcase: unittest.TestCase, setup, prefix: str) -> dict:
     """Build an invalid session project in a fresh dir; assert it fails closed.
 
@@ -356,7 +432,7 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("non-interactive", err)
         plan = json.loads(out)
         self.assertEqual(plan["schema"], "stlipseven.session-plan")
-        self.assertEqual(plan["schema_version"], 1)
+        self.assertEqual(plan["schema_version"], 2)
         self.assertEqual(plan["output_dir"], str(out_dir.resolve()))
 
         # Three projects: takeA/0038, takeA/0039, takeB/0038 (no cross-folder merge).
@@ -598,6 +674,472 @@ class TestStlipSeven(unittest.TestCase):
                 self.assertIn(subcmd, script)
 
     # ------------------------------------------------------------------
+    # Session plan editing, audit & revalidation (issue #6, parent #1)
+    # ------------------------------------------------------------------
+
+    def _run_cli_session_edit(
+        self,
+        argv: list[str],
+        mode: str,
+        stdin: io.StringIO,
+        *,
+        stale_target: Path | None = None,
+    ) -> tuple[int, str, str]:
+        """Run cli_main with a fake $EDITOR script (CLI-boundary simulation)."""
+        script = self.tmp_dir / "fake_editor.py"
+        script.write_text(_FAKE_EDITOR_SCRIPT, encoding="utf-8")
+        keys = ("EDITOR", "VISUAL", "STLIPSEVEN_TEST_EDIT_MODE", "STLIPSEVEN_TEST_STALE_TARGET")
+        old = {k: os.environ.get(k) for k in keys}
+        os.environ["EDITOR"] = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+        os.environ.pop("VISUAL", None)
+        os.environ["STLIPSEVEN_TEST_EDIT_MODE"] = mode
+        if stale_target is not None:
+            os.environ["STLIPSEVEN_TEST_STALE_TARGET"] = str(stale_target)
+        else:
+            os.environ.pop("STLIPSEVEN_TEST_STALE_TARGET", None)
+        try:
+            return _run_cli_session(argv, stdin=stdin)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_session_create_edit_flag_safety(self) -> None:
+        """--edit/--yes exclusivity, non-TTY abort, editor/JSON/schema failures."""
+        root = self.tmp_dir / "edit_safe"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "edit_safe_out"
+        plan_out = self.tmp_dir / "plan.json"
+
+        # --edit and --yes are mutually exclusive (usage error, no writes).
+        rc, _, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit", "--yes"],
+            stdin=_TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("mutually exclusive", err)
+        self.assertFalse(out_dir.exists())
+
+        # Non-TTY --edit aborts cleanly without invoking the editor (mode
+        # "fail" would exit 1 if the editor had run).
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "fail",
+            io.StringIO(""),
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("non-interactive", err)
+        self.assertFalse(out_dir.exists())
+
+        # Editor failure: actionable error, no writes, no plan-out.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit", "--plan-out", str(plan_out)],
+            "fail",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("exited with status 3", err)
+        self.assertFalse(plan_out.exists())
+        self.assertFalse(out_dir.exists())
+
+        # Invalid JSON from the editor.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "break-json",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("not valid JSON", err)
+
+        # Schema-version mismatch fails closed.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "bump-schema",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("schema_version", err)
+
+        # A stripped fingerprint is a structural error, not a silent re-accept.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "strip-fingerprint",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("fingerprint_sha256", err)
+
+        # User rejection after a no-op edit: clean abort, no plan-out written.
+        rc, out, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit", "--plan-out", str(plan_out)],
+            "noop",
+            _TtyInput("n\n"),
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("Aborted", out + err)
+        self.assertFalse(plan_out.exists())
+        self.assertFalse(out_dir.exists())
+
+    def test_session_create_edit_revalidation_fail_closed(self) -> None:
+        """Stale sources, dropped material, collisions, enforced exclusions."""
+        out_dir = self.tmp_dir / "edit_fail_out"
+
+        # Stale fingerprint: the editor flips a payload byte between display
+        # and revalidation; approval must fail closed with no writes.
+        root = self.tmp_dir / "edit_stale"
+        self._make_valid_x8_project(root)
+        victim = root / "260924_0038_1-2.WAV"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "stale-source",
+            _TtyInput("y\n"),
+            stale_target=victim,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("changed since the plan was displayed", err)
+        self.assertFalse(out_dir.exists())
+
+        # Dropping a discovered track from the plan silently drops material.
+        root2 = self.tmp_dir / "edit_drop"
+        self._make_valid_x8_project(root2)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root2), "-o", str(out_dir), "--edit"],
+            "drop-first-track",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("not accounted for in the edited plan", err)
+        self.assertFalse(out_dir.exists())
+
+        # Two independent projects for the collision/drop-project cases.
+        root3 = self.tmp_dir / "edit_multi"
+        self._make_valid_x8_project(root3 / "takeA", prefix="260924_0038")
+        self._make_valid_x8_project(root3 / "takeB", prefix="260924_0039")
+
+        # Deleting a whole project without re-homing its sources fails closed.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root3), "-o", str(out_dir), "--edit"],
+            "drop-project",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("not accounted for in the edited plan", err)
+
+        # Output collision between two projects.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root3), "-o", str(out_dir), "--edit"],
+            "collide-outputs",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("output collision", err)
+
+        # Output path escaping the plan output directory.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root3), "-o", str(out_dir), "--edit"],
+            "escape-output-dir",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("escapes the plan output directory", err)
+        self.assertFalse(out_dir.exists())
+
+        # Recorder-state exclusions remain enforced: clearing the displayed
+        # errors does not make extra non-single-pass material approvable.
+        root4 = self.tmp_dir / "edit_recstate"
+        root4.mkdir()
+        _write_x8_wav(root4 / "P_1.WAV", channels=1)
+        _write_x8_wav(root4 / "P_2.WAV", channels=1)
+        _write_x8_wav(root4 / "P_1_take2.WAV", channels=1)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root4), "-o", str(out_dir), "--edit"],
+            "clear-errors",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("non-single-pass material", err)
+        self.assertFalse(out_dir.exists())
+
+    def test_session_create_edit_approved_changes(self) -> None:
+        """Approved edits: renames, MIX inclusion, selection, cross-folder assembly."""
+        # Rename + --plan-out preserves the final edited plan for audit.
+        root = self.tmp_dir / "edit_rename"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "edit_rename_out"
+        plan_out = self.tmp_dir / "approved_plan.json"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit", "--plan-out", str(plan_out)],
+            "rename",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(plan_out.is_file())
+        approved = json.loads(plan_out.read_text(encoding="utf-8"))
+        self.assertEqual(approved["schema_version"], 2)
+        names = [t["logical_name"] for t in approved["projects"][0]["selected_tracks"]]
+        self.assertIn("Edited Name", names)
+        track_ids = [t["track_id"] for t in approved["projects"][0]["selected_tracks"]]
+        self.assertIn("track-edited", track_ids)
+        # Transient plan state is never persisted to preferences.
+        self.assertFalse(Path(os.environ["STLIPSEVEN_CONFIG"]).exists())
+        if is_mka_supported():
+            archive = out_dir / "260924_0038.mka"
+            self.assertTrue(archive.is_file(), err)
+            rc, out, _ = _run_cli_session(["inspect", str(archive), "--json"], stdin=io.StringIO(""))
+            self.assertEqual(rc, 0)
+            manifest = json.loads(out)["manifest"]
+            self.assertIn("Edited Name", [t["logical_name"] for t in manifest["tracks"]])
+
+        # MIX inclusion: the reviewed plan can archive the MIX as a track.
+        root2 = self.tmp_dir / "edit_mix"
+        self._make_valid_x8_project(root2)
+        out2 = self.tmp_dir / "edit_mix_out"
+        plan_out2 = self.tmp_dir / "mix_plan.json"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root2), "-o", str(out2), "--edit", "--plan-out", str(plan_out2)],
+            "include-mix",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+        proj2 = json.loads(plan_out2.read_text(encoding="utf-8"))["projects"][0]
+        self.assertEqual(proj2["excluded_sources"], [])
+        self.assertIn("mix", [t["role"] for t in proj2["selected_tracks"]])
+        if is_mka_supported():
+            rc, out, _ = _run_cli_session(
+                ["inspect", str(out2 / "260924_0038.mka"), "--json"], stdin=io.StringIO("")
+            )
+            self.assertEqual(len(json.loads(out)["manifest"]["tracks"]), 4)
+
+        # Track selection: an excluded pair stays accounted but is not archived.
+        root3 = self.tmp_dir / "edit_exclude"
+        self._make_valid_x8_project(root3)
+        out3 = self.tmp_dir / "edit_exclude_out"
+        plan_out3 = self.tmp_dir / "exclude_plan.json"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root3), "-o", str(out3), "--edit", "--plan-out", str(plan_out3)],
+            "exclude-first",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+        proj3 = json.loads(plan_out3.read_text(encoding="utf-8"))["projects"][0]
+        self.assertEqual(len(proj3["selected_tracks"]), 2)
+        self.assertEqual(len(proj3["excluded_sources"]), 2)  # MIX + excluded pair
+        if is_mka_supported():
+            rc, out, _ = _run_cli_session(
+                ["inspect", str(out3 / "260924_0038.mka"), "--json"], stdin=io.StringIO("")
+            )
+            self.assertEqual(len(json.loads(out)["manifest"]["tracks"]), 2)
+
+        # Explicit cross-folder assembly: a project split across folders is
+        # completed by moving the discovered entries. Discovery alone never
+        # merges the identical prefix across the folder boundary.
+        root4 = self.tmp_dir / "edit_xfolder"
+        _write_x8_wav(root4 / "takeA" / "P_1-2.WAV", channels=2)
+        _write_x8_wav(root4 / "takeA" / "P_3-4.WAV", channels=2)
+        _write_x8_wav(root4 / "takeA" / "P_MIX.WAV", channels=2)
+        _write_x8_wav(root4 / "takeB" / "P_5-6.WAV", channels=2)
+        out4 = self.tmp_dir / "edit_xfolder_out"
+        rc, out, _ = _run_cli_session(
+            ["session", "create", str(root4), "-o", str(out4)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["project_count"], 2)
+        plan_out4 = self.tmp_dir / "xfolder_plan.json"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root4), "-o", str(out4), "--edit", "--plan-out", str(plan_out4)],
+            "merge-projects",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+        approved4 = json.loads(plan_out4.read_text(encoding="utf-8"))
+        self.assertEqual(approved4["project_count"], 1)
+        self.assertEqual(len(approved4["projects"][0]["selected_tracks"]), 3)
+        if is_mka_supported():
+            archives = list(out4.rglob("*.mka"))
+            self.assertEqual(len(archives), 1)
+            rc, out, _ = _run_cli_session(["inspect", str(archives[0]), "--json"], stdin=io.StringIO(""))
+            self.assertEqual(len(json.loads(out)["manifest"]["tracks"]), 3)
+
+    def test_session_create_edit_overrides(self) -> None:
+        """Common-start override and originator reclassification rules."""
+
+        def two_mono(folder: Path, **kw) -> None:
+            folder.mkdir(parents=True, exist_ok=True)
+            _write_x8_wav(folder / "P_1.WAV", channels=1, **kw)
+            _write_x8_wav(folder / "P_2.WAV", channels=1, **kw)
+
+        # Missing BWF timing (zeroed time reference) with equal frame counts is
+        # not approvable as detected...
+        root = self.tmp_dir / "ov_missing_tr"
+        two_mono(root, time_ref=0)
+        out_dir = self.tmp_dir / "ov_missing_tr_out"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "noop",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("missing BWF time reference", err)
+        # ...but approvable through the explicit common-start override.
+        plan_out = self.tmp_dir / "override_plan.json"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit", "--plan-out", str(plan_out)],
+            "common-start-override",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+        approved = json.loads(plan_out.read_text(encoding="utf-8"))
+        self.assertTrue(approved["projects"][0]["common_start_override"])
+        if is_mka_supported():
+            archive = out_dir / "P.mka"
+            self.assertTrue(archive.is_file(), err)
+            rc, out, _ = _run_cli_session(["inspect", str(archive), "--json"], stdin=io.StringIO(""))
+            self.assertEqual(rc, 0)
+            manifest = json.loads(out)["manifest"]
+            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(manifest["alignment"]["strategy"], "common-start-override")
+            self.assertIsNone(manifest["alignment"]["bwf_time_reference_samples"])
+
+        # The override cannot excuse unequal frame counts.
+        root2 = self.tmp_dir / "ov_unequal"
+        root2.mkdir()
+        _write_x8_wav(root2 / "P_1.WAV", channels=1, time_ref=0, frames=1000)
+        _write_x8_wav(root2 / "P_2.WAV", channels=1, time_ref=0, frames=2000)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root2), "-o", str(self.tmp_dir / "ov_unequal_out"), "--edit"],
+            "common-start-override",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("unequal frame counts", err)
+
+        # The override cannot excuse conflicting timestamps.
+        root3 = self.tmp_dir / "ov_conflicting"
+        root3.mkdir()
+        _write_x8_wav(root3 / "P_1.WAV", channels=1, time_ref=100)
+        _write_x8_wav(root3 / "P_2.WAV", channels=1, time_ref=200)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root3), "-o", str(self.tmp_dir / "ov_conflicting_out"), "--edit"],
+            "common-start-override",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("conflicting BWF time references", err)
+
+        # Conflicting originators require explicit manual reclassification.
+        root4 = self.tmp_dir / "ov_originator"
+        root4.mkdir()
+        _write_x8_wav(root4 / "P_1.WAV", channels=1, originator="TASCAM X8")
+        _write_x8_wav(root4 / "P_2.WAV", channels=1, originator="Other Recorder")
+        out4 = self.tmp_dir / "ov_originator_out"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root4), "-o", str(out4), "--edit"],
+            "noop",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("conflicting BWF originators", err)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root4), "-o", str(out4), "--edit"],
+            "originator-classification",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+
+        # A missing originator may be accepted only through the reviewed plan.
+        root5 = self.tmp_dir / "ov_missing_org"
+        two_mono(root5, originator=None)
+        out5 = self.tmp_dir / "ov_missing_org_out"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root5), "-o", str(out5), "--edit"],
+            "noop",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("missing BWF originator", err)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root5), "-o", str(out5), "--edit"],
+            "originator-classification",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+
+    def test_session_create_plan_out_audit(self) -> None:
+        """--plan-out writes only the approved plan, no-clobber, prefs untouched."""
+        root = self.tmp_dir / "planout_root"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "planout_out"
+        plan_out = self.tmp_dir / "plan.json"
+
+        # Non-TTY without --yes: no approval, no plan-out.
+        rc, _, _ = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--plan-out", str(plan_out)],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(plan_out.exists())
+
+        # --yes approves: plan-out preserves the approved plan for audit.
+        rc, _, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes", "--plan-out", str(plan_out)],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(plan_out.is_file())
+        approved = json.loads(plan_out.read_text(encoding="utf-8"))
+        self.assertEqual(approved["schema"], "stlipseven.session-plan")
+        self.assertEqual(approved["project_count"], 1)
+        if is_mka_supported():
+            self.assertTrue((out_dir / "260924_0038.mka").is_file())
+        # Transient plan state is never persisted to preferences.
+        self.assertFalse(Path(os.environ["STLIPSEVEN_CONFIG"]).exists())
+
+        # No-clobber: an existing plan-out path fails before any archive write.
+        out_dir2 = self.tmp_dir / "planout_out2"
+        rc, _, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir2), "--yes", "--plan-out", str(plan_out)],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing to overwrite existing plan output", err)
+        self.assertFalse(out_dir2.exists())
+
+        # Collision with an archive output path fails before any write.
+        out_dir3 = self.tmp_dir / "planout_out3"
+        out_dir3.mkdir()
+        colliding = out_dir3 / "260924_0038.mka"
+        rc, _, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir3), "--yes", "--plan-out", str(colliding)],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("collides with a session archive output", err)
+        self.assertEqual(list(out_dir3.rglob("*.mka")), [])
+
+        # Missing plan-out parent directory is actionable.
+        rc, _, err = _run_cli_session(
+            [
+                "session", "create", str(root), "-o", str(out_dir3), "--yes",
+                "--plan-out", str(self.tmp_dir / "no_such_dir" / "plan.json"),
+            ],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("plan output directory does not exist", err)
+
+        # The saved output-directory preference still drives the default target.
+        from stlipseven.config import StlipSevenConfig, save_config
+
+        pref_dir = self.tmp_dir / "pref_out"
+        save_config(StlipSevenConfig(backup_output_dir=str(pref_dir)))
+        rc, _, err = _run_cli_session(["session", "create", str(root), "--yes"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        if is_mka_supported():
+            self.assertTrue((pref_dir / "260924_0038.mka").is_file())
+
+    # ------------------------------------------------------------------
     # Session archive creation & inspection (issue #3, parent #1)
     # ------------------------------------------------------------------
 
@@ -652,7 +1194,7 @@ class TestStlipSeven(unittest.TestCase):
 
         manifest = report["manifest"]
         self.assertEqual(manifest["schema"], "stlipseven.session-archive")
-        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["schema_version"], 2)
         self.assertEqual(manifest["alignment"]["strategy"], "common-timeline-zero")
         self.assertEqual(manifest["alignment"]["bwf_time_reference_samples"], _X8_TIME_REF)
         self.assertEqual(manifest["frame_count"], 1000)
@@ -1342,7 +1884,7 @@ class TestStlipSeven(unittest.TestCase):
         src_sess = sidecar["source_session"]
         self.assertEqual(src_sess["project_id"], "260924_0038")
         self.assertEqual(src_sess["session_schema"], "stlipseven.session-archive")
-        self.assertEqual(src_sess["session_schema_version"], 1)
+        self.assertEqual(src_sess["session_schema_version"], 2)
         self.assertEqual(src_sess["archive_filename"], archive.name)
         self.assertEqual(sidecar["active_threshold_db"], -70.0)
         self.assertIs(sidecar["active_only"], False)

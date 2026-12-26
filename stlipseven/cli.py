@@ -5,13 +5,16 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
 from datetime import datetime
@@ -59,7 +62,12 @@ from .mtp import (
     list_tp7_wav_files,
     query_tp7_midi_greet,
 )
-from .session import discover_session_plan
+from .session import (
+    SessionPlan,
+    SessionPlanError,
+    discover_session_plan,
+    revalidate_session_plan,
+)
 from .session_archive import (
     SessionExtractResult,
     create_session_archive,
@@ -993,7 +1001,9 @@ def build_parser() -> argparse.ArgumentParser:
             "session. 'create' discovers recorder projects, validates topology/formats/"
             "alignment, and displays a reviewable JSON session plan. Interactive approval "
             "or --yes creates one lossless .mka session archive per approved project in "
-            "the same invocation; anything else writes nothing."
+            "the same invocation; anything else writes nothing. '--edit' opens the plan "
+            "in $EDITOR for reviewed corrections (revalidated before confirmation); "
+            "'--plan-out' preserves the final approved plan for audit."
         ),
     )
     session_sub = p_session.add_subparsers(dest="session_command")
@@ -1015,6 +1025,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--yes",
         action="store_true",
         help="Accept the displayed plan and create the session archive(s) without interactive confirmation (for automation).",
+    )
+    p_session_create.add_argument(
+        "--edit",
+        action="store_true",
+        help=(
+            "Open the displayed JSON plan in $EDITOR within this invocation, revalidate "
+            "the edited plan, and ask for confirmation (mutually exclusive with --yes; "
+            "requires an interactive TTY)."
+        ),
+    )
+    p_session_create.add_argument(
+        "--plan-out",
+        default=None,
+        metavar="PATH",
+        help=(
+            "After approval, write the final approved plan (including all edits) as JSON "
+            "to PATH for audit; never overwrites an existing file and writes nothing "
+            "unless the plan is approved."
+        ),
     )
     p_session_create.add_argument(
         "--no-config",
@@ -2153,13 +2182,112 @@ def _handle_help(args: argparse.Namespace) -> int:
     return 0
 
 
+class _SessionPlanEditError(Exception):
+    """Actionable failure in the --edit/$EDITOR or --plan-out flow (issue #6)."""
+
+
+def _edit_plan_in_editor(plan_dict: dict) -> dict:
+    """Open the displayed plan JSON in $EDITOR and return the edited document.
+
+    The temporary plan file is always discarded; editor failure or invalid
+    JSON raises _SessionPlanEditError with an actionable message.
+    """
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    try:
+        argv = shlex.split(editor)
+    except ValueError as exc:
+        raise _SessionPlanEditError(f"cannot parse editor command {editor!r}: {exc}") from exc
+    if not argv:
+        raise _SessionPlanEditError("editor command is empty; set $VISUAL or $EDITOR")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="stlipseven-session-plan-",
+            suffix=".json",
+            delete=False,
+        ) as fh:
+            json.dump(plan_dict, fh, indent=2)
+            fh.write("\n")
+            tmp_path = Path(fh.name)
+        try:
+            proc = subprocess.run([*argv, str(tmp_path)], check=False)
+        except OSError as exc:
+            raise _SessionPlanEditError(f"cannot run editor {argv[0]!r}: {exc}") from exc
+        if proc.returncode != 0:
+            raise _SessionPlanEditError(
+                f"editor {argv[0]!r} exited with status {proc.returncode}; "
+                "no changes were applied and nothing was written"
+            )
+        try:
+            text = tmp_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise _SessionPlanEditError(f"cannot read the edited plan: {exc}") from exc
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise _SessionPlanEditError(f"edited plan is not valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise _SessionPlanEditError("edited plan must be a JSON object")
+        return data
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _write_plan_output_no_clobber(path: Path, payload: dict) -> None:
+    """Publish the approved plan JSON atomically, never overwriting (issue #6)."""
+    text = json.dumps(payload, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        try:
+            os.link(tmp_path, path)  # atomic no-clobber publish
+        except OSError as exc:
+            if exc.errno == errno.EEXIST or path.exists():
+                raise _SessionPlanEditError(
+                    f"refusing to overwrite existing plan output: {path}"
+                ) from exc
+            # Filesystems without hard-link support; path confirmed absent above.
+            os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _print_session_plan_errors(plan: SessionPlan) -> None:
+    """Print every plan/project error actionably (never a raw traceback)."""
+    for err in plan.errors:
+        print(f"Error: {err}", file=sys.stderr)
+    for proj in plan.projects:
+        for err in proj.errors:
+            print(f"Error [{proj.project_id}]: {err}", file=sys.stderr)
+
+
 def _handle_session_create(args: argparse.Namespace) -> int:
     """`session create <folder>`: discover, validate, display a JSON plan, and on
-    approval (interactive or --yes) create one validated .mka session archive per
-    project in the same invocation. Anything short of approval writes nothing."""
+    approval (interactive, --yes, or --edit reviewed) create one validated .mka
+    session archive per project in the same invocation. --edit opens the plan in
+    $EDITOR and revalidates the edited plan before confirmation; --plan-out
+    preserves the final approved plan for audit. Anything short of approval
+    writes nothing."""
     folder = Path(args.folder).expanduser()
     if not folder.is_dir():
         print(f"Error: folder not found or not a directory: {folder}", file=sys.stderr)
+        return 2
+    if args.edit and args.yes:
+        print("Error: --edit and --yes are mutually exclusive.", file=sys.stderr)
         return 2
     user_cfg = _effective_config(args)
     raw_out = args.output_dir if args.output_dir else user_cfg.backup_output_dir
@@ -2188,28 +2316,54 @@ def _handle_session_create(args: argparse.Namespace) -> int:
         print(f"No recorder projects discovered under {folder}.", file=sys.stderr)
         return 0
 
-    # Fail closed: any validation error blocks approval and writes nothing.
-    if plan.has_errors:
-        for proj in plan.projects:
-            for err in proj.errors:
-                print(f"Error [{proj.project_id}]: {err}", file=sys.stderr)
-        print("Session plan has validation errors; no archives written.", file=sys.stderr)
-        return 1
-
-    if args.yes:
-        approved = True
-    elif not sys.stdin.isatty():
-        # Non-TTY without --yes: display the plan and exit cleanly (0), writing nothing.
+    if args.edit:
+        # Reviewed plan editing (issue #6): interactive TTY only.
+        if not sys.stdin.isatty():
+            print(
+                "Note: non-interactive terminal detected — cannot open $EDITOR or "
+                "confirm interactively. Re-run in a TTY with --edit, or use --yes to "
+                "accept the displayed plan. No archives written.",
+                file=sys.stderr,
+            )
+            return 0
+        if plan.has_errors:
+            print(
+                "The detected plan has validation errors; edit the plan to resolve "
+                "them (or fix the sources and re-run).",
+                file=sys.stderr,
+            )
+            _print_session_plan_errors(plan)
+        try:
+            edited = _edit_plan_in_editor(plan.to_dict())
+        except _SessionPlanEditError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        try:
+            plan = revalidate_session_plan(edited)
+        except SessionPlanError as exc:
+            print(f"Error: invalid edited plan: {exc}", file=sys.stderr)
+            return 1
+        # Fail closed: any revalidation error blocks approval and writes nothing.
+        if plan.has_errors:
+            _print_session_plan_errors(plan)
+            print(
+                "Edited session plan has validation errors; no archives written.",
+                file=sys.stderr,
+            )
+            return 1
+        if plan.unrecognized_files:
+            print(
+                f"Warning: {len(plan.unrecognized_files)} unrecognized WAV file(s) "
+                "were not included in any session project:",
+                file=sys.stderr,
+            )
+            for name in plan.unrecognized_files:
+                print(f"  {name}", file=sys.stderr)
+        # Display the final edited plan so the user confirms the exact version.
+        print(json.dumps(plan.to_dict(), indent=2))
         print(
-            "Note: non-interactive terminal detected — displaying the session plan only. "
-            "Re-run with --yes to accept the plan and create archives, or run in a TTY "
-            "to review and confirm interactively. No archives written.",
-            file=sys.stderr,
-        )
-        return 0
-    else:
-        print(
-            f"Review the plan above. Approve {len(plan.projects)} session project(s)? [y/N] ",
+            f"Review the edited plan above. Approve {len(plan.projects)} session "
+            "project(s)? [y/N] ",
             end="",
             file=sys.stderr,
         )
@@ -2218,10 +2372,71 @@ def _handle_session_create(args: argparse.Namespace) -> int:
         if answer not in ("y", "yes"):
             print("Aborted. No archives written.")
             return 0
-        approved = True
+    else:
+        # Fail closed: any validation error blocks approval and writes nothing.
+        if plan.has_errors:
+            _print_session_plan_errors(plan)
+            print("Session plan has validation errors; no archives written.", file=sys.stderr)
+            return 1
 
-    if not approved:
-        return 0
+        if not args.yes:
+            if not sys.stdin.isatty():
+                # Non-TTY without --yes: display the plan and exit cleanly (0), writing nothing.
+                print(
+                    "Note: non-interactive terminal detected — displaying the session plan only. "
+                    "Re-run with --yes to accept the plan and create archives, or run in a TTY "
+                    "to review and confirm interactively. No archives written.",
+                    file=sys.stderr,
+                )
+                return 0
+            print(
+                f"Review the plan above. Approve {len(plan.projects)} session project(s)? [y/N] ",
+                end="",
+                file=sys.stderr,
+            )
+            sys.stderr.flush()
+            answer = sys.stdin.readline().strip().lower()
+            if answer not in ("y", "yes"):
+                print("Aborted. No archives written.")
+                return 0
+
+    # Approved: preserve the final approved plan for audit when requested
+    # (before any archive write, so a plan-output failure writes nothing).
+    if args.plan_out:
+        plan_out = Path(args.plan_out).expanduser()
+        if not plan_out.is_absolute():
+            plan_out = Path.cwd() / plan_out
+        plan_out = plan_out.resolve()
+        if plan_out.exists():
+            print(
+                f"Error: refusing to overwrite existing plan output: {plan_out}",
+                file=sys.stderr,
+            )
+            return 1
+        if not plan_out.parent.is_dir():
+            print(
+                f"Error: plan output directory does not exist: {plan_out.parent}",
+                file=sys.stderr,
+            )
+            return 1
+        collision = next(
+            (p.output_path for p in plan.projects if p.output_path == plan_out), None
+        )
+        if collision is not None:
+            print(
+                f"Error: --plan-out path collides with a session archive output: {collision}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            _write_plan_output_no_clobber(plan_out, plan.to_dict())
+        except _SessionPlanEditError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            print(f"Error: cannot write plan output {plan_out}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Wrote approved session plan to {plan_out}", file=sys.stderr)
 
     # Approved: create one validated session archive per project in this invocation.
     failures = 0

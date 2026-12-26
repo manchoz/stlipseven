@@ -188,6 +188,15 @@ stlipseven session create ./Recordings -o ./Backups
 # Automation: accept the displayed plan and create archives non-interactively
 stlipseven session create ./Recordings --yes
 
+# Reviewed edits: open the plan in $EDITOR, revalidate, then confirm;
+# correct track selection/names, MIX inclusion, output paths, or set the
+# explicit common-start override / originator reclassification when the
+# recorder left BWF timing or originator metadata unset or conflicting
+stlipseven session create ./Recordings --edit
+
+# Audit: preserve the final approved plan (including all edits) as JSON
+stlipseven session create ./Recordings --yes --plan-out ./Backups/260924_0038.plan.json
+
 # Inspect a session archive (read-only; dispatched by its session.json manifest)
 stlipseven inspect ./Backups/260924_0038.mka
 
@@ -202,7 +211,7 @@ stlipseven extract ./Backups/260924_0038.mka -o ./Stems
 # Extract only the active tracks from a session archive
 stlipseven extract ./Backups/260924_0038.mka -o ./Stems --active-only
 ```
-Approval creates one lossless `.mka` session archive per project (requires MKVToolNix): each source WAV becomes one Matroska track with its real mono/stereo channel count, and a versioned `session.json` attachment preserves logical track identity, per-track payload hashes, BWF timing, and raw `bext`/cue/LIST/ACID metadata. Non-TTY runs without `--yes`, rejection, and validation failures write nothing; existing archives are never overwritten. `restore` recognizes a session archive by its `session.json` manifest and rebuilds each logical track as a separate source-like WAV (silent tracks and MIX included, mono/stereo preserved, metadata recreated, payloads verified sample-for-sample against the manifest); existing files are never overwritten and failures leave no partial outputs. `extract` recognizes a session archive the same way and writes one sample-exact stem per logical track (real mono/stereo layout, sanitized logical track names, all tracks by default, `--active-only` to filter) plus an explicitly versioned, session-aware `stems.json` (schema `stlipseven.stems` v2) recording track IDs, layouts, filenames, and active states — not labeled as legacy-`roughcut` compatible.
+Approval creates one lossless `.mka` session archive per project (requires MKVToolNix): each source WAV becomes one Matroska track with its real mono/stereo channel count, and a versioned `session.json` attachment preserves logical track identity, per-track payload hashes, BWF timing, and raw `bext`/cue/LIST/ACID metadata. Non-TTY runs without `--yes`, rejection, and validation failures write nothing; existing archives are never overwritten. `--edit` (interactive TTY only, mutually exclusive with `--yes`) opens the displayed plan in `$EDITOR` within the same invocation; the edited plan is revalidated against fresh source reads (fingerprints, topology, formats, alignment, output collisions) before confirmation, so stale or unsafe edits fail closed with no writes. Missing BWF timing with equal frame counts is approvable only through the explicit `common_start_override`, and conflicting/missing BWF originators only through an explicit `originator_classification`; recorder-state exclusions remain enforced. `--plan-out PATH` writes the final approved plan (including all edits) as JSON for audit — only after approval, atomically, and never overwriting an existing file. `restore` recognizes a session archive by its `session.json` manifest and rebuilds each logical track as a separate source-like WAV (silent tracks and MIX included, mono/stereo preserved, metadata recreated, payloads verified sample-for-sample against the manifest); existing files are never overwritten and failures leave no partial outputs. `extract` recognizes a session archive the same way and writes one sample-exact stem per logical track (real mono/stereo layout, sanitized logical track names, all tracks by default, `--active-only` to filter) plus an explicitly versioned, session-aware `stems.json` (schema `stlipseven.stems` v2) recording track IDs, layouts, filenames, and active states — not labeled as legacy-`roughcut` compatible.
 
 ---
 

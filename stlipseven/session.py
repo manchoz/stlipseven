@@ -8,6 +8,10 @@ X8 layouts in v1), validate their topology / formats / alignment, and review a
 JSON session plan. **This module writes nothing** — archive creation on approval
 (interactive or `--yes`) lives in `stlipseven/session_archive.py` (issue #3);
 this module fails closed instead of silently dropping unsupported material.
+Issue #6 adds `revalidate_session_plan`: an edited plan (via `session create
+--edit`) is re-parsed and every gate is re-derived from fresh source reads plus
+the edited choices, so stale fingerprints, dropped material, output collisions,
+or unsafe overrides fail closed before any archive write.
 
 X8 filename convention (v1 automatic discovery)
 -----------------------------------------------
@@ -48,8 +52,12 @@ from typing import Any, Literal
 from .audio import WavFormatError, _read_wav_headers
 from .models import sanitize_path_component
 
-SESSION_SCHEMA_VERSION = 1
+SESSION_SCHEMA_VERSION = 2
 SESSION_PLAN_SCHEMA = "stlipseven.session-plan"
+
+
+class SessionPlanError(ValueError):
+    """Actionable failure while parsing or revalidating an edited session plan."""
 
 SUPPORTED_SAMPLE_RATES = (44100, 48000, 96000, 192000)
 SUPPORTED_BIT_DEPTHS = (16, 24)
@@ -139,6 +147,9 @@ class SessionProject:
     excluded_sources: list[SessionSource] = field(default_factory=list)  # MIX etc.
     errors: list[str] = field(default_factory=list)
     checks: dict[str, str] = field(default_factory=dict)
+    # Reviewed-plan overrides (issue #6): set only through explicit plan edits.
+    common_start_override: bool = False
+    originator_classification: str = ""
 
     @property
     def project_id(self) -> str:
@@ -157,6 +168,8 @@ class SessionProject:
             "valid": self.is_valid,
             "errors": list(self.errors),
             "validation": dict(self.checks),
+            "common_start_override": self.common_start_override,
+            "originator_classification": self.originator_classification,
             "selected_tracks": [s.to_dict() for s in self.sources],
             "excluded_sources": [s.to_dict() for s in self.excluded_sources],
         }
@@ -170,10 +183,11 @@ class SessionPlan:
     output_dir: Path
     projects: list[SessionProject] = field(default_factory=list)
     unrecognized_files: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)  # plan-level (issue #6)
 
     @property
     def has_errors(self) -> bool:
-        return any(not p.is_valid for p in self.projects)
+        return bool(self.errors) or any(not p.is_valid for p in self.projects)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,6 +198,7 @@ class SessionPlan:
             "project_count": len(self.projects),
             "projects": [p.to_dict() for p in self.projects],
             "unrecognized_files": list(self.unrecognized_files),
+            "errors": list(self.errors),
         }
 
 
@@ -287,6 +302,53 @@ def _fingerprint_audio(path: Path, data_offset: int, data_size: int) -> str:
     return digest.hexdigest()
 
 
+@dataclass
+class _PhysicalRead:
+    """Fresh on-disk physical facts about one source WAV (no logical mapping)."""
+
+    sample_rate: int | None = None
+    bit_depth: int | None = None
+    sample_format: str | None = None
+    num_channels: int | None = None
+    num_frames: int | None = None
+    file_size_bytes: int | None = None
+    is_rf64: bool = False
+    bwf_originator: str = ""
+    bwf_time_reference: int | None = None
+    fingerprint_sha256: str = ""
+    errors: list[str] = field(default_factory=list)
+
+
+def _read_source_physical(path: Path) -> _PhysicalRead:
+    """Read one WAV's header + audio-payload fingerprint fresh from disk."""
+    phys = _PhysicalRead()
+    phys.is_rf64 = _detect_rf64(path)
+    try:
+        with path.open("rb") as fp:
+            header = _read_wav_headers(fp)
+    except WavFormatError as exc:
+        phys.errors.append(f"unreadable/unsupported WAV header: {exc}")
+        return phys
+    except OSError as exc:
+        phys.errors.append(f"cannot read file: {exc}")
+        return phys
+
+    phys.sample_rate = header["sample_rate"]
+    phys.bit_depth = header["bit_depth"]
+    phys.sample_format = header["sample_format"]
+    phys.num_channels = header["num_channels"]
+    block_align = header["block_align"] or (phys.num_channels * (phys.bit_depth // 8))
+    data_size = header["data_size"]
+    phys.file_size_bytes = header["file_size"]
+    phys.num_frames = (data_size // block_align) if block_align > 0 else 0
+    bwf = header.get("bwf")
+    if bwf is not None:
+        phys.bwf_originator = bwf.originator
+        phys.bwf_time_reference = bwf.time_reference_samples
+    phys.fingerprint_sha256 = _fingerprint_audio(path, header["data_offset"], data_size)
+    return phys
+
+
 def _read_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
     """Read one source WAV's header + fingerprint into a SessionSource."""
     track_id, logical_name = _logical_identity(spec)
@@ -303,30 +365,18 @@ def _read_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
     if spec.error:
         src.errors.append(spec.error)
         return src
-    src.is_rf64 = _detect_rf64(path)
-    try:
-        with path.open("rb") as fp:
-            header = _read_wav_headers(fp)
-    except WavFormatError as exc:
-        src.errors.append(f"unreadable/unsupported WAV header: {exc}")
-        return src
-    except OSError as exc:
-        src.errors.append(f"cannot read file: {exc}")
-        return src
-
-    src.sample_rate = header["sample_rate"]
-    src.bit_depth = header["bit_depth"]
-    src.sample_format = header["sample_format"]
-    src.num_channels = header["num_channels"]
-    block_align = header["block_align"] or (src.num_channels * (src.bit_depth // 8))
-    data_size = header["data_size"]
-    src.file_size_bytes = header["file_size"]
-    src.num_frames = (data_size // block_align) if block_align > 0 else 0
-    bwf = header.get("bwf")
-    if bwf is not None:
-        src.bwf_originator = bwf.originator
-        src.bwf_time_reference = bwf.time_reference_samples
-    src.fingerprint_sha256 = _fingerprint_audio(path, header["data_offset"], data_size)
+    phys = _read_source_physical(path)
+    src.is_rf64 = phys.is_rf64
+    src.sample_rate = phys.sample_rate
+    src.bit_depth = phys.bit_depth
+    src.sample_format = phys.sample_format
+    src.num_channels = phys.num_channels
+    src.num_frames = phys.num_frames
+    src.file_size_bytes = phys.file_size_bytes
+    src.bwf_originator = phys.bwf_originator
+    src.bwf_time_reference = phys.bwf_time_reference
+    src.fingerprint_sha256 = phys.fingerprint_sha256
+    src.errors.extend(phys.errors)
     return src
 
 
@@ -399,10 +449,22 @@ def _validate_project(project: SessionProject) -> None:
             topology_errors.append(
                 f"duplicate assignment of track {num} across files: {', '.join(files)}"
             )
-    if not sources:
+    if not any(s.role == "track" for s in sources):
         topology_errors.append(
             "project has no non-MIX input track (MIX-only or empty projects are rejected)"
         )
+    # Logical track_ids must be unique across selected tracks (the session
+    # manifest keys tracks by track_id); discovery derives them uniquely, but
+    # reviewed-plan edits can collide them.
+    seen_track_ids: dict[str, str] = {}
+    for src in sources:
+        if src.track_id in seen_track_ids:
+            topology_errors.append(
+                f"duplicate logical track_id '{src.track_id}' across selected tracks: "
+                f"{seen_track_ids[src.track_id]}, {src.filename}"
+            )
+        else:
+            seen_track_ids[src.track_id] = src.filename
     # Spec/channel errors already recorded per-source; surface them here too.
     for src in every:
         topology_errors.extend(src.errors)
@@ -430,12 +492,12 @@ def _validate_project(project: SessionProject) -> None:
         # A time reference of 0 means the recorder left the field unset; it does
         # not demonstrate alignment, so it fails closed like a missing reference.
         missing_tr = [s.filename for s in readable if not s.bwf_time_reference]
-        if missing_tr:
+        if missing_tr and not project.common_start_override:
             alignment_errors.append(
                 "missing BWF time reference on: "
                 + ", ".join(missing_tr)
-                + " (automatic alignment cannot be verified; the common-start override "
-                "requires manual plan review)"
+                + " (automatic alignment cannot be verified; re-run 'session create --edit' "
+                "to review the plan and set the explicit common-start override)"
             )
         present_trs = {s.bwf_time_reference for s in readable if s.bwf_time_reference}
         if len(present_trs) > 1:
@@ -452,21 +514,26 @@ def _validate_project(project: SessionProject) -> None:
     _record(project, "alignment", alignment_errors)
 
     # -- Originator ---------------------------------------------------------
+    # A non-empty originator_classification is the reviewer's explicit manual
+    # reclassification (issue #6): it resolves missing/conflicting originators.
     originator_errors: list[str] = []
     originators = [(s.filename, s.bwf_originator) for s in readable]
-    missing = [fn for fn, org in originators if not org]
-    if missing:
-        originator_errors.append(
-            "missing BWF originator on: "
-            + ", ".join(missing)
-            + " (automatic classification refused; manual plan review required)"
-        )
-    distinct = {org for _, org in originators if org}
-    if len(distinct) > 1:
-        originator_errors.append(
-            f"conflicting BWF originators across files: {sorted(distinct)} "
-            "(automatic X8 classification blocked; manual reclassification required)"
-        )
+    if not project.originator_classification:
+        missing = [fn for fn, org in originators if not org]
+        if missing:
+            originator_errors.append(
+                "missing BWF originator on: "
+                + ", ".join(missing)
+                + " (automatic classification refused; re-run 'session create --edit' to "
+                "accept the originator through the reviewed plan)"
+            )
+        distinct = {org for _, org in originators if org}
+        if len(distinct) > 1:
+            originator_errors.append(
+                f"conflicting BWF originators across files: {sorted(distinct)} "
+                "(automatic X8 classification blocked; re-run 'session create --edit' to "
+                "set an explicit originator reclassification)"
+            )
     _record(project, "originator", originator_errors)
 
 
@@ -483,37 +550,38 @@ def _iter_wav_files(root: Path) -> list[Path]:
     return files
 
 
-def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
-    """Scan *root* recursively, group X8 material by (parent folder, prefix),
-    validate each project, and return a reviewable SessionPlan. Writes nothing."""
-    root = root.expanduser().resolve()
-    output_dir = output_dir.expanduser().resolve()
-    plan = SessionPlan(root_folder=root, output_dir=output_dir)
+def _attribute_wav_files(
+    root: Path,
+) -> tuple[
+    dict[tuple[Path, str], list[tuple[Path, _SpecInfo]]],
+    dict[tuple[Path, str], list[str]],
+    list[str],
+]:
+    """Group WAVs under *root* by (parent folder, prefix) — filename-only.
 
-    wav_files = _iter_wav_files(root)
-    # Parse filenames into (path, prefix, spec) and collect unparsed files.
-    parsed: list[tuple[Path, str, _SpecInfo]] = []
+    Returns (groups, extra_material, unrecognized). Identical prefixes in
+    different folders are never merged; unparsed files sharing a known prefix
+    are attributed as extra (non-single-pass) material, the rest are
+    unrecognized. Shared by discovery and edited-plan revalidation.
+    """
+    groups: dict[tuple[Path, str], list[tuple[Path, _SpecInfo]]] = {}
     unparsed: list[Path] = []
-    for path in wav_files:
+    for path in _iter_wav_files(root):
         parsed_name = _parse_x8_filename(path.name)
         if parsed_name is None:
             unparsed.append(path)
             continue
         prefix, spec_token = parsed_name
-        parsed.append((path, prefix, _parse_spec(spec_token)))
-
-    # Group parsed files by (parent folder, prefix).
-    groups: dict[tuple[Path, str], list[tuple[Path, _SpecInfo]]] = {}
-    for path, prefix, spec in parsed:
         key = (path.parent.resolve(), prefix)
-        groups.setdefault(key, []).append((path, spec))
+        groups.setdefault(key, []).append((path, _parse_spec(spec_token)))
 
     # Attribute unparsed files that share a known prefix to that project as
     # extra (non-single-pass) material; the rest are globally unrecognized.
     prefixes_by_folder: dict[Path, set[str]] = {}
-    for (folder, prefix) in groups:
+    for folder, prefix in groups:
         prefixes_by_folder.setdefault(folder, set()).add(prefix)
     extra_material: dict[tuple[Path, str], list[str]] = {}
+    unrecognized: list[str] = []
     for path in unparsed:
         folder = path.parent.resolve()
         candidates = prefixes_by_folder.get(folder, set())
@@ -526,7 +594,19 @@ def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
         if match is not None:
             extra_material.setdefault((folder, match), []).append(path.name)
         else:
-            plan.unrecognized_files.append(str(path))
+            unrecognized.append(str(path))
+    return groups, extra_material, unrecognized
+
+
+def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
+    """Scan *root* recursively, group X8 material by (parent folder, prefix),
+    validate each project, and return a reviewable SessionPlan. Writes nothing."""
+    root = root.expanduser().resolve()
+    output_dir = output_dir.expanduser().resolve()
+    plan = SessionPlan(root_folder=root, output_dir=output_dir)
+
+    groups, extra_material, unrecognized = _attribute_wav_files(root)
+    plan.unrecognized_files = unrecognized
 
     # Build and validate each project.
     for (folder, prefix), members in sorted(groups.items()):
@@ -550,7 +630,8 @@ def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
                 "unrecognized or non-single-pass material sharing prefix "
                 f"'{prefix}': {', '.join(sorted(extras))} "
                 "(overdub/punch/file-increment/divided material is excluded from "
-                "automatic classification; manual plan review required)"
+                "automatic classification and remains enforced in reviewed plans; "
+                "remove the material from the folder)"
             )
         else:
             project.checks.setdefault("recorder_state", "pass")
@@ -570,4 +651,301 @@ def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
             folder_tag = hashlib.sha256(str(proj.folder).encode("utf-8")).hexdigest()[:8]
             proj.output_path = output_dir / f"{safe_name}_{folder_tag}.mka"
 
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Edited-plan revalidation (issue #6)
+# ---------------------------------------------------------------------------
+
+# Claimed physical fields compared against a fresh read at approval time.
+# The fingerprint covers only the audio payload, so header-carried facts
+# (BWF timing/originator, format, size) are compared field by field.
+_PLAN_SOURCE_COMPARE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("fingerprint_sha256", "fingerprint_sha256"),
+    ("frame_count", "num_frames"),
+    ("sample_rate", "sample_rate"),
+    ("bit_depth", "bit_depth"),
+    ("sample_format", "sample_format"),
+    ("channels", "num_channels"),
+    ("file_size_bytes", "file_size_bytes"),
+    ("bwf_time_reference", "bwf_time_reference"),
+    ("bwf_originator", "bwf_originator"),
+)
+
+_PLAN_SOURCE_REQUIRED_KEYS: tuple[str, ...] = (
+    "track_id",
+    "logical_name",
+    "role",
+    "source_path",
+    "track_numbers",
+    "layout",
+    *(key for key, _attr in _PLAN_SOURCE_COMPARE_FIELDS),
+)
+
+
+def _plan_require(cond: bool, message: str) -> None:
+    if not cond:
+        raise SessionPlanError(message)
+
+
+def _plan_nonempty_str(data: dict[str, Any], key: str, where: str) -> str:
+    value = data.get(key)
+    _plan_require(
+        isinstance(value, str) and bool(value),
+        f"{where}: '{key}' must be a non-empty string (got {value!r})",
+    )
+    return value
+
+
+def _plan_absolute_path(data: dict[str, Any], key: str, where: str) -> Path:
+    raw = _plan_nonempty_str(data, key, where)
+    path = Path(raw).expanduser()
+    _plan_require(path.is_absolute(), f"{where}: '{key}' must be an absolute path (got {raw!r})")
+    return path.resolve()
+
+
+def _parse_plan_source(
+    data: Any, where: str, project: SessionProject
+) -> SessionSource:
+    """Shape-check one edited source entry and build its SessionSource.
+
+    Logical fields (track_id/logical_name/role/track_numbers/layout) come from
+    the edited plan; physical fields are filled by the fresh read in
+    _revalidate_source. Raises SessionPlanError on structural problems.
+    """
+    _plan_require(isinstance(data, dict), f"{where}: source entry must be a JSON object")
+    for key in _PLAN_SOURCE_REQUIRED_KEYS:
+        _plan_require(key in data, f"{where}: missing required field '{key}'")
+    track_id = _plan_nonempty_str(data, "track_id", where)
+    logical_name = data.get("logical_name")
+    _plan_require(
+        isinstance(logical_name, str),
+        f"{where}: 'logical_name' must be a string (got {logical_name!r})",
+    )
+    role = data.get("role")
+    _plan_require(
+        role in ("track", "mix"),
+        f"{where}: 'role' must be 'track' or 'mix' (got {role!r})",
+    )
+    layout = data.get("layout")
+    _plan_require(
+        layout in ("mono", "stereo"),
+        f"{where}: 'layout' must be 'mono' or 'stereo' (got {layout!r})",
+    )
+    numbers = data.get("track_numbers")
+    _plan_require(
+        isinstance(numbers, list)
+        and all(isinstance(n, int) and not isinstance(n, bool) for n in numbers),
+        f"{where}: 'track_numbers' must be an array of integers (got {numbers!r})",
+    )
+    if role == "mix":
+        _plan_require(
+            not numbers and layout == "stereo",
+            f"{where}: a MIX source needs track_numbers [] and layout 'stereo'",
+        )
+    else:
+        _plan_require(bool(numbers), f"{where}: a track source needs at least one track number")
+        _plan_require(
+            len(set(numbers)) == len(numbers),
+            f"{where}: duplicate track numbers {numbers}",
+        )
+        _plan_require(
+            all(MIN_TRACK_NUMBER <= n <= MAX_TRACK_NUMBER for n in numbers),
+            f"{where}: track numbers must be within {MIN_TRACK_NUMBER}..{MAX_TRACK_NUMBER} "
+            f"(got {numbers})",
+        )
+        expected = 2 if layout == "stereo" else 1
+        _plan_require(
+            len(numbers) == expected,
+            f"{where}: layout '{layout}' needs exactly {expected} track number(s) "
+            f"(got {numbers})",
+        )
+    path = _plan_absolute_path(data, "source_path", where)
+    return SessionSource(
+        path=path,
+        filename=path.name,
+        prefix=project.prefix,
+        role=role,  # type: ignore[arg-type]
+        track_numbers=tuple(numbers),
+        is_stereo=(layout == "stereo"),
+        logical_name=logical_name,
+        track_id=track_id,
+    )
+
+
+def _revalidate_source(src: SessionSource, claimed: dict[str, Any], project: SessionProject) -> None:
+    """Fresh-read one edited source; collect stale/missing failures.
+
+    Claimed physical facts must still hold on disk (stale-plan detection);
+    the fresh read then wins so every gate and the archive creation use
+    on-disk facts, never plan claims.
+    """
+    if not src.path.is_file():
+        src.errors.append(
+            f"source file not found on disk: {src.path} "
+            "(re-run 'session create' to review a fresh plan)"
+        )
+        return
+    phys = _read_source_physical(src.path)
+    if phys.errors:
+        src.errors.extend(phys.errors)
+        return
+    for key, attr in _PLAN_SOURCE_COMPARE_FIELDS:
+        fresh = getattr(phys, attr)
+        claimed_value = claimed.get(key)
+        if claimed_value != fresh:
+            project.errors.append(
+                f"{src.filename}: '{key}' changed since the plan was displayed "
+                f"(plan {claimed_value!r} != disk {fresh!r}); re-run 'session create' "
+                "to review a fresh plan"
+            )
+    src.is_rf64 = phys.is_rf64
+    src.sample_rate = phys.sample_rate
+    src.bit_depth = phys.bit_depth
+    src.sample_format = phys.sample_format
+    src.num_channels = phys.num_channels
+    src.num_frames = phys.num_frames
+    src.file_size_bytes = phys.file_size_bytes
+    src.bwf_originator = phys.bwf_originator
+    src.bwf_time_reference = phys.bwf_time_reference
+    src.fingerprint_sha256 = phys.fingerprint_sha256
+
+
+def revalidate_session_plan(data: Any) -> SessionPlan:
+    """Revalidate an edited session-plan document (issue #6).
+
+    Parses the edited JSON plan, fresh-reads every referenced source, and
+    re-derives all validation gates from on-disk facts plus the edited
+    choices. Display-only fields (valid/errors/validation/project_count/
+    unrecognized_files) are ignored and re-derived; claimed physical facts are
+    verified against fresh reads so stale or unsafe edits fail closed.
+
+    Raises SessionPlanError for structural problems (bad schema/schema_version,
+    malformed entries). Returns a plan whose plan/project/source errors collect
+    every validation failure: stale fingerprints, dropped or duplicate
+    material, recorder-state exclusions, output collisions, and all discovery
+    gates re-run on the edited selection.
+    """
+    _plan_require(isinstance(data, dict), "edited plan must be a JSON object")
+    _plan_require(
+        data.get("schema") == SESSION_PLAN_SCHEMA,
+        f"edited plan schema must be {SESSION_PLAN_SCHEMA!r} "
+        f"(got {data.get('schema')!r}); re-run 'session create'",
+    )
+    _plan_require(
+        data.get("schema_version") == SESSION_SCHEMA_VERSION,
+        f"edited plan schema_version must be {SESSION_SCHEMA_VERSION} "
+        f"(got {data.get('schema_version')!r}); re-run 'session create' to review a fresh plan",
+    )
+    root_folder = _plan_absolute_path(data, "root_folder", "plan")
+    _plan_require(root_folder.is_dir(), f"plan: root folder is not a directory: {root_folder}")
+    output_dir = _plan_absolute_path(data, "output_dir", "plan")
+    projects_data = data.get("projects")
+    _plan_require(isinstance(projects_data, list), "plan: 'projects' must be an array")
+
+    plan = SessionPlan(root_folder=root_folder, output_dir=output_dir)
+    accounted: set[Path] = set()
+
+    for index, proj_data in enumerate(projects_data):
+        where = f"projects[{index}]"
+        _plan_require(isinstance(proj_data, dict), f"{where}: project must be a JSON object")
+        prefix = _plan_nonempty_str(proj_data, "prefix", where)
+        folder = _plan_absolute_path(proj_data, "folder", where)
+        output_path = _plan_absolute_path(proj_data, "output_path", where)
+        override = proj_data.get("common_start_override", False)
+        _plan_require(
+            isinstance(override, bool),
+            f"{where}: 'common_start_override' must be true or false (got {override!r})",
+        )
+        classification = proj_data.get("originator_classification", "")
+        _plan_require(
+            isinstance(classification, str),
+            f"{where}: 'originator_classification' must be a string (got {classification!r})",
+        )
+        project = SessionProject(
+            prefix=prefix,
+            folder=folder,
+            output_path=output_path,
+            common_start_override=override,
+            originator_classification=classification,
+        )
+
+        for list_key, target in (
+            ("selected_tracks", project.sources),
+            ("excluded_sources", project.excluded_sources),
+        ):
+            entries = proj_data.get(list_key, [])
+            _plan_require(isinstance(entries, list), f"{where}: '{list_key}' must be an array")
+            for sub_index, entry in enumerate(entries):
+                src = _parse_plan_source(entry, f"{where}.{list_key}[{sub_index}]", project)
+                _revalidate_source(src, entry, project)
+                target.append(src)
+                if src.path in accounted:
+                    plan.errors.append(
+                        f"source referenced more than once in the edited plan: {src.path}"
+                    )
+                accounted.add(src.path)
+
+        # Output-path safety: .mka, confined to the plan output directory,
+        # never an existing file (session archives are never overwritten).
+        if output_path.suffix.lower() != ".mka":
+            project.errors.append(
+                f"output_path must end in .mka (got {output_path.name!r})"
+            )
+        if not output_path.is_relative_to(output_dir):
+            project.errors.append(
+                f"output_path {output_path} escapes the plan output directory {output_dir}"
+            )
+        if output_path.exists():
+            project.errors.append(
+                f"output_path already exists (session archives are never overwritten): "
+                f"{output_path}"
+            )
+
+        _validate_project(project)
+        plan.projects.append(project)
+
+    # Material accounting: every WAV that fresh discovery attributes under the
+    # root must be referenced by the edited plan (selected or excluded), so no
+    # material is silently dropped by edits. Unrecognized files are re-derived.
+    groups, extra_material, unrecognized = _attribute_wav_files(root_folder)
+    plan.unrecognized_files = unrecognized
+    for (folder, prefix), members in sorted(groups.items()):
+        for path, _spec in members:
+            resolved = path.resolve()
+            if resolved not in accounted:
+                plan.errors.append(
+                    f"discovered material is not accounted for in the edited plan: "
+                    f"{resolved} (prefix '{prefix}' in {folder}); keep it in a project "
+                    "(selected or excluded) or re-run 'session create'"
+                )
+    # Recorder-state exclusions remain enforced: extra non-single-pass
+    # material can never be edited away.
+    for (folder, prefix), names in sorted(extra_material.items()):
+        message = (
+            f"unrecognized or non-single-pass material sharing prefix '{prefix}' in "
+            f"{folder}: {', '.join(sorted(names))} (recorder-state exclusions remain "
+            "enforced in reviewed plans; remove the material from the folder)"
+        )
+        match = next(
+            (p for p in plan.projects if p.folder == folder and p.prefix == prefix), None
+        )
+        if match is not None:
+            match.checks["recorder_state"] = "fail"
+            match.errors.append(message)
+        else:
+            plan.errors.append(message)
+
+    # Output collisions across projects (checked before any archive write).
+    seen_outputs: dict[Path, str] = {}
+    for project in plan.projects:
+        existing = seen_outputs.get(project.output_path)
+        if existing is not None:
+            plan.errors.append(
+                f"output collision: projects '{existing}' and '{project.project_id}' "
+                f"both target {project.output_path}"
+            )
+        else:
+            seen_outputs[project.output_path] = project.project_id
     return plan
