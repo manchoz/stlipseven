@@ -120,7 +120,10 @@ from .models import sanitize_path_component
 from .session import SessionProject, SessionSource
 
 SESSION_ARCHIVE_SCHEMA = "stlipseven.session-archive"
-SESSION_ARCHIVE_SCHEMA_VERSION = 1
+# v2 (issue #6): records the reviewed-plan common-start override explicitly
+# (alignment.strategy "common-start-override" allows a null project time
+# reference). Readers accept both v1 and v2 manifests.
+SESSION_ARCHIVE_SCHEMA_VERSION = 2
 SESSION_MANIFEST_NAME = "session.json"
 LEGACY_MANIFEST_NAME = "manifest.json"
 
@@ -367,10 +370,11 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
         f"schema must be {SESSION_ARCHIVE_SCHEMA!r} (got {data.get('schema')!r})",
         source,
     )
+    version = data.get("schema_version")
     _require(
-        data.get("schema_version") == SESSION_ARCHIVE_SCHEMA_VERSION,
-        f"schema_version must be {SESSION_ARCHIVE_SCHEMA_VERSION} "
-        f"(got {data.get('schema_version')!r})",
+        version in (1, SESSION_ARCHIVE_SCHEMA_VERSION),
+        f"schema_version must be 1 or {SESSION_ARCHIVE_SCHEMA_VERSION} "
+        f"(got {version!r})",
         source,
     )
     _require(
@@ -394,11 +398,38 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
     )
     alignment = data.get("alignment")
     _require(isinstance(alignment, dict), "alignment must be an object", source)
-    _require(
-        isinstance(alignment.get("bwf_time_reference_samples"), int),
-        "alignment.bwf_time_reference_samples must be an integer",
-        source,
-    )
+    align_tr = alignment.get("bwf_time_reference_samples")
+    strategy = alignment.get("strategy")
+    if version == 1:
+        # Schema v1 always demonstrated alignment via a present time reference.
+        _require(
+            isinstance(align_tr, int),
+            "alignment.bwf_time_reference_samples must be an integer",
+            source,
+        )
+    else:
+        # Schema v2 records the reviewed-plan common-start override explicitly.
+        _require(
+            strategy in ("common-timeline-zero", "common-start-override"),
+            "alignment.strategy must be 'common-timeline-zero' or "
+            f"'common-start-override' (got {strategy!r})",
+            source,
+        )
+        if strategy == "common-timeline-zero":
+            _require(
+                isinstance(align_tr, int) and not isinstance(align_tr, bool),
+                "alignment.bwf_time_reference_samples must be an integer for strategy "
+                "'common-timeline-zero'",
+                source,
+            )
+        else:
+            _require(
+                align_tr is None
+                or (isinstance(align_tr, int) and not isinstance(align_tr, bool)),
+                "alignment.bwf_time_reference_samples must be an integer or null for "
+                "strategy 'common-start-override'",
+                source,
+            )
     tracks = data.get("tracks")
     _require(
         isinstance(tracks, list) and len(tracks) > 0,
@@ -491,6 +522,13 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
             f"{where}.bwf_time_reference must be an integer or null",
             source,
         )
+        if version == 2 and strategy == "common-timeline-zero":
+            _require(
+                bwf_tr is not None,
+                f"{where}.bwf_time_reference must be an integer (not null) for strategy "
+                "'common-timeline-zero'",
+                source,
+            )
         _require(
             isinstance(track.get("metadata"), dict),
             f"{where}.metadata must be an object",
@@ -796,10 +834,22 @@ def create_session_archive(
                 f"project '{project.project_id}': sources changed since plan review "
                 f"(frame counts are no longer equal: {sorted(frames)})"
             )
-        if len(time_refs) > 1 or None in time_refs:
+        # A time reference of 0 means the recorder left the field unset; it
+        # counts as missing here exactly like the plan gates treat it.
+        present_refs = {r for r in time_refs if r}
+        if len(present_refs) > 1:
+            # Conflicting timestamps are never excused, not even by the
+            # reviewed-plan common-start override.
             raise SessionArchiveError(
                 f"project '{project.project_id}': sources changed since plan review "
-                "(BWF time references are no longer uniform and present)"
+                f"(conflicting BWF time references: {sorted(present_refs)}); the "
+                "common-start override cannot excuse conflicting timestamps"
+            )
+        if any(not r for r in time_refs) and not project.common_start_override:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': sources changed since plan review "
+                "(BWF time references are no longer uniform and present); re-run "
+                "'session create --edit' to review an explicit common-start override"
             )
 
         # Pass 1: mux payload-faithful WAV copies (raw fmt + byte-exact data)
@@ -858,6 +908,22 @@ def create_session_archive(
             entry["container_track_number"] = int(props.get("number") or 0)
 
         # Versioned session.json manifest (legacy manifest.json is never written).
+        if project.common_start_override:
+            align_strategy = "common-start-override"
+            align_time_ref = next(iter(present_refs)) if present_refs else None
+            align_note = (
+                "Every track starts at container timeline zero; the common start was "
+                "asserted through the explicit reviewed-plan override. Per-track BWF "
+                "time references are preserved as recorded (null where the recorder "
+                "left them unset)."
+            )
+        else:
+            align_strategy = "common-timeline-zero"
+            align_time_ref = entries[0]["bwf_time_reference"]
+            align_note = (
+                "Every track starts at container timeline zero; the original BWF "
+                "time reference is preserved here and per track."
+            )
         manifest = {
             "schema": SESSION_ARCHIVE_SCHEMA,
             "schema_version": SESSION_ARCHIVE_SCHEMA_VERSION,
@@ -870,12 +936,9 @@ def create_session_archive(
             "sample_format": entries[0]["sample_format"],
             "frame_count": entries[0]["frame_count"],
             "alignment": {
-                "strategy": "common-timeline-zero",
-                "bwf_time_reference_samples": entries[0]["bwf_time_reference"],
-                "note": (
-                    "Every track starts at container timeline zero; the original BWF "
-                    "time reference is preserved here and per track."
-                ),
+                "strategy": align_strategy,
+                "bwf_time_reference_samples": align_time_ref,
+                "note": align_note,
             },
             "metadata_limit_bytes": SESSION_METADATA_LIMIT_BYTES,
             "tracks": entries,
