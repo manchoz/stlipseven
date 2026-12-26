@@ -61,7 +61,9 @@ from .mtp import (
 )
 from .session import discover_session_plan
 from .session_archive import (
+    SessionExtractResult,
     create_session_archive,
+    extract_session_stems_with_sidecar,
     inspect_session_archive,
     is_session_archive,
     restore_session_archive,
@@ -436,6 +438,24 @@ def print_extract_result(result: ExtractResult) -> None:
     print()
 
 
+def print_session_extract_result(result: SessionExtractResult) -> None:
+    print()
+    print(f"Extracted Session Stems: {result.project_id}")
+    print(f"  Source Archive: {result.archive_path}")
+    print(f"  Output Folder : {result.output_dir}")
+    print(f"  Sidecar JSON  : {result.sidecar_path}")
+    mode = "active only" if result.active_only else "all tracks"
+    print(f"  Threshold     : {result.threshold_db:.1f} dBFS ({mode})")
+    print(f"  Stems ({len(result.tracks)}):")
+    for track in result.tracks:
+        state = "active" if track.active else "silent"
+        print(
+            f"    - {track.logical_name} ({track.layout}, {track.channels}ch "
+            f"{track.bit_depth}-bit/{track.sample_rate} Hz, {state}) -> {track.filename}"
+        )
+    print()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stlipseven",
@@ -454,11 +474,11 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. `extract` subcommand (primary roughcut stem export)
     p_extract = subparsers.add_parser(
         "extract",
-        help="Extract active 2-ch WAV stems and a roughcut stems.json sidecar from a recording or archive.",
+        help="Extract stems and a stems.json sidecar from a recording, backup archive, or session archive.",
     )
     p_extract.add_argument(
         "source",
-        help="Path to a multitrack WAV file, .tp7/ backup bundle, .mka, or .wv archive.",
+        help="Path to a multitrack WAV file, .tp7/ backup bundle, .mka/.wv archive, or session .mka archive.",
     )
     p_extract.add_argument(
         "-o",
@@ -470,7 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-n",
         "--name",
         default=None,
-        help="Custom session folder name (defaults to the source stem name).",
+        help="Custom output folder name (default: source stem for recordings/legacy archives; session project_id for session archives).",
     )
     p_extract.add_argument(
         "-t",
@@ -513,7 +533,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract.add_argument(
         "--include-silent",
         action="store_true",
-        help="Extract all stereo pairs even if silent (overrides silence filtering).",
+        help="Extract all stereo pairs even if silent, overriding silence filtering (legacy stereo-pair extraction; session archives include all tracks by default).",
+    )
+    p_extract.add_argument(
+        "--active-only",
+        action="store_true",
+        help="Session archives only: extract only tracks active under the silence threshold (default: all tracks, including silent ones and an archived MIX).",
     )
     p_extract.add_argument(
         "--no-config",
@@ -1021,6 +1046,68 @@ def _handle_extract(args: argparse.Namespace) -> int:
             raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    # Session archives dispatch by their session.json attachment (content-based,
+    # never suffix alone) to session stem extraction; the legacy stereo-pair
+    # path below is untouched.
+    try:
+        session_source = is_session_archive(args.source)
+    except (BackupError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if session_source:
+        legacy_only = [
+            flag
+            for flag, present in (
+                ("--include-silent", args.include_silent),
+                ("--bpm", args.bpm is not None),
+                ("--key", args.key is not None),
+                ("--profile", args.profile is not None),
+                ("--tempo-track", args.tempo_track is not None),
+                ("--track-name", bool(args.track_name)),
+            )
+            if present
+        ]
+        if legacy_only:
+            print(
+                f"Error: {', '.join(legacy_only)} not valid for session archives "
+                "(legacy stereo-pair extraction only). Session archives extract logical "
+                "tracks from the session manifest; use --threshold-db and --active-only "
+                "to control inclusion.",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            result = extract_session_stems_with_sidecar(
+                archive_path=args.source,
+                output_dir=out_dir,
+                project_name=args.name,
+                threshold_db=threshold_db,
+                active_only=args.active_only,
+                on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
+            )
+        except (BackupError, OSError, ValueError) as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc)}, indent=2))
+            else:
+                print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(result.to_dict(), indent=2))
+        else:
+            print_session_extract_result(result)
+        return 0
+
+    if args.active_only:
+        print(
+            "Error: --active-only applies to session archives; legacy extraction is "
+            "active-only by default; use --include-silent to include silent pairs.",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -1861,7 +1948,9 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
     "extract": (
         "Stem Extraction for roughcut",
         (
-            ("Extract active 2-ch WAV stems + stems.json sidecar from an archive", "stlipseven extract session.mka -o ./stems"),
+            ("Extract active 2-ch WAV stems + stems.json sidecar from a recording or legacy archive", "stlipseven extract recording.mka -o ./stems"),
+            ("Extract every logical track from a session archive (silent tracks and an archived MIX included)", "stlipseven extract 260924_0038.mka -o ./stems"),
+            ("Extract only the active tracks from a session archive", "stlipseven extract 260924_0038.mka -o ./stems --active-only"),
             ("Extract from a WAV file with OP-XY track names and custom BPM", "stlipseven extract recording.wav --profile opxy --bpm 124 -o ./stems"),
             ("Extract from a .tp7/ bundle and emit JSON summary", "stlipseven extract ./backups/recording.tp7 -o ./stems --json"),
         ),
