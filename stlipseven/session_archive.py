@@ -74,6 +74,21 @@ before anything is published. The default destination is a new
 is honored); existing files are never overwritten, unsafe or colliding
 filenames fail cleanly, and any failure leaves no partial outputs. The archive
 and original sources are never modified.
+
+Stem extraction (issue #5)
+--------------------------
+`extract_session_stems_with_sidecar()` recovers every logical track as one
+sample-exact stem (real mono/stereo layout, verified against the manifest
+SHA-256 via the restore machinery) plus an explicitly versioned, session-aware
+`stems.json` sidecar (schema ``stlipseven.stems`` version 2, kind ``session``,
+``legacy_roughcut_compatible`` false). Every archived track is included by
+default — silent tracks and an archived MIX included; active-only filtering
+happens only on explicit request, and each sidecar track records its
+active/inactive state derived at extraction time under the current threshold
+(same rule as legacy: not digital-zero and peak above threshold). Stems are
+named from sanitized logical track names, confined to the destination; the
+source archive and original sources are never modified, existing outputs are
+never overwritten, and any failure leaves no partial outputs.
 """
 
 from __future__ import annotations
@@ -82,6 +97,7 @@ import base64
 import errno
 import hashlib
 import json
+import math
 import os
 import shutil
 import struct
@@ -92,7 +108,13 @@ from pathlib import Path
 from typing import Any
 
 from . import backup as _backup
-from .audio import WavFormatError, _read_wav_headers
+from .audio import (
+    WavFormatError,
+    _channel_stats_from_bytes,
+    _extract_channel_bytes,
+    _linear_to_dbfs,
+    _read_wav_headers,
+)
 from .backup import BackupError
 from .models import sanitize_path_component
 from .session import SessionProject, SessionSource
@@ -101,6 +123,12 @@ SESSION_ARCHIVE_SCHEMA = "stlipseven.session-archive"
 SESSION_ARCHIVE_SCHEMA_VERSION = 1
 SESSION_MANIFEST_NAME = "session.json"
 LEGACY_MANIFEST_NAME = "manifest.json"
+
+# Session stem sidecar (stems.json) schema: explicitly versioned and marked
+# session-aware. It is NOT the legacy roughcut sidecar (bare schema_version 1,
+# stereo-pair tracks); legacy_roughcut_compatible is always false.
+SESSION_STEMS_SCHEMA = "stlipseven.stems"
+SESSION_STEMS_SCHEMA_VERSION = 2
 
 # Per-track cap on preserved raw metadata chunk bytes (header + payload).
 SESSION_METADATA_LIMIT_BYTES = 256 * 1024
@@ -1381,6 +1409,435 @@ def restore_session_archive(
                 dest_dir.rmdir()
             except OSError:
                 pass
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Session stem extraction with a versioned sidecar (issue #5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SessionStemTrack:
+    """One extracted session stem: sample-exact, real mono/stereo layout."""
+
+    track_id: str
+    logical_name: str
+    filename: str
+    stem_path: Path
+    layout: str
+    channels: int
+    sample_rate: int
+    bit_depth: int
+    frame_count: int
+    peak_db: float
+    rms_db: float
+    is_digital_zero: bool
+    active: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "track_id": self.track_id,
+            "logical_name": self.logical_name,
+            "filename": self.filename,
+            "stem_path": str(self.stem_path),
+            "layout": self.layout,
+            "channels": int(self.channels),
+            "sample_rate": int(self.sample_rate),
+            "bit_depth": int(self.bit_depth),
+            "frame_count": int(self.frame_count),
+            "peak_db": _dbfs_or_none(self.peak_db),
+            "rms_db": _dbfs_or_none(self.rms_db),
+            "is_digital_zero": bool(self.is_digital_zero),
+            "active": bool(self.active),
+        }
+
+
+@dataclass
+class SessionExtractResult:
+    """Result of extracting session stems plus the versioned stems.json sidecar."""
+
+    archive_path: Path
+    output_dir: Path
+    project_id: str
+    project_name: str
+    sidecar_path: Path
+    threshold_db: float
+    active_only: bool
+    tracks: list[SessionStemTrack]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "archive_path": str(self.archive_path),
+            "output_dir": str(self.output_dir),
+            "project_id": self.project_id,
+            "project_name": self.project_name,
+            "sidecar_path": str(self.sidecar_path),
+            "threshold_db": round(float(self.threshold_db), 2),
+            "active_only": bool(self.active_only),
+            "track_count": len(self.tracks),
+            "tracks": [t.to_dict() for t in self.tracks],
+        }
+
+
+def _dbfs_or_none(value: float) -> float | None:
+    """JSON-safe dBFS value: non-finite (digital zero) becomes null."""
+    return None if not math.isfinite(value) else round(float(value), 2)
+
+
+def _measure_wav_track_levels(path: Path) -> tuple[float, float, bool]:
+    """Streaming (peak_db, rms_db, is_digital_zero) across ALL channels of a WAV.
+
+    Reuses the same per-channel stats helpers as legacy stereo-pair analysis,
+    so the session active rule (not digital-zero AND peak above threshold)
+    matches the legacy `has_audio` rule exactly, generalized to N channels.
+    """
+    try:
+        with path.open("rb") as fp:
+            hdr = _read_wav_headers(fp)
+    except (OSError, WavFormatError) as exc:
+        raise SessionArchiveError(f"cannot measure restored track '{path.name}': {exc}") from exc
+    num_channels = int(hdr["num_channels"])
+    bit_depth = int(hdr["bit_depth"])
+    sample_format = str(hdr["sample_format"])
+    block_align = int(hdr["block_align"] or 0)
+    data_offset = int(hdr["data_offset"])
+    data_size = int(hdr["data_size"])
+    if num_channels <= 0 or block_align <= 0:
+        raise SessionArchiveError(f"restored track '{path.name}' has an invalid format block")
+    sampwidth = bit_depth // 8
+    total_frames = data_size // block_align
+    chunk_frames = max(1, _HASH_CHUNK_BYTES // block_align)
+
+    peak = 0.0
+    sum_sq = 0.0
+    all_zero = True
+    with path.open("rb") as fp:
+        fp.seek(data_offset)
+        frames_left = total_frames
+        while frames_left > 0:
+            n = min(chunk_frames, frames_left)
+            buf = fp.read(n * block_align)
+            if len(buf) != n * block_align:
+                raise SessionArchiveError(
+                    f"restored track '{path.name}' payload ended early while measuring"
+                )
+            mv = memoryview(buf)
+            for ch in range(num_channels):
+                ch_bytes = _extract_channel_bytes(mv, ch, num_channels, sampwidth, n)
+                pk, sq, z = _channel_stats_from_bytes(ch_bytes, bit_depth, sample_format, n)
+                if pk > peak:
+                    peak = pk
+                sum_sq += sq
+                if not z:
+                    all_zero = False
+            frames_left -= n
+
+    peak_db = _linear_to_dbfs(peak)
+    if total_frames > 0 and not all_zero:
+        rms_db = _linear_to_dbfs(math.sqrt(sum_sq / (num_channels * total_frames)))
+    else:
+        rms_db = float("-inf")
+    return peak_db, rms_db, all_zero
+
+
+def _session_stem_filename(entry: dict[str, Any]) -> str:
+    """Sanitize one manifest logical name into a confined `.wav` leaf name."""
+    fallback = sanitize_path_component(str(entry["track_id"]), fallback="track") + ".wav"
+    name = sanitize_path_component(str(entry["logical_name"]), fallback=fallback)
+    if not name.lower().endswith(".wav"):
+        name = f"{name}.wav"
+    return name
+
+
+def _plan_session_stem_targets(
+    manifest: dict[str, Any], dest_dir: Path
+) -> list[tuple[dict[str, Any], Path]]:
+    """Map every manifest track to a sanitized, confined, collision-free stem target.
+
+    Stems are named from logical track names (never source filenames); unsafe
+    names are neutralized to a safe leaf inside `dest_dir` and two tracks
+    mapping to the same name (case-insensitively) fail cleanly.
+    """
+    targets: list[tuple[dict[str, Any], Path]] = []
+    seen: dict[str, str] = {}
+    for entry in manifest["tracks"]:
+        track_id = str(entry["track_id"])
+        name = _session_stem_filename(entry)
+        key = name.casefold()
+        if key in seen:
+            raise SessionArchiveError(
+                f"tracks '{seen[key]}' and '{track_id}' both map to the stem filename "
+                f"'{name}'; rename the logical tracks and re-create the session archive"
+            )
+        seen[key] = track_id
+        target = dest_dir / name
+        if target.parent != dest_dir or name in (".", ".."):
+            raise SessionArchiveError(f"track '{track_id}': unsafe stem filename {name!r}")
+        targets.append((entry, target))
+    return targets
+
+
+@dataclass
+class _StemPlanItem:
+    """One manifest track mapped to its stem target, restored WAV, and measured levels."""
+
+    entry: dict[str, Any]
+    target: Path
+    restored_path: Path
+    peak_db: float
+    rms_db: float
+    is_digital_zero: bool
+    active: bool
+
+    @property
+    def track_id(self) -> str:
+        return str(self.entry["track_id"])
+
+    def to_sidecar_entry(self, extracted: bool) -> dict[str, Any]:
+        """Sidecar track record: identity, layout, levels, active state, extraction."""
+        entry = self.entry
+        return {
+            "track_id": self.track_id,
+            "logical_name": str(entry["logical_name"]),
+            "layout": str(entry["layout"]),
+            "channels": int(entry["channels"]),
+            "sample_rate": int(entry["sample_rate"]),
+            "bit_depth": int(entry["bit_depth"]),
+            "frame_count": int(entry["frame_count"]),
+            "peak_db": _dbfs_or_none(self.peak_db),
+            "rms_db": _dbfs_or_none(self.rms_db),
+            "is_digital_zero": bool(self.is_digital_zero),
+            "active": bool(self.active),
+            "extracted": extracted,
+            "filename": self.target.name if extracted else None,
+        }
+
+    def to_stem_track(self) -> SessionStemTrack:
+        entry = self.entry
+        return SessionStemTrack(
+            track_id=self.track_id,
+            logical_name=str(entry["logical_name"]),
+            filename=self.target.name,
+            stem_path=self.target,
+            layout=str(entry["layout"]),
+            channels=int(entry["channels"]),
+            sample_rate=int(entry["sample_rate"]),
+            bit_depth=int(entry["bit_depth"]),
+            frame_count=int(entry["frame_count"]),
+            peak_db=self.peak_db,
+            rms_db=self.rms_db,
+            is_digital_zero=self.is_digital_zero,
+            active=self.active,
+        )
+
+
+def _publish_sidecar_no_clobber(path: Path, payload: dict[str, Any]) -> None:
+    """Publish stems.json atomically and no-clobber (hard link + checked rename fallback)."""
+    text = json.dumps(payload, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        try:
+            os.link(tmp_path, path)  # atomic no-clobber publish
+        except OSError as exc:
+            if exc.errno == errno.EEXIST or path.exists():
+                raise SessionArchiveError(
+                    f"refusing to overwrite existing file: {path}"
+                ) from exc
+            # Filesystems without hard-link support; path confirmed absent above.
+            os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def extract_session_stems_with_sidecar(
+    archive_path: str | Path,
+    output_dir: str | Path,
+    *,
+    project_name: str | None = None,
+    threshold_db: float = -70.0,
+    active_only: bool = False,
+    on_stage: Callable[[str], None] | None = None,
+) -> SessionExtractResult:
+    """Extract every logical track of a session archive as sample-exact stems
+    plus an explicitly versioned, session-aware `stems.json` sidecar.
+
+    Content-dispatched by the `session.json` attachment (never suffix alone).
+    Every archived track is included by default — silent tracks and an archived
+    MIX included, mono never duplicated into stereo, unrelated channels never
+    paired. Active-only filtering happens only when explicitly requested
+    (`active_only=True`); each sidecar track records its active/inactive state,
+    derived at extraction time under `threshold_db` with the same rule as
+    legacy analysis (not digital-zero AND peak above threshold). Explicit
+    active-only extraction from an all-silent session fails cleanly rather than
+    claiming success. Stems are named from sanitized logical track names and
+    confined to the destination; each stem's audio payload is verified
+    sample-for-sample against the manifest SHA-256 (via the restore machinery)
+    before anything is published. The sidecar (schema `stlipseven.stems`
+    version 2, kind `session`) identifies the source session, stable logical
+    track IDs, filenames, channel layouts, and active states, and is never
+    labeled as compatible with the legacy roughcut consumer. Existing outputs
+    are never overwritten, any failure leaves no partial outputs, and the
+    source archive and original sources are never modified.
+    """
+    p = Path(archive_path).expanduser()
+    if not p.is_file():
+        raise SessionArchiveError(f"Session archive not found: {p}")
+    manifest = load_session_manifest(p)
+    p = p.resolve()
+    if not math.isfinite(threshold_db):
+        raise SessionArchiveError(f"threshold_db must be finite (got {threshold_db}).")
+
+    out_root = Path(output_dir).expanduser().resolve()
+    raw_name = (project_name or "").strip() or str(manifest["project_id"])
+    resolved_name = sanitize_path_component(raw_name, fallback=p.stem)
+    session_dir = out_root / resolved_name
+    if session_dir == p.parent:
+        session_dir = out_root / f"{resolved_name}_stems"
+
+    targets = _plan_session_stem_targets(manifest, session_dir)
+    sidecar_path = session_dir / "stems.json"
+    existing = [str(target) for _entry, target in targets if target.exists()]
+    if sidecar_path.exists():
+        existing.append(str(sidecar_path))
+    if existing:
+        raise SessionArchiveError(
+            "refusing to overwrite existing file(s): " + ", ".join(existing)
+        )
+
+    # Track destination ancestors we create so a clean failure removes them.
+    created_ancestors: list[Path] = []
+    probe = out_root
+    while not probe.exists() and probe.parent != probe:
+        created_ancestors.append(probe)
+        probe = probe.parent
+    out_root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".stlipseven_stems_", dir=str(out_root)))
+    published: list[Path] = []
+    created_dir = False
+    try:
+        # Restore every track into staging: full container cross-check plus
+        # per-track sample-for-sample payload verification happens inside.
+        if on_stage:
+            on_stage(f"Verifying and restoring {len(targets)} track(s) from '{p.name}'...")
+        restore = restore_session_archive(p, staging, on_stage=on_stage)
+        restored_by_id = {t.track_id: t for t in restore.tracks}
+
+        # Measure every track and derive its active state under the threshold.
+        plan: list[_StemPlanItem] = []
+        for entry, target in targets:
+            tid = str(entry["track_id"])
+            restored = restored_by_id.get(tid)
+            if restored is None:
+                raise SessionArchiveError(f"track '{tid}': missing from restore result")
+            peak_db, rms_db, is_zero = _measure_wav_track_levels(restored.restored_path)
+            plan.append(
+                _StemPlanItem(
+                    entry=entry,
+                    target=target,
+                    restored_path=restored.restored_path,
+                    peak_db=peak_db,
+                    rms_db=rms_db,
+                    is_digital_zero=is_zero,
+                    active=(not is_zero) and (peak_db > threshold_db),
+                )
+            )
+
+        included = [item for item in plan if item.active or not active_only]
+        if active_only and not included:
+            raise SessionArchiveError(
+                f"all {len(plan)} track(s) in session archive '{p.name}' are silent under "
+                f"the current threshold of {threshold_db:.1f} dBFS; nothing extracted. "
+                "Run without --active-only to preserve the complete session, or lower "
+                "--threshold-db."
+            )
+
+        # Publish stems (no-clobber, all-or-nothing) + the sidecar.
+        if on_stage:
+            on_stage(f"Publishing {len(included)} stem(s) to '{session_dir}'...")
+        created_dir = not session_dir.exists()
+        session_dir.mkdir(parents=True, exist_ok=True)
+        for item in included:
+            target = item.target
+            if target.exists():
+                raise SessionArchiveError(f"refusing to overwrite existing file: {target}")
+            try:
+                os.link(item.restored_path, target)
+            except OSError as exc:
+                if exc.errno == errno.EEXIST or target.exists():
+                    raise SessionArchiveError(
+                        f"refusing to overwrite existing file: {target}"
+                    ) from exc
+                item.restored_path.replace(target)  # filesystems without hard-link support
+            published.append(target)
+
+        included_ids = {item.track_id for item in included}
+        sidecar_payload: dict[str, Any] = {
+            "schema": SESSION_STEMS_SCHEMA,
+            "schema_version": SESSION_STEMS_SCHEMA_VERSION,
+            "kind": "session",
+            "created_by": "stlipseven extract",
+            "project_name": resolved_name,
+            "source_session": {
+                "archive_path": str(p),
+                "archive_filename": p.name,
+                "project_id": str(manifest["project_id"]),
+                "session_schema": str(manifest["schema"]),
+                "session_schema_version": int(manifest["schema_version"]),
+                "sample_rate": int(manifest["sample_rate"]),
+                "bit_depth": int(manifest["bit_depth"]),
+                "frame_count": int(manifest["frame_count"]),
+            },
+            "active_threshold_db": round(float(threshold_db), 2),
+            "active_only": bool(active_only),
+            "legacy_roughcut_compatible": False,
+            "tracks": [
+                item.to_sidecar_entry(item.track_id in included_ids) for item in plan
+            ],
+        }
+        _publish_sidecar_no_clobber(sidecar_path, sidecar_payload)
+        published.append(sidecar_path)
+
+        stems = [item.to_stem_track() for item in included]
+        return SessionExtractResult(
+            archive_path=p,
+            output_dir=session_dir,
+            project_id=str(manifest["project_id"]),
+            project_name=resolved_name,
+            sidecar_path=sidecar_path,
+            threshold_db=float(threshold_db),
+            active_only=bool(active_only),
+            tracks=stems,
+        )
+    except Exception:
+        # No partial final outputs: roll back anything already published.
+        for path in published:
+            path.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)  # before rmdir: staging lives in out_root
+        if created_dir:
+            try:
+                session_dir.rmdir()
+            except OSError:
+                pass
+        for dirpath in created_ancestors:  # deepest first; only empty dirs are removed
+            try:
+                dirpath.rmdir()
+            except OSError:
+                break
         raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)

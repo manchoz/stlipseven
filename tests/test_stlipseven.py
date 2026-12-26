@@ -251,6 +251,27 @@ def _wav_raw_metadata_chunks(path: Path) -> dict[bytes, list[bytes]]:
     return found
 
 
+def _wav_expected_peak_dbfs(path: Path) -> float:
+    """Test-side independent peak dBFS: decode integer PCM samples from the data chunk.
+
+    Derives the expected peak straight from the fixture bytes (no StlipSeven
+    parsing code), so sidecar peak_db values are checked against an independent
+    calculation. Returns -inf for exact digital zero.
+    """
+    _channels, _rate, bits = _wav_fmt_fields(path)
+    payload = _wav_payload_bytes(path)
+    sampwidth = bits // 8
+    full_scale = float(1 << (bits - 1))
+    peak = 0
+    for off in range(0, len(payload) - sampwidth + 1, sampwidth):
+        sample = int.from_bytes(payload[off : off + sampwidth], "little", signed=True)
+        if abs(sample) > peak:
+            peak = abs(sample)
+    if peak == 0:
+        return float("-inf")
+    return 20.0 * math.log10(peak / full_scale)
+
+
 class _TtyInput(io.StringIO):
     """A stdin stand-in that reports itself as an interactive TTY."""
 
@@ -1277,6 +1298,358 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("no fallback", err)
         self.assertNotIn("Traceback", err)
         self.assertFalse(dest.exists())
+
+    # ------------------------------------------------------------------
+    # Session stem extraction with a versioned sidecar (issue #5, parent #1)
+    # ------------------------------------------------------------------
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_extract_stems_default_and_active_only(self) -> None:
+        """Session extract: all tracks by default (silent included), active-only on request.
+
+        The sidecar is the explicitly versioned session schema; stems are
+        sample-exact with real mono/stereo layouts; archive and sources untouched.
+        """
+        root = self.tmp_dir / "extract_src"
+        self._make_restorable_x8_project(root)  # Track 1 mono active, Track 2 mono silent, Track 3-4 stereo
+        archive = self._create_session_archive(root, self.tmp_dir / "extract_archives")
+        sources_before = {p.name: p.read_bytes() for p in root.rglob("*.WAV")}
+        archive_before = archive.read_bytes()
+        archive_mtime = archive.stat().st_mtime_ns
+
+        # Default extraction: every archived track, silent ones included.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "stems_all"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["project_id"], "260924_0038")
+        self.assertEqual(result["track_count"], 3)
+        self.assertIs(result["active_only"], False)
+        dest = (self.tmp_dir / "stems_all" / "260924_0038").resolve()
+        self.assertEqual(result["output_dir"], str(dest))
+        sidecar_path = dest / "stems.json"
+        self.assertEqual(result["sidecar_path"], str(sidecar_path))
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+
+        # Explicitly versioned, session-aware schema; never legacy-roughcut labeled.
+        self.assertEqual(sidecar["schema"], "stlipseven.stems")
+        self.assertEqual(sidecar["schema_version"], 2)
+        self.assertEqual(sidecar["kind"], "session")
+        self.assertIs(sidecar["legacy_roughcut_compatible"], False)
+        self.assertNotIn("bpm", sidecar)
+        src_sess = sidecar["source_session"]
+        self.assertEqual(src_sess["project_id"], "260924_0038")
+        self.assertEqual(src_sess["session_schema"], "stlipseven.session-archive")
+        self.assertEqual(src_sess["session_schema_version"], 1)
+        self.assertEqual(src_sess["archive_filename"], archive.name)
+        self.assertEqual(sidecar["active_threshold_db"], -70.0)
+        self.assertIs(sidecar["active_only"], False)
+
+        # Every archived track appears with its active/inactive state.
+        tracks = {t["logical_name"]: t for t in sidecar["tracks"]}
+        self.assertEqual(set(tracks), {"Track 1", "Track 2", "Track 3-4"})
+        self.assertIs(tracks["Track 1"]["active"], True)
+        self.assertIs(tracks["Track 2"]["active"], False)  # silent by construction
+        self.assertIs(tracks["Track 2"]["is_digital_zero"], True)
+        self.assertIsNone(tracks["Track 2"]["peak_db"])
+        self.assertIs(tracks["Track 3-4"]["active"], True)
+        for name in ("Track 1", "Track 2", "Track 3-4"):
+            self.assertIs(tracks[name]["extracted"], True)
+            self.assertEqual(tracks[name]["filename"], f"{name}.wav")
+
+        # Stems on disk: real layouts (mono never duplicated into stereo),
+        # sample-exact payloads, and independently calculated peak levels.
+        expected = {
+            "Track 1": (root / "260924_0038_1.WAV", 1, "mono"),
+            "Track 2": (root / "260924_0038_2.WAV", 1, "mono"),
+            "Track 3-4": (root / "260924_0038_3-4.WAV", 2, "stereo"),
+        }
+        for name, (src, channels, layout) in expected.items():
+            stem = dest / f"{name}.wav"
+            self.assertTrue(stem.is_file(), name)
+            self.assertEqual(_wav_fmt_fields(stem), (channels, 44100, 24))
+            self.assertEqual(tracks[name]["layout"], layout)
+            self.assertEqual(tracks[name]["channels"], channels)
+            self.assertEqual(tracks[name]["sample_rate"], 44100)
+            self.assertEqual(tracks[name]["bit_depth"], 24)
+            self.assertEqual(tracks[name]["frame_count"], 1000)
+            # Sample-for-sample vs the original source (independent RIFF walk).
+            self.assertEqual(_wav_payload_bytes(stem), _wav_payload_bytes(src))
+            # Peak dBFS independently decoded from the source payload bytes.
+            expected_peak = _wav_expected_peak_dbfs(src)
+            if expected_peak == float("-inf"):
+                self.assertIsNone(tracks[name]["peak_db"])
+            else:
+                self.assertEqual(tracks[name]["peak_db"], round(expected_peak, 2))
+        # The silent track is exact digital zero, frame count preserved.
+        self.assertEqual(_wav_payload_bytes(dest / "Track 2.wav"), b"\x00" * (1000 * 3))
+
+        # The archive and the original sources are never modified.
+        self.assertEqual(archive.read_bytes(), archive_before)
+        self.assertEqual(archive.stat().st_mtime_ns, archive_mtime)
+        self.assertEqual({p.name: p.read_bytes() for p in root.rglob("*.WAV")}, sources_before)
+
+        # Human-readable output lists every stem.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "stems_human")],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Extracted Session Stems: 260924_0038", out)
+        self.assertIn("Track 3-4", out)
+
+        # Re-running into the same destination never overwrites existing outputs.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "stems_all"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing to overwrite", json.loads(out)["error"])
+
+        # Explicit active-only: silent tracks filtered, state still recorded.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "stems_active"), "--active-only", "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["track_count"], 2)
+        self.assertIs(result["active_only"], True)
+        dest_active = (self.tmp_dir / "stems_active" / "260924_0038").resolve()
+        self.assertEqual(
+            sorted(p.name for p in dest_active.iterdir()),
+            ["Track 1.wav", "Track 3-4.wav", "stems.json"],
+        )
+        sidecar = json.loads((dest_active / "stems.json").read_text(encoding="utf-8"))
+        self.assertIs(sidecar["active_only"], True)
+        tracks = {t["logical_name"]: t for t in sidecar["tracks"]}
+        self.assertEqual(len(tracks), 3)  # every track still recorded in the sidecar
+        self.assertIs(tracks["Track 2"]["active"], False)
+        self.assertIs(tracks["Track 2"]["extracted"], False)
+        self.assertIsNone(tracks["Track 2"]["filename"])
+        self.assertIs(tracks["Track 1"]["extracted"], True)
+        self.assertIs(tracks["Track 3-4"]["extracted"], True)
+
+        # Explicit -n names the output folder (sanitized, confined).
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "stems_named"), "-n", "My Take", "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            json.loads(out)["output_dir"],
+            str((self.tmp_dir / "stems_named" / "My Take").resolve()),
+        )
+
+        # The configured stems-output location is honored when -o is omitted.
+        cfg_path = Path(os.environ["STLIPSEVEN_CONFIG"])
+        cfg_path.write_text(
+            json.dumps({"stems_output_dir": str(self.tmp_dir / "cfg_stems")}), encoding="utf-8"
+        )
+        rc, out, err = _run_cli_session(["extract", str(archive), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(
+            json.loads(out)["output_dir"],
+            str((self.tmp_dir / "cfg_stems" / "260924_0038").resolve()),
+        )
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_extract_all_silent_session(self) -> None:
+        """Default extraction preserves an all-silent session; active-only fails cleanly."""
+        root = self.tmp_dir / "silent_src"
+        root.mkdir()
+        _write_x8_wav(root / "260924_0099_1.WAV", channels=1, silent=True)
+        _write_x8_wav(root / "260924_0099_2.WAV", channels=1, silent=True)
+        archive = self._create_session_archive(
+            root, self.tmp_dir / "silent_archives", prefix="260924_0099"
+        )
+
+        # Default: the complete all-silent session is preserved, all tracks inactive.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "silent_all"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["track_count"], 2)
+        dest = (self.tmp_dir / "silent_all" / "260924_0099").resolve()
+        sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(sidecar["tracks"]), 2)
+        for t in sidecar["tracks"]:
+            self.assertIs(t["active"], False)
+            self.assertIs(t["is_digital_zero"], True)
+            self.assertIsNone(t["peak_db"])
+            self.assertIs(t["extracted"], True)
+        self.assertEqual(_wav_payload_bytes(dest / "Track 1.wav"), b"\x00" * (1000 * 3))
+
+        # Explicit active-only on an all-silent session fails cleanly, no outputs.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "silent_active"), "--active-only"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("silent", err)
+        self.assertIn("--active-only", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse((self.tmp_dir / "silent_active").exists())
+
+        # The JSON error surface behaves the same way.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "silent_active2"), "--active-only", "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("silent", json.loads(out)["error"])
+        self.assertFalse((self.tmp_dir / "silent_active2").exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_extract_archived_mix_and_stem_name_safety(self) -> None:
+        """An archived MIX extracts like any track; stem names stay confined; collisions fail."""
+        root = self.tmp_dir / "mix_src"
+        self._make_restorable_x8_project(root)  # track-2 is the silent one
+        archive = self._create_session_archive(root, self.tmp_dir / "mix_archives")
+
+        # Fixture: rename the silent track's logical name to MIX (track count unchanged).
+        def rename_to_mix(manifest: dict) -> None:
+            for t in manifest["tracks"]:
+                if t["track_id"] == "track-2":
+                    t["logical_name"] = "MIX"
+                    t["track_numbers"] = []
+
+        mix_archive = self._remux_session_archive(archive, self.tmp_dir / "mix.mka", rename_to_mix)
+
+        # Default extraction preserves the (silent) archived MIX.
+        rc, out, err = _run_cli_session(
+            ["extract", str(mix_archive), "-o", str(self.tmp_dir / "mix_all"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        dest = (self.tmp_dir / "mix_all" / "260924_0038").resolve()
+        self.assertTrue((dest / "MIX.wav").is_file())
+        sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
+        mix = {t["logical_name"]: t for t in sidecar["tracks"]}["MIX"]
+        self.assertIs(mix["active"], False)
+        self.assertIs(mix["extracted"], True)
+        self.assertEqual(mix["filename"], "MIX.wav")
+
+        # Active-only filters the silent MIX by its active state like any other track.
+        rc, out, err = _run_cli_session(
+            ["extract", str(mix_archive), "-o", str(self.tmp_dir / "mix_active"), "--active-only", "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        dest = (self.tmp_dir / "mix_active" / "260924_0038").resolve()
+        self.assertFalse((dest / "MIX.wav").exists())
+        sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
+        mix = {t["logical_name"]: t for t in sidecar["tracks"]}["MIX"]
+        self.assertIs(mix["active"], False)
+        self.assertIs(mix["extracted"], False)
+        self.assertIsNone(mix["filename"])
+
+        # Unsafe logical names are neutralized and confined to the destination.
+        def unsafe_name(manifest: dict) -> None:
+            for t in manifest["tracks"]:
+                if t["track_id"] == "track-1":
+                    t["logical_name"] = "../../escape"
+
+        unsafe_archive = self._remux_session_archive(archive, self.tmp_dir / "unsafe.mka", unsafe_name)
+        rc, out, err = _run_cli_session(
+            ["extract", str(unsafe_archive), "-o", str(self.tmp_dir / "unsafe_out"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        dest = (self.tmp_dir / "unsafe_out" / "260924_0038").resolve()
+        self.assertTrue((dest / "escape.wav").is_file())
+        self.assertFalse((self.tmp_dir / "escape.wav").exists())
+        for p in dest.iterdir():
+            self.assertEqual(p.parent, dest)
+
+        # Colliding logical names fail cleanly with no partial outputs.
+        def collide_names(manifest: dict) -> None:
+            for t in manifest["tracks"]:
+                if t["track_id"] in ("track-1", "track-2"):
+                    t["logical_name"] = "Dup"
+
+        collide_archive = self._remux_session_archive(
+            archive, self.tmp_dir / "collide_extract.mka", collide_names
+        )
+        rc, out, err = _run_cli_session(
+            ["extract", str(collide_archive), "-o", str(self.tmp_dir / "collide_extract_out")],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("Dup", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse((self.tmp_dir / "collide_extract_out").exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_extract_rejects_legacy_only_flags(self) -> None:
+        """Legacy-only extract flags fail cleanly on session archives; --threshold-db is honored."""
+        root = self.tmp_dir / "flags_src"
+        self._make_restorable_x8_project(root)
+        archive = self._create_session_archive(root, self.tmp_dir / "flags_archives")
+
+        for extra in (
+            ["--include-silent"],
+            ["--bpm", "120"],
+            ["--key", "C"],
+            ["--profile", "opxy"],
+            ["--tempo-track", "1"],
+            ["--track-name", "1=X"],
+        ):
+            rc, out, err = _run_cli_session(
+                ["extract", str(archive), "-o", str(self.tmp_dir / "flags_out"), *extra],
+                stdin=io.StringIO(""),
+            )
+            self.assertEqual(rc, 2, extra)
+            self.assertIn("not valid for session archives", err)
+            self.assertFalse((self.tmp_dir / "flags_out").exists())
+
+        # --threshold-db is honored and labeled in the sidecar.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "flags_thr"), "-t", "-60.0", "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        dest = (self.tmp_dir / "flags_thr" / "260924_0038").resolve()
+        sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["active_threshold_db"], -60.0)
+
+    def test_extract_active_only_rejected_for_legacy_sources(self) -> None:
+        """--active-only is session-only; legacy extraction and its sidecar are unchanged."""
+        wav_path = generate_demo_tp7_wav(
+            self.tmp_dir / "legacy_rec.wav",
+            duration_seconds=0.2,
+            sample_rate=48000,
+            bit_depth=24,
+            active_pairs=(1, 3),
+        )
+        rc, out, err = _run_cli_session(
+            ["extract", str(wav_path), "-o", str(self.tmp_dir / "legacy_active"), "--active-only"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("--active-only applies to session archives", err)
+        self.assertFalse((self.tmp_dir / "legacy_active").exists())
+
+        # Legacy extraction still works end to end through the CLI, with the
+        # legacy (schema_version 1, stereo-pair) sidecar shape untouched.
+        rc, out, err = _run_cli_session(
+            ["extract", str(wav_path), "-o", str(self.tmp_dir / "legacy_ok"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(len(result["extracted_stems"]), 2)
+        sidecar_path = Path(result["sidecar_path"])
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["schema_version"], 1)
+        self.assertNotIn("kind", sidecar)
+        self.assertNotIn("schema", sidecar)
+        self.assertIn("bpm", sidecar)
+        self.assertEqual(len(sidecar["tracks"]), 2)
 
     def test_12ch_wav_analysis_and_6_stereo_pairs(self) -> None:
         """12-channel WAV is analyzed as 6 stereo pairs, distinguishing active audio, analog noise floor, and digital zero."""
