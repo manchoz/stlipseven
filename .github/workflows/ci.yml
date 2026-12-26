@@ -26,6 +26,16 @@ jobs:
       - name: Install dev dependencies
         run: uv sync
 
+      # MKVToolNix so the session-archive create/verify/restore/stems tests
+      # (skipUnless(is_mka_supported)) actually run in CI instead of skipping.
+      - name: Install MKVToolNix (macOS)
+        if: matrix.os == 'macos-latest'
+        run: brew install mkvtoolnix
+
+      - name: Install MKVToolNix (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y mkvtoolnix
+
       - name: Lint with Ruff
         run: uv run ruff check .
 

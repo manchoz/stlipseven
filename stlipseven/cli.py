@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import argparse
-import errno
 import json
 import math
 import os
@@ -25,6 +24,7 @@ from . import __version__
 from .audio import WavFormatError, generate_demo_tp7_wav
 from .backup import (
     collect_repack_sources,
+    publish_no_clobber,
     repack_backup,
     resolve_repack_source,
 )
@@ -2252,15 +2252,11 @@ def _write_plan_output_no_clobber(path: Path, payload: dict) -> None:
             tmp_path = Path(fh.name)
             fh.write(text)
             fh.flush()
-        try:
-            os.link(tmp_path, path)  # atomic no-clobber publish
-        except OSError as exc:
-            if exc.errno == errno.EEXIST or path.exists():
-                raise _SessionPlanEditError(
-                    f"refusing to overwrite existing plan output: {path}"
-                ) from exc
-            # Filesystems without hard-link support; path confirmed absent above.
-            os.replace(tmp_path, path)
+        publish_no_clobber(
+            tmp_path,
+            path,
+            lambda p: _SessionPlanEditError(f"refusing to overwrite existing plan output: {p}"),
+        )
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -2339,7 +2335,7 @@ def _handle_session_create(args: argparse.Namespace) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         try:
-            plan = revalidate_session_plan(edited)
+            plan = revalidate_session_plan(edited, invocation_output_dir=output_dir)
         except (SessionPlanError, OSError) as exc:
             print(f"Error: invalid edited plan: {exc}", file=sys.stderr)
             return 1

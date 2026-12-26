@@ -14,6 +14,7 @@ Supports two lossless formats:
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import json
 import lzma
@@ -59,6 +60,31 @@ _MAX_RIFF_SLICE_BYTES = 16 * 1024 * 1024
 
 class BackupError(RuntimeError):
     """Raised when lossless backup or restoration fails."""
+
+
+def publish_no_clobber(
+    staged: Path, target: Path, error: Callable[[Path], Exception]
+) -> None:
+    """Atomically publish *staged* to *target*, never overwriting an existing file.
+
+    The hard link is the atomic no-clobber primitive. On filesystems without
+    hard-link support (exFAT field drives, some network volumes) the link
+    fails and we fall back to a rename after re-checking the target is absent:
+    stdlib offers no atomic no-clobber rename there, so the fallback keeps a
+    small TOCTOU window — a concurrent process creating *target* between the
+    check and the rename would be overwritten. Accepted for this single-user
+    CLI; strict no-clobber on such filesystems is impossible with stdlib.
+
+    *error* builds the exception raised when *target* already exists, so each
+    caller keeps its own message and exception type.
+    """
+    try:
+        os.link(staged, target)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST or target.exists():
+            raise error(target) from exc
+        # Filesystems without hard-link support; target confirmed absent above.
+        staged.replace(target)
 
 
 # ---------------------------------------------------------------------------
