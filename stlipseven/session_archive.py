@@ -94,11 +94,9 @@ never overwritten, and any failure leaves no partial outputs.
 from __future__ import annotations
 
 import base64
-import errno
 import hashlib
 import json
 import math
-import os
 import shutil
 import struct
 import tempfile
@@ -382,6 +380,16 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
         "project_id must be a non-empty string",
         source,
     )
+    # Optional additive audit field (issue #6 review): the reviewer's explicit
+    # originator reclassification. Unknown keys are otherwise ignored, so this
+    # needs no schema version bump.
+    classification = data.get("originator_classification")
+    if classification is not None:
+        _require(
+            isinstance(classification, str) and bool(classification),
+            "originator_classification must be a non-empty string when present",
+            source,
+        )
     for key in ("sample_rate", "bit_depth", "frame_count", "metadata_limit_bytes"):
         _require(
             isinstance(data.get(key), int) and not isinstance(data.get(key), bool),
@@ -836,6 +844,11 @@ def create_session_archive(
             )
         # A time reference of 0 means the recorder left the field unset; it
         # counts as missing here exactly like the plan gates treat it.
+        # Reviewed-plan rule (issue #6, kept explicit per review decision):
+        # under the common-start override, unset (0/None) references are
+        # excused and a mix of unset + present references is approvable — but
+        # present references must still agree with each other (conflicting
+        # present values are never excused).
         present_refs = {r for r in time_refs if r}
         if len(present_refs) > 1:
             # Conflicting timestamps are never excused, not even by the
@@ -943,6 +956,11 @@ def create_session_archive(
             "metadata_limit_bytes": SESSION_METADATA_LIMIT_BYTES,
             "tracks": entries,
         }
+        if project.originator_classification:
+            # Audit record of the reviewer's explicit originator
+            # reclassification (issue #6 review decision); optional additive
+            # field, readers ignore it when absent.
+            manifest["originator_classification"] = project.originator_classification
         _validate_session_manifest(manifest, source=f"{target.name} (pre-write)")
         manifest_path = staging / SESSION_MANIFEST_NAME
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -992,19 +1010,11 @@ def create_session_archive(
             raise SessionArchiveError(
                 f"refusing to overwrite existing session archive: {target}"
             )
-        try:
-            os.link(staged_archive, target)
-        except OSError as exc:
-            if exc.errno == errno.EEXIST:
-                raise SessionArchiveError(
-                    f"refusing to overwrite existing session archive: {target}"
-                ) from exc
-            # Filesystems without hard-link support: re-checked rename fallback.
-            if target.exists():
-                raise SessionArchiveError(
-                    f"refusing to overwrite existing session archive: {target}"
-                ) from exc
-            staged_archive.replace(target)
+        _backup.publish_no_clobber(
+            staged_archive,
+            target,
+            lambda p: SessionArchiveError(f"refusing to overwrite existing session archive: {p}"),
+        )
         return target
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -1433,12 +1443,11 @@ def restore_session_archive(
         created_dest = not dest_dir.exists()
         dest_dir.mkdir(parents=True, exist_ok=True)
         for _entry, _extracted, rebuilt, target in plan:
-            try:
-                os.link(rebuilt, target)
-            except OSError as exc:
-                if exc.errno == errno.EEXIST or target.exists():
-                    raise SessionArchiveError(f"refusing to overwrite existing file: {target}") from exc
-                rebuilt.replace(target)  # filesystems without hard-link support
+            _backup.publish_no_clobber(
+                rebuilt,
+                target,
+                lambda p: SessionArchiveError(f"refusing to overwrite existing file: {p}"),
+            )
             moved.append(target)
 
         restored = [
@@ -1713,15 +1722,11 @@ def _publish_sidecar_no_clobber(path: Path, payload: dict[str, Any]) -> None:
             tmp_path = Path(fh.name)
             fh.write(text)
             fh.flush()
-        try:
-            os.link(tmp_path, path)  # atomic no-clobber publish
-        except OSError as exc:
-            if exc.errno == errno.EEXIST or path.exists():
-                raise SessionArchiveError(
-                    f"refusing to overwrite existing file: {path}"
-                ) from exc
-            # Filesystems without hard-link support; path confirmed absent above.
-            os.replace(tmp_path, path)
+        _backup.publish_no_clobber(
+            tmp_path,
+            path,
+            lambda p: SessionArchiveError(f"refusing to overwrite existing file: {p}"),
+        )
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -1838,14 +1843,11 @@ def extract_session_stems_with_sidecar(
             target = item.target
             if target.exists():
                 raise SessionArchiveError(f"refusing to overwrite existing file: {target}")
-            try:
-                os.link(item.restored_path, target)
-            except OSError as exc:
-                if exc.errno == errno.EEXIST or target.exists():
-                    raise SessionArchiveError(
-                        f"refusing to overwrite existing file: {target}"
-                    ) from exc
-                item.restored_path.replace(target)  # filesystems without hard-link support
+            _backup.publish_no_clobber(
+                item.restored_path,
+                target,
+                lambda p: SessionArchiveError(f"refusing to overwrite existing file: {p}"),
+            )
             published.append(target)
 
         included_ids = {item.track_id for item in included}

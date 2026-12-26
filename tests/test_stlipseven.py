@@ -376,6 +376,8 @@ elif mode == "fake-sample-rate":
 elif mode == "rename-output":
     out = data["projects"][0]["output_path"]
     data["projects"][0]["output_path"] = os.path.join(os.path.dirname(out), "edited-name.mka")
+elif mode == "change-output-dir":
+    data["output_dir"] = os.path.join(os.path.dirname(data["output_dir"]), "other-out")
 elif mode == "symlink-loop":
     data["projects"][0]["selected_tracks"][0]["source_path"] = os.environ[
         "STLIPSEVEN_TEST_LOOP_TARGET"
@@ -985,6 +987,20 @@ class TestStlipSeven(unittest.TestCase):
         self.assertNotIn("Traceback", err)
         self.assertFalse(out_dir.exists())
 
+        # The edited plan may not redirect the invocation's output directory
+        # (issue #6 review decision: directory changes only via -o).
+        root5 = self.tmp_dir / "gate_outdir"
+        self._make_valid_x8_project(root5)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root5), "-o", str(out_dir), "--edit"],
+            "change-output-dir",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("differs from the invocation", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(out_dir.exists())
+
     def test_session_create_edit_approved_changes(self) -> None:
         """Approved edits: renames, MIX inclusion, selection, cross-folder assembly."""
         # Rename + --plan-out preserves the final edited plan for audit.
@@ -1187,6 +1203,16 @@ class TestStlipSeven(unittest.TestCase):
             _TtyInput("y\n"),
         )
         self._assert_approval_rc(rc, err, out4)
+        if is_mka_supported():
+            # The reclassification is recorded in the archive manifest (audit).
+            rc, out, _ = _run_cli_session(
+                ["inspect", str(out4 / "P.mka"), "--json"], stdin=io.StringIO("")
+            )
+            self.assertEqual(rc, 0)
+            manifest = json.loads(out)["manifest"]
+            self.assertEqual(
+                manifest["originator_classification"], "Tascam Portacapture X8 (reviewed)"
+            )
 
         # A missing originator may be accepted only through the reviewed plan.
         root5 = self.tmp_dir / "ov_missing_org"

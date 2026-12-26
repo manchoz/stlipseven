@@ -491,6 +491,10 @@ def _validate_project(project: SessionProject) -> None:
             )
         # A time reference of 0 means the recorder left the field unset; it does
         # not demonstrate alignment, so it fails closed like a missing reference.
+        # Reviewed-plan rule (issue #6, kept explicit per review decision): under
+        # the common-start override, unset (0/None) references are excused and a
+        # mix of unset + present references is approvable — but present
+        # references must still agree with each other (conflicts never excused).
         missing_tr = [s.filename for s in readable if not s.bwf_time_reference]
         if missing_tr and not project.common_start_override:
             alignment_errors.append(
@@ -816,7 +820,7 @@ def _revalidate_source(src: SessionSource, claimed: dict[str, Any], project: Ses
     src.fingerprint_sha256 = phys.fingerprint_sha256
 
 
-def revalidate_session_plan(data: Any) -> SessionPlan:
+def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> SessionPlan:
     """Revalidate an edited session-plan document (issue #6).
 
     Parses the edited JSON plan, fresh-reads every referenced source, and
@@ -825,11 +829,17 @@ def revalidate_session_plan(data: Any) -> SessionPlan:
     unrecognized_files) are ignored and re-derived; claimed physical facts are
     verified against fresh reads so stale or unsafe edits fail closed.
 
+    The edited plan's output_dir must equal *invocation_output_dir* (the
+    invocation's -o/config value, issue #6 review decision): output choices
+    are edited per project via output_path, while the directory itself
+    changes only through -o, so the confinement anchor cannot be moved by an
+    edit.
+
     Raises SessionPlanError for structural problems (bad schema/schema_version,
-    malformed entries). Returns a plan whose plan/project/source errors collect
-    every validation failure: stale fingerprints, dropped or duplicate
-    material, recorder-state exclusions, output collisions, and all discovery
-    gates re-run on the edited selection.
+    malformed entries, output_dir mismatch). Returns a plan whose
+    plan/project/source errors collect every validation failure: stale
+    fingerprints, dropped or duplicate material, recorder-state exclusions,
+    output collisions, and all discovery gates re-run on the edited selection.
     """
     _plan_require(isinstance(data, dict), "edited plan must be a JSON object")
     _plan_require(
@@ -845,6 +855,12 @@ def revalidate_session_plan(data: Any) -> SessionPlan:
     root_folder = _plan_absolute_path(data, "root_folder", "plan")
     _plan_require(root_folder.is_dir(), f"plan: root folder is not a directory: {root_folder}")
     output_dir = _plan_absolute_path(data, "output_dir", "plan")
+    if output_dir != invocation_output_dir.resolve():
+        raise SessionPlanError(
+            f"edited plan output_dir {output_dir} differs from the invocation's output "
+            f"directory {invocation_output_dir.resolve()}; re-run with -o to change the "
+            "output directory"
+        )
     projects_data = data.get("projects")
     _plan_require(isinstance(projects_data, list), "plan: 'projects' must be an array")
 

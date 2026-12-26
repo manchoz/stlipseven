@@ -87,6 +87,7 @@ When executing `/learn` or updating docs at task completion, obey strict token-b
 
 ### Audio & Multitrack Conventions
 - Active track channels remain sample-aligned when stems are extracted or grid-aligned.
+- **Session-plan timing (issues #2/#6):** BWF time reference 0 means "unset", not a timestamp — it fails alignment like a missing reference and is excusable only through the reviewed `common_start_override`; present references must agree with each other (conflicts are never excused), and a mix of unset+present is approvable under the override. The edited plan's `output_dir` must equal the invocation's `-o` value (directory changes only via `-o`; per-project `output_path` edits are the "output choices").
 - `--profile opxy` maps Pair 1 (`Ch 1-2`) to `OP-XY Submix (Drums/Bass/Keys)`.
 - Tempo and beat-phase detection default to Track 1 (`stereo_pairs[0]`) when active, or `--tempo-track N` (`1..6`). Key detection uses Goertzel chroma across all active channels.
 - `--align-grid` applies `beat_offset_seconds` non-destructively to all active clips (via XML markers in `.als` and `AuRg` start frames in `.logicx`), without trimming extracted `.wav` files on disk.
