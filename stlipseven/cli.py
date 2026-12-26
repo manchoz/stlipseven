@@ -2222,7 +2222,7 @@ def _edit_plan_in_editor(plan_dict: dict) -> dict:
             )
         try:
             text = tmp_path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise _SessionPlanEditError(f"cannot read the edited plan: {exc}") from exc
         try:
             data = json.loads(text)
@@ -2340,7 +2340,7 @@ def _handle_session_create(args: argparse.Namespace) -> int:
             return 1
         try:
             plan = revalidate_session_plan(edited)
-        except SessionPlanError as exc:
+        except (SessionPlanError, OSError) as exc:
             print(f"Error: invalid edited plan: {exc}", file=sys.stderr)
             return 1
         # Fail closed: any revalidation error blocks approval and writes nothing.
