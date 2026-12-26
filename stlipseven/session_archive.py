@@ -363,7 +363,7 @@ def _require(cond: bool, message: str, source: str) -> None:
 
 
 def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
-    """Explicitly validate a parsed session.json document against the v1 schema."""
+    """Explicitly validate a parsed session.json document (schema v1 or v2)."""
     _require(isinstance(data, dict), "top level must be a JSON object", source)
     _require(
         data.get("schema") == SESSION_ARCHIVE_SCHEMA,

@@ -313,6 +313,13 @@ if mode == "break-json":
 with open(path) as fh:
     data = json.load(fh)
 
+if mode == "utf16-json":
+    # The editor saved the plan as UTF-16 (e.g. Windows Notepad): the CLI
+    # reads UTF-8, so this must fail actionably, never as a raw traceback.
+    with open(path, "wb") as fh:
+        fh.write(json.dumps(data).encode("utf-16"))
+    sys.exit(0)
+
 if mode == "bump-schema":
     data["schema_version"] = 99
 elif mode == "strip-fingerprint":
@@ -354,6 +361,25 @@ elif mode == "clear-errors":
     for proj in data["projects"]:
         proj["errors"] = []
         proj["valid"] = True
+elif mode == "duplicate-track-numbers":
+    # Edited logical mapping double-claims track numbers 1-2.
+    tracks = data["projects"][0]["selected_tracks"]
+    tracks[1]["track_numbers"] = list(tracks[0]["track_numbers"])
+elif mode == "misdeclare-layout":
+    # Edited layout contradicts the file's real channel count (2ch declared mono).
+    track = data["projects"][0]["selected_tracks"][0]
+    track["layout"] = "mono"
+    track["track_numbers"] = [1]
+elif mode == "fake-sample-rate":
+    # Edited physical claim that contradicts the fresh read (files are 44100).
+    data["projects"][0]["selected_tracks"][0]["sample_rate"] = 48000
+elif mode == "rename-output":
+    out = data["projects"][0]["output_path"]
+    data["projects"][0]["output_path"] = os.path.join(os.path.dirname(out), "edited-name.mka")
+elif mode == "symlink-loop":
+    data["projects"][0]["selected_tracks"][0]["source_path"] = os.environ[
+        "STLIPSEVEN_TEST_LOOP_TARGET"
+    ]
 elif mode == "stale-source":
     # Flip the final payload byte: the audio fingerprint changes while the
     # frame count and file size stay identical.
@@ -684,19 +710,30 @@ class TestStlipSeven(unittest.TestCase):
         stdin: io.StringIO,
         *,
         stale_target: Path | None = None,
+        loop_target: Path | None = None,
     ) -> tuple[int, str, str]:
         """Run cli_main with a fake $EDITOR script (CLI-boundary simulation)."""
         script = self.tmp_dir / "fake_editor.py"
         script.write_text(_FAKE_EDITOR_SCRIPT, encoding="utf-8")
-        keys = ("EDITOR", "VISUAL", "STLIPSEVEN_TEST_EDIT_MODE", "STLIPSEVEN_TEST_STALE_TARGET")
+        keys = (
+            "EDITOR",
+            "VISUAL",
+            "STLIPSEVEN_TEST_EDIT_MODE",
+            "STLIPSEVEN_TEST_STALE_TARGET",
+            "STLIPSEVEN_TEST_LOOP_TARGET",
+        )
         old = {k: os.environ.get(k) for k in keys}
         os.environ["EDITOR"] = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
         os.environ.pop("VISUAL", None)
         os.environ["STLIPSEVEN_TEST_EDIT_MODE"] = mode
-        if stale_target is not None:
-            os.environ["STLIPSEVEN_TEST_STALE_TARGET"] = str(stale_target)
-        else:
-            os.environ.pop("STLIPSEVEN_TEST_STALE_TARGET", None)
+        for key, value in (
+            ("STLIPSEVEN_TEST_STALE_TARGET", stale_target),
+            ("STLIPSEVEN_TEST_LOOP_TARGET", loop_target),
+        ):
+            if value is not None:
+                os.environ[key] = str(value)
+            else:
+                os.environ.pop(key, None)
         try:
             return _run_cli_session(argv, stdin=stdin)
         finally:
@@ -764,6 +801,17 @@ class TestStlipSeven(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
         self.assertIn("not valid JSON", err)
+
+        # A plan saved in a different encoding (UTF-16) is actionable, never a
+        # raw traceback (issue #6 review follow-up).
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "utf16-json",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot read the edited plan", err)
+        self.assertNotIn("Traceback", err)
 
         # Schema-version mismatch fails closed.
         rc, _, err = self._run_cli_session_edit(
@@ -874,6 +922,69 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("non-single-pass material", err)
         self.assertFalse(out_dir.exists())
 
+    def test_session_create_edit_gate_revalidation(self) -> None:
+        """Edited plans are re-run through the topology/channel/format gates.
+
+        Issue #6 review follow-up: criterion 4's "exact edited plan" path must
+        be exercised through --edit, not only via discovery.
+        """
+        out_dir = self.tmp_dir / "edit_gates_out"
+
+        # Topology: an edited logical mapping that double-claims track numbers.
+        root = self.tmp_dir / "gate_topology"
+        self._make_valid_x8_project(root)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "duplicate-track-numbers",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("duplicate assignment of track 1", err)
+        self.assertFalse(out_dir.exists())
+
+        # Channel counts: an edited layout contradicting the file's real channels.
+        root2 = self.tmp_dir / "gate_channels"
+        root2.mkdir()
+        _write_x8_wav(root2 / "P_1-2.WAV", channels=2)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root2), "-o", str(out_dir), "--edit"],
+            "misdeclare-layout",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("indicates a mono source", err)
+        self.assertFalse(out_dir.exists())
+
+        # Format facts: edited physical claims must match the fresh read.
+        root3 = self.tmp_dir / "gate_format"
+        self._make_valid_x8_project(root3)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root3), "-o", str(out_dir), "--edit"],
+            "fake-sample-rate",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("'sample_rate' changed since the plan was displayed", err)
+        self.assertFalse(out_dir.exists())
+
+        # Unresolvable edited paths fail actionably, never as a raw traceback.
+        # (Python <=3.12: resolve() raises on the symlink loop -> "cannot
+        # resolve"; >=3.13: resolve() returns the loop path -> "not found".)
+        root4 = self.tmp_dir / "gate_loop"
+        self._make_valid_x8_project(root4)
+        loop = self.tmp_dir / "loop.wav"
+        os.symlink("loop.wav", loop)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root4), "-o", str(out_dir), "--edit"],
+            "symlink-loop",
+            _TtyInput("y\n"),
+            loop_target=loop,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("loop.wav", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(out_dir.exists())
+
     def test_session_create_edit_approved_changes(self) -> None:
         """Approved edits: renames, MIX inclusion, selection, cross-folder assembly."""
         # Rename + --plan-out preserves the final edited plan for audit.
@@ -973,6 +1084,23 @@ class TestStlipSeven(unittest.TestCase):
             self.assertEqual(len(archives), 1)
             rc, out, _ = _run_cli_session(["inspect", str(archives[0]), "--json"], stdin=io.StringIO(""))
             self.assertEqual(len(json.loads(out)["manifest"]["tracks"]), 3)
+
+        # Output choices: an approved edited output_path is honored (a3).
+        root5 = self.tmp_dir / "edit_output"
+        self._make_valid_x8_project(root5)
+        out5 = self.tmp_dir / "edit_output_out"
+        plan_out5 = self.tmp_dir / "output_plan.json"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root5), "-o", str(out5), "--edit", "--plan-out", str(plan_out5)],
+            "rename-output",
+            _TtyInput("y\n"),
+        )
+        self._assert_approval_rc(rc, err, out5)
+        approved5 = json.loads(plan_out5.read_text(encoding="utf-8"))
+        self.assertTrue(approved5["projects"][0]["output_path"].endswith("edited-name.mka"))
+        if is_mka_supported():
+            self.assertTrue((out5 / "edited-name.mka").is_file(), err)
+            self.assertFalse((out5 / "260924_0038.mka").exists())
 
     def test_session_create_edit_overrides(self) -> None:
         """Common-start override and originator reclassification rules."""
@@ -1077,6 +1205,32 @@ class TestStlipSeven(unittest.TestCase):
             _TtyInput("y\n"),
         )
         self._assert_approval_rc(rc, err, out5)
+
+        # The override cannot excuse sample-rate mismatches (a1).
+        root6 = self.tmp_dir / "ov_rate"
+        root6.mkdir()
+        _write_x8_wav(root6 / "P_1.WAV", channels=1, time_ref=0, sample_rate=44100)
+        _write_x8_wav(root6 / "P_2.WAV", channels=1, time_ref=0, sample_rate=48000)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root6), "-o", str(self.tmp_dir / "ov_rate_out"), "--edit"],
+            "common-start-override",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("conflicting sample rates", err)
+
+        # The override cannot excuse sample-format/bit-depth mismatches (a1).
+        root7 = self.tmp_dir / "ov_format"
+        root7.mkdir()
+        _write_x8_wav(root7 / "P_1.WAV", channels=1, time_ref=0, bit_depth=16)
+        _write_x8_wav(root7 / "P_2.WAV", channels=1, time_ref=0, bit_depth=24)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root7), "-o", str(self.tmp_dir / "ov_format_out"), "--edit"],
+            "common-start-override",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("conflicting sample format/bit depth", err)
 
     def test_session_create_plan_out_audit(self) -> None:
         """--plan-out writes only the approved plan, no-clobber, prefs untouched."""

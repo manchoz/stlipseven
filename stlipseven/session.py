@@ -700,9 +700,13 @@ def _plan_nonempty_str(data: dict[str, Any], key: str, where: str) -> str:
 
 def _plan_absolute_path(data: dict[str, Any], key: str, where: str) -> Path:
     raw = _plan_nonempty_str(data, key, where)
-    path = Path(raw).expanduser()
-    _plan_require(path.is_absolute(), f"{where}: '{key}' must be an absolute path (got {raw!r})")
-    return path.resolve()
+    try:
+        path = Path(raw).expanduser()
+        _plan_require(path.is_absolute(), f"{where}: '{key}' must be an absolute path (got {raw!r})")
+        return path.resolve()
+    except (OSError, RuntimeError) as exc:
+        # e.g. symlink loops in an edited path: actionable, never a traceback.
+        raise SessionPlanError(f"{where}: cannot resolve '{key}' {raw!r}: {exc}") from exc
 
 
 def _parse_plan_source(
