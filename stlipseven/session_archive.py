@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 StlipSeven Contributors
-"""Session archive creation, read-back verification, and inspection (issue #3, parent #1).
+"""Session archive creation, read-back verification, inspection, and restoration
+(issues #3/#4, parent #1).
 
 Completes the approved single-project path of `session create <folder>`: an
 approved plan (interactive acceptance or `--yes`) creates one lossless Matroska
@@ -57,6 +58,22 @@ preserved raw chunks of one track may total at most ``SESSION_METADATA_LIMIT_BYT
 The limit keeps `session.json` far below the 16 MiB stdlib EBML
 attachment-scan ceiling (`_MAX_MKA_ATTACHMENTS_BYTES`), so tool-free
 inspection always works.
+
+Restoration (issue #4)
+----------------------
+`restore_session_archive()` recovers a session archive as **one separate
+source-like WAV per logical track** (silent tracks and an archived MIX
+included; mono stays mono, stereo stays stereo — never flattened, duplicated,
+or re-paired). Each restored WAV is a canonical RIFF/WAVE container built from
+the extracted `fmt ` chunk, the preserved raw `bext`/`cue `/`LIST`/`acid`
+chunks, and the byte-exact audio payload — **not** a byte-identical copy of
+the original recorder file, and unknown chunks are not restored. Every track
+is verified sample-for-sample against the manifest SHA-256 / frame count
+before anything is published. The default destination is a new
+``<project>_restored/`` directory next to the archive (an explicit directory
+is honored); existing files are never overwritten, unsafe or colliding
+filenames fail cleanly, and any failure leaves no partial outputs. The archive
+and original sources are never modified.
 """
 
 from __future__ import annotations
@@ -70,6 +87,7 @@ import shutil
 import struct
 import tempfile
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -116,7 +134,7 @@ def _require_session_tool(name: str) -> str:
     found = _backup.find_audio_binary(name)
     if not found:
         raise SessionArchiveError(
-            f"MKVToolNix (`{name}`) is required to create session archives "
+            f"MKVToolNix (`{name}`) is required for session archives "
             "(`.mka` only; there is no fallback format).\n"
             "Install it via Homebrew with:\n"
             "  brew install mkvtoolnix"
@@ -405,6 +423,12 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
         _require(track["sample_rate"] > 0, f"{where}.sample_rate must be positive", source)
         _require(track["bit_depth"] > 0, f"{where}.bit_depth must be positive", source)
         _require(track["frame_count"] >= 0, f"{where}.frame_count must be non-negative", source)
+        _require(
+            track.get("sample_format") == "pcm",
+            f"{where}.sample_format must be 'pcm' (integer PCM; other sample formats "
+            "are not supported in session archive schema v1)",
+            source,
+        )
         digest = track.get("payload_sha256")
         _require(
             isinstance(digest, str)
@@ -933,3 +957,430 @@ def inspect_session_archive(path: str | Path) -> dict[str, Any] | None:
     report["validation"] = checks
     report["valid"] = not errors
     return report
+
+
+# ---------------------------------------------------------------------------
+# Restoration (issue #4, parent #1)
+# ---------------------------------------------------------------------------
+
+# Canonical write order for preserved raw metadata chunks in restored WAVs
+# (derived from _PRESERVED_CHUNK_IDS so the two never drift apart).
+_PRESERVED_CHUNK_ORDER: tuple[tuple[str, bytes], ...] = tuple(
+    (name, chunk_id) for chunk_id, name in _PRESERVED_CHUNK_IDS.items()
+)
+
+
+@dataclass
+class SessionRestoredTrack:
+    """One logical track restored from a session archive as a separate WAV."""
+
+    track_id: str
+    logical_name: str
+    source_filename: str
+    restored_path: Path
+    layout: str
+    channels: int
+    sample_rate: int
+    bit_depth: int
+    frame_count: int
+    payload_sha256: str
+    file_size_bytes: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "track_id": self.track_id,
+            "logical_name": self.logical_name,
+            "source_filename": self.source_filename,
+            "restored_path": str(self.restored_path),
+            "layout": self.layout,
+            "channels": int(self.channels),
+            "sample_rate": int(self.sample_rate),
+            "bit_depth": int(self.bit_depth),
+            "frame_count": int(self.frame_count),
+            "payload_sha256": self.payload_sha256,
+            "file_size_bytes": int(self.file_size_bytes),
+        }
+
+
+@dataclass
+class SessionRestoreResult:
+    """Result of restoring a session archive into separate per-track WAVs."""
+
+    archive_path: Path
+    output_dir: Path
+    project_id: str
+    tracks: list[SessionRestoredTrack]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "archive_path": str(self.archive_path),
+            "output_dir": str(self.output_dir),
+            "project_id": self.project_id,
+            "backup_format": "mka",
+            "track_count": len(self.tracks),
+            "tracks": [t.to_dict() for t in self.tracks],
+        }
+
+
+def _restored_track_filename(entry: dict[str, Any]) -> str:
+    """Sanitize one manifest source filename into a confined `.wav` leaf name."""
+    fallback = sanitize_path_component(str(entry["track_id"]), fallback="track") + ".wav"
+    name = sanitize_path_component(str(entry["source_filename"]), fallback=fallback)
+    if not name.lower().endswith(".wav"):
+        name = f"{name}.wav"
+    return name
+
+
+def _plan_session_restore_targets(
+    manifest: dict[str, Any], dest_dir: Path
+) -> list[tuple[dict[str, Any], Path]]:
+    """Map every manifest track to a sanitized, confined, collision-free target.
+
+    Unsafe source filenames are neutralized to a safe leaf inside `dest_dir`;
+    two tracks mapping to the same name (case-insensitively) fail cleanly.
+    """
+    targets: list[tuple[dict[str, Any], Path]] = []
+    seen: dict[str, str] = {}
+    for entry in manifest["tracks"]:
+        track_id = str(entry["track_id"])
+        name = _restored_track_filename(entry)
+        key = name.casefold()
+        if key in seen:
+            raise SessionArchiveError(
+                f"tracks '{seen[key]}' and '{track_id}' both restore to the filename "
+                f"'{name}'; rename the sources and re-create the session archive"
+            )
+        seen[key] = track_id
+        target = dest_dir / name
+        if target.parent != dest_dir or name in (".", ".."):
+            raise SessionArchiveError(f"track '{track_id}': unsafe restored filename {name!r}")
+        targets.append((entry, target))
+    return targets
+
+
+def _decode_manifest_metadata_chunks(entry: dict[str, Any]) -> dict[str, list[bytes]]:
+    """Decode + validate the preserved raw metadata chunks of one manifest track.
+
+    Returns raw chunk bytes (8-byte header + payload) keyed by normalized name,
+    in manifest order. Corrupt base64, wrong chunk ids, or size-field mismatches
+    fail with an actionable error instead of producing a broken WAV.
+    """
+    tid = str(entry["track_id"])
+    metadata = entry.get("metadata")
+    raw_meta = (metadata.get("raw") or {}) if isinstance(metadata, dict) else {}
+    if not isinstance(raw_meta, dict):
+        raise SessionArchiveError(f"track '{tid}': metadata.raw must be an object")
+    decoded: dict[str, list[bytes]] = {}
+    for name, expected_id in _PRESERVED_CHUNK_ORDER:
+        encoded_list = raw_meta.get(name) or []
+        if not isinstance(encoded_list, list):
+            raise SessionArchiveError(f"track '{tid}': metadata.raw.{name} must be an array")
+        for b64 in encoded_list:
+            try:
+                chunk = base64.b64decode(str(b64), validate=True)
+            except Exception as exc:
+                raise SessionArchiveError(
+                    f"track '{tid}': preserved '{name}' metadata is not valid base64: {exc}"
+                ) from exc
+            if len(chunk) < 8 or chunk[:4] != expected_id:
+                raise SessionArchiveError(
+                    f"track '{tid}': preserved '{name}' metadata has an unexpected chunk id"
+                )
+            (declared,) = struct.unpack_from("<I", chunk, 4)
+            if declared != len(chunk) - 8:
+                raise SessionArchiveError(
+                    f"track '{tid}': preserved '{name}' metadata chunk size field "
+                    "does not match its bytes"
+                )
+            decoded.setdefault(name, []).append(chunk)
+    return decoded
+
+
+def _read_raw_preserved_chunks(path: Path, filename: str) -> dict[str, list[bytes]]:
+    """Read the raw preserved chunk bytes (header + payload) from a WAV, in order."""
+    collected: dict[str, list[bytes]] = {}
+    with path.open("rb") as fp:
+        for chunk_id, chunk_start, payload_size in _walk_riff_chunks(path, filename):
+            normalized = _PRESERVED_CHUNK_IDS.get(chunk_id)
+            if normalized is None:
+                continue
+            fp.seek(chunk_start)
+            collected.setdefault(normalized, []).append(fp.read(8 + payload_size))
+    return collected
+
+
+def _restore_one_track(entry: dict[str, Any], extracted: Path, rebuilt: Path) -> None:
+    """Verify one extracted container track against the manifest, then rebuild its
+    restored WAV: extracted `fmt ` chunk + preserved raw metadata chunks + the
+    byte-exact audio payload (canonical RIFF/WAVE, not the original container)."""
+    tid = str(entry["track_id"])
+    try:
+        with extracted.open("rb") as fp:
+            hdr = _read_wav_headers(fp)
+    except (OSError, WavFormatError) as exc:
+        raise SessionArchiveError(f"track '{tid}': extracted audio is unreadable: {exc}") from exc
+    for header_key, manifest_key in (
+        ("num_channels", "channels"),
+        ("sample_rate", "sample_rate"),
+        ("bit_depth", "bit_depth"),
+        ("sample_format", "sample_format"),
+    ):
+        if hdr[header_key] != entry[manifest_key]:
+            raise SessionArchiveError(
+                f"track '{tid}': extracted {header_key} {hdr[header_key]!r} != manifest "
+                f"{entry[manifest_key]!r} (the archive does not match its session.json)"
+            )
+    block_align = int(hdr["block_align"] or 0)
+    data_size = int(hdr["data_size"])
+    frames = data_size // block_align if block_align > 0 else 0
+    if frames != int(entry["frame_count"]):
+        raise SessionArchiveError(
+            f"track '{tid}': extracted frame count {frames} != manifest "
+            f"{entry['frame_count']} (the archive does not match its session.json)"
+        )
+    if _hash_payload(extracted, int(hdr["data_offset"]), data_size) != entry["payload_sha256"]:
+        raise SessionArchiveError(
+            f"track '{tid}': audio payload SHA-256 mismatch; the archive is corrupt "
+            "or was modified after creation"
+        )
+    if data_size >= 0xFFFFFFFF:
+        raise SessionArchiveError(
+            f"track '{tid}': payload is too large for a RIFF/WAVE restore "
+            "(RF64 output is not supported)"
+        )
+
+    # Raw `fmt ` chunk from the extracted track. mkvextract writes a JUNK chunk
+    # before `fmt `, so chunks are always walked, never assumed at fixed offsets.
+    fmt_raw: bytes | None = None
+    for chunk_id, chunk_start, payload_size in _walk_riff_chunks(extracted, tid):
+        if chunk_id == b"fmt ":
+            with extracted.open("rb") as fp:
+                fp.seek(chunk_start)
+                fmt_raw = fp.read(8 + payload_size)
+            break
+    if fmt_raw is None:
+        raise SessionArchiveError(f"track '{tid}': extracted track has no 'fmt ' chunk")
+
+    metadata_by_name = _decode_manifest_metadata_chunks(entry)
+    metadata_chunks = [
+        chunk
+        for name, _expected_id in _PRESERVED_CHUNK_ORDER
+        for chunk in metadata_by_name.get(name, [])
+    ]
+
+    def _pad(chunk: bytes) -> bytes:
+        """RIFF chunks are word-aligned: pad odd-sized chunks with one NUL byte."""
+        return chunk + (b"\x00" if len(chunk) % 2 else b"")
+
+    head_parts = [_pad(fmt_raw), *[_pad(c) for c in metadata_chunks]]
+    data_offset = int(hdr["data_offset"])
+    riff_size = 4 + sum(len(p) for p in head_parts) + 8 + data_size + (data_size & 1)
+    with extracted.open("rb") as src_fp, rebuilt.open("wb") as out_fp:
+        out_fp.write(struct.pack("<4sI4s", b"RIFF", riff_size, b"WAVE"))
+        for part in head_parts:
+            out_fp.write(part)
+        out_fp.write(b"data" + struct.pack("<I", data_size))
+        src_fp.seek(data_offset)
+        remaining = data_size
+        while remaining > 0:
+            chunk = src_fp.read(min(_HASH_CHUNK_BYTES, remaining))
+            if not chunk:
+                raise SessionArchiveError(
+                    f"track '{tid}': extracted payload ended early while restoring"
+                )
+            out_fp.write(chunk)
+            remaining -= len(chunk)
+        if data_size & 1:
+            out_fp.write(b"\x00")
+
+    # Independent re-verification of the rebuilt file: format, frame count,
+    # sample-for-sample payload hash, and byte-identical preserved metadata.
+    try:
+        with rebuilt.open("rb") as fp:
+            out_hdr = _read_wav_headers(fp)
+    except (OSError, WavFormatError) as exc:
+        raise SessionArchiveError(f"track '{tid}': restored WAV failed re-read: {exc}") from exc
+    if (
+        int(out_hdr["num_channels"]) != int(entry["channels"])
+        or int(out_hdr["sample_rate"]) != int(entry["sample_rate"])
+        or int(out_hdr["bit_depth"]) != int(entry["bit_depth"])
+    ):
+        raise SessionArchiveError(f"track '{tid}': restored WAV format mismatch")
+    out_align = int(out_hdr["block_align"] or 0)
+    out_frames = int(out_hdr["data_size"]) // out_align if out_align > 0 else 0
+    if out_frames != int(entry["frame_count"]):
+        raise SessionArchiveError(f"track '{tid}': restored WAV frame count mismatch")
+    if (
+        _hash_payload(rebuilt, int(out_hdr["data_offset"]), int(out_hdr["data_size"]))
+        != entry["payload_sha256"]
+    ):
+        raise SessionArchiveError(f"track '{tid}': restored payload SHA-256 mismatch")
+    found_raw = _read_raw_preserved_chunks(rebuilt, tid)
+    for name, _expected_id in _PRESERVED_CHUNK_ORDER:
+        if found_raw.get(name, []) != metadata_by_name.get(name, []):
+            raise SessionArchiveError(
+                f"track '{tid}': preserved '{name}' metadata did not round-trip byte-identically"
+            )
+
+
+def restore_session_archive(
+    archive_path: str | Path,
+    output_dir: str | Path | None = None,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+) -> SessionRestoreResult:
+    """Restore a session archive as one separate source-like WAV per logical track.
+
+    Content-dispatched by the `session.json` attachment (never suffix alone).
+    Every manifest track is restored — including silent tracks and an archived
+    MIX — with its real mono/stereo channel count; audio is never flattened,
+    duplicated, or re-paired. Each restored WAV carries the extracted `fmt `
+    chunk, the preserved raw `bext`/`cue `/`LIST`/`acid` chunks, and the
+    byte-exact audio payload, verified sample-for-sample against the manifest
+    SHA-256 and frame count before anything is published. The result is a
+    canonical RIFF/WAVE container, not a byte-identical copy of the original
+    recorder file; unknown chunks are not restored.
+
+    The default destination is a new `<project>_restored/` directory next to
+    the archive; an explicit directory is honored. Existing files are never
+    overwritten, unsafe/colliding filenames fail cleanly, and any failure
+    leaves no partial outputs. The archive and original sources are never
+    modified.
+    """
+    p = Path(archive_path).expanduser()
+    if not p.is_file():
+        raise SessionArchiveError(f"Session archive not found: {p}")
+    manifest = load_session_manifest(p)
+    p = p.resolve()
+
+    # Destination: a new <project>_restored/ dir by default; explicit dir honored.
+    if output_dir is None:
+        leaf = sanitize_path_component(str(manifest["project_id"]), fallback=p.stem)
+        dest_dir = (p.parent / f"{leaf}_restored").resolve()
+        if dest_dir.exists():
+            raise SessionArchiveError(
+                f"default restore directory already exists: {dest_dir} "
+                "(session restores never overwrite; pass -o <dir> to choose a fresh destination)"
+            )
+    else:
+        raw_out = Path(output_dir).expanduser()
+        if raw_out.suffix.lower() == ".wav":
+            raise SessionArchiveError(
+                "session restore writes one WAV per logical track into a directory; "
+                f"pass a directory path, not a .wav file: {output_dir}"
+            )
+        dest_dir = raw_out.resolve()
+        if dest_dir.exists() and not dest_dir.is_dir():
+            raise SessionArchiveError(f"restore destination is not a directory: {dest_dir}")
+
+    entries = manifest["tracks"]
+    targets = _plan_session_restore_targets(manifest, dest_dir)
+    existing = [str(target) for _entry, target in targets if target.exists()]
+    if existing:
+        raise SessionArchiveError("refusing to overwrite existing file(s): " + ", ".join(existing))
+
+    mkvmerge = _require_session_tool("mkvmerge")
+    mkvextract = _require_session_tool("mkvextract")
+
+    # Container cross-check (UID-based mapping) before touching any output.
+    if on_stage:
+        on_stage(f"Validating session archive '{p.name}'...")
+    errors, _checks = verify_session_archive(p, manifest, verify_payloads=False)
+    if errors:
+        raise SessionArchiveError(
+            "session archive failed validation; nothing restored: "
+            + "; ".join(errors)
+            + f" (run 'stlipseven inspect \"{p}\"' for the full report)"
+        )
+
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}_restore_", dir=str(dest_dir.parent)))
+    moved: list[Path] = []
+    created_dest = False
+    try:
+        # Map manifest tracks to container tracks by TrackUID (never position/name).
+        by_uid: dict[int, dict[str, Any]] = {}
+        for track in _identify_audio_tracks(p, mkvmerge):
+            props = track.get("properties") or {}
+            uid = props.get("uid")
+            if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+                by_uid[uid] = track
+
+        # Extract every track in one mkvextract session (integer PCM only in v1).
+        if on_stage:
+            on_stage(f"Extracting {len(entries)} track(s) from '{p.name}'...")
+        plan: list[tuple[dict[str, Any], Path, Path, Path]] = []  # entry, extracted, rebuilt, target
+        cmd = [mkvextract, str(p), "tracks"]
+        for index, (entry, target) in enumerate(targets):
+            container = by_uid.get(entry["container_track_uid"])
+            if container is None:
+                raise SessionArchiveError(
+                    f"track '{entry['track_id']}': container TrackUID "
+                    f"{entry['container_track_uid']} not found in '{p.name}'"
+                )
+            extracted = staging / f"extracted_{index}.wav"
+            rebuilt = staging / f"restored_{index}.wav"
+            plan.append((entry, extracted, rebuilt, target))
+            cmd.append(f"{int(container['id'])}:{extracted}")
+        _backup._run_mkv_tool(cmd, "mkvextract (session restore)")
+
+        for index, (entry, extracted, rebuilt, _target) in enumerate(plan):
+            if on_stage:
+                on_stage(f"Restoring '{entry['logical_name']}' [{index + 1}/{len(plan)}]...")
+            if not extracted.is_file():
+                raise SessionArchiveError(f"track '{entry['track_id']}': mkvextract produced no output")
+            _restore_one_track(entry, extracted, rebuilt)
+
+        # Publish: no-clobber, all-or-nothing (rolled back on any failure).
+        if on_stage:
+            on_stage(f"Publishing {len(plan)} restored track(s) to '{dest_dir}'...")
+        if output_dir is None and dest_dir.exists():
+            raise SessionArchiveError(f"default restore directory appeared during restore: {dest_dir}")
+        for _entry, _extracted, _rebuilt, target in plan:
+            if target.exists():
+                raise SessionArchiveError(f"refusing to overwrite existing file: {target}")
+        created_dest = not dest_dir.exists()
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for _entry, _extracted, rebuilt, target in plan:
+            try:
+                os.link(rebuilt, target)
+            except OSError as exc:
+                if exc.errno == errno.EEXIST or target.exists():
+                    raise SessionArchiveError(f"refusing to overwrite existing file: {target}") from exc
+                rebuilt.replace(target)  # filesystems without hard-link support
+            moved.append(target)
+
+        restored = [
+            SessionRestoredTrack(
+                track_id=str(entry["track_id"]),
+                logical_name=str(entry["logical_name"]),
+                source_filename=str(entry["source_filename"]),
+                restored_path=target,
+                layout=str(entry["layout"]),
+                channels=int(entry["channels"]),
+                sample_rate=int(entry["sample_rate"]),
+                bit_depth=int(entry["bit_depth"]),
+                frame_count=int(entry["frame_count"]),
+                payload_sha256=str(entry["payload_sha256"]),
+                file_size_bytes=target.stat().st_size,
+            )
+            for entry, _extracted, _rebuilt, target in plan
+        ]
+        return SessionRestoreResult(
+            archive_path=p,
+            output_dir=dest_dir,
+            project_id=str(manifest["project_id"]),
+            tracks=restored,
+        )
+    except Exception:
+        # No partial final outputs: roll back anything already published.
+        for path in moved:
+            path.unlink(missing_ok=True)
+        if created_dest:
+            try:
+                dest_dir.rmdir()
+            except OSError:
+                pass
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)

@@ -17,7 +17,7 @@ Do NOT preload `ARCHITECTURE.md`, `CONTRIBUTING.md`, `docs/*`, or `.agents/skill
 | `ARCHITECTURE.md` | Adding modules, changing cross-module boundaries, or inspecting internal UI layout/widget specs. |
 | `.agents/skills/logicx-binary-editing/SKILL.md` | Editing `stlipseven/logic.py` or binary `ProjectData` chunks. |
 | `.agents/skills/tp7-mtp-protocol/SKILL.md` | Editing `stlipseven/mtp.py`, `stlipseven/midi.py`, or CoreMIDI/libmtp sessions. |
-| `.agents/skills/mka-backup-format/SKILL.md` (and `docs/mka-format-spec.md`) | Editing `.mka` muxing/EBML scanning in `stlipseven/backup.py`. |
+| `.agents/skills/mka-backup-format/SKILL.md` (and `docs/mka-format-spec.md`) | Editing `.mka` muxing/EBML scanning/restore in `stlipseven/backup.py` or `stlipseven/session_archive.py`. |
 | `.agents/skills/macos-native-packaging/SKILL.md` | Editing `packaging/*`, `stlipseven/launcher.py`, `stlipseven/runtime.py`, `Casks/stlipseven.rb`, or `.github/workflows/release.yml`. |
 
 - **Section-level reads:** When a doc exceeds 150 lines, run `rg -n "^## "` first and read only the matching section.
@@ -69,7 +69,7 @@ When executing `/learn` or updating docs at task completion, obey strict token-b
 - `stlipseven/midi.py` — macOS CoreMIDI SysEx handshake (`_run_te_midi_handshake`, `query_tp7_midi_greet`, TE 7-bit packing) used to query TP-7 metadata & switch Audio/MIDI → MTP mode.
 - `stlipseven/mtp.py` — TP-7 USB detection & single-session uncached `libmtp.dylib` integration (`detect_te_usb_devices`, `switch_tp7_to_mtp_via_midi`, `list_tp7_wav_files`, `inspect_tp7_wav_remote`, `download_tp7_wav`, `backup_tp7_recordings`, `select_tp7_files`, with `mtp-files`/`mtp-getfile` CLI fallback).
 - `stlipseven/session.py` — X8 recorder-project discovery, topology/format/alignment validation, and reviewable JSON session plan (issue #2); writes nothing.
-- `stlipseven/session_archive.py` — Approved-plan `.mka` session archive creation (two-pass mkvmerge, versioned `session.json` attachment, TrackUID-mapped read-back verification, raw bext/cue/LIST/acid base64 + parsed fields, 256 KiB/track metadata limit) and read-only session `inspect` dispatch (issue #3).
+- `stlipseven/session_archive.py` — Approved-plan `.mka` session archive creation (two-pass mkvmerge, versioned `session.json` attachment, TrackUID-mapped read-back verification, raw bext/cue/LIST/acid base64 + parsed fields, 256 KiB/track metadata limit), read-only session `inspect` dispatch (issue #3), and session restore as separate per-track WAVs (issue #4).
 - `stlipseven/cli.py` — `argparse` CLI (`extract`, `inspect`, `backup`, `restore`, `repack`, `tp7`, `session`, `demo-wav`, `config`, `install-app`, `completions`, `help`, `examples`, `ui`, `legacy daw`, deprecated `convert`; bare path defaults to `inspect`).
 - `stlipseven/completions.py` — Zero-dependency `bash`, `zsh`, and `fish` completion generators introspecting `build_parser()`.
 - `stlipseven/macos_app.py` — Local dev macOS `StlipSeven.app` bundle builder & installer (Mach-O `dlopen` + `Py_BytesMain` launcher, shared `build_info_plist_dict()` with `.tp7` UTI, `install_cli_symlink()`, `.icns`, ad-hoc `codesign`).

@@ -20,7 +20,7 @@ Ableton Live (`.als`) and Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`) projec
 
 - **12-Channel (48 kHz) & 6-Channel (96 kHz) Analysis**: Maps interleaved channels into 6 or 3 stereo pairs, filters digital silence and analog noise floor via a configurable silence gate (default `-70.0 dBFS`), detects BPM from a selectable anchor track, and estimates musical key/scale (`-k` / `--key` to override).
 - **Stem Extraction for `roughcut` (`stlipseven extract`)**: Extracts active 2-channel `.wav` stems plus a `stems.json` sidecar (BPM, key/confidence, cue markers, track names, and source archive metadata) directly from `.wav`, `.mka`, `.tp7/`, or `.wv` sources.
-- **Lossless Archiving, Repacking & Bit-Exact Restoration**: Archives local WAVs or TP-7 USB recordings (`stlipseven backup`, `stlipseven tp7 backup`), restores bit-identical interleaved multitrack `.wav` files (`stlipseven restore`), and translates losslessly between `.mka`, `.tp7/`, `.wv`, and `.wav` (`stlipseven repack`, with a zero-reencode fast path for `.tp7/` ↔ `.mka`).
+- **Lossless Archiving, Repacking & Bit-Exact Restoration**: Archives local WAVs or TP-7 USB recordings (`stlipseven backup`, `stlipseven tp7 backup`), restores bit-identical interleaved multitrack `.wav` files (`stlipseven restore`; session archives restore as separate per-track WAVs), and translates losslessly between `.mka`, `.tp7/`, `.wv`, and `.wav` (`stlipseven repack`, with a zero-reencode fast path for `.tp7/` ↔ `.mka`).
 - **Direct TP-7 USB / MTP Access**: Lists recordings, inspects remote WAV headers and peak levels without downloading (`tp7 inspect --peak`), pulls files, or backs up incrementally in a single MTP session—automatically switching a TP-7 from USB Audio/MIDI mode to MTP on macOS.
 - **Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` archive manager in **Field White** and **Field Black** themes with Console and Compact Strip layouts, a unified **2-mode workspace (`LIBRARY` | `TP-7 USB`)**, explicit `SCAN` / `STOP` / `RESCAN` folder browsing, color-coded format pills (`MKA`, `TP7`, `WV`, `WAV`), `FMT | RECORDING | DATE | SIZE` default + `EXT` columns, multi-select batch `REPACK` / `EXTRACT STEMS`, persistent `PACK: MKA/TP7/WV` TP-7 backup format selector, 6-channel stereo LED meters with `CH L-R` headers and metronome BPM-anchor toggles, `SILENCE GATE` slider, and a **`DAW Exporter`** modal.
 - **Persistent Preferences & Home Defaults**: Library, stems, backup, and DAW output folders default to your home directory (`~`) and persist across CLI and UI sessions (`stlipseven config show | path | reset`, `--no-config` to bypass).
@@ -136,6 +136,7 @@ stlipseven backup recording.wav --format wv -o ./Backups
 stlipseven repack ./Backups --from flac --to mka --delete-source
 
 # Restore any .mka, .tp7/, or .wv archive bit-identically back to multitrack .wav
+# (session archives instead restore as one separate WAV per logical track)
 stlipseven restore ./Backups/recording.mka -o restored.wav
 
 # Generate a synthetic 12-channel 24-bit/48kHz demo WAV for testing
@@ -189,8 +190,12 @@ stlipseven session create ./Recordings --yes
 
 # Inspect a session archive (read-only; dispatched by its session.json manifest)
 stlipseven inspect ./Backups/260924_0038.mka
+
+# Restore a session archive as one separate WAV per logical track
+# (default: a new ./Backups/260924_0038_restored/ directory; -o honors an explicit directory)
+stlipseven restore ./Backups/260924_0038.mka
 ```
-Approval creates one lossless `.mka` session archive per project (requires MKVToolNix): each source WAV becomes one Matroska track with its real mono/stereo channel count, and a versioned `session.json` attachment preserves logical track identity, per-track payload hashes, BWF timing, and raw `bext`/cue/LIST/ACID metadata. Non-TTY runs without `--yes`, rejection, and validation failures write nothing; existing archives are never overwritten.
+Approval creates one lossless `.mka` session archive per project (requires MKVToolNix): each source WAV becomes one Matroska track with its real mono/stereo channel count, and a versioned `session.json` attachment preserves logical track identity, per-track payload hashes, BWF timing, and raw `bext`/cue/LIST/ACID metadata. Non-TTY runs without `--yes`, rejection, and validation failures write nothing; existing archives are never overwritten. `restore` recognizes a session archive by its `session.json` manifest and rebuilds each logical track as a separate source-like WAV (silent tracks and MIX included, mono/stereo preserved, metadata recreated, payloads verified sample-for-sample against the manifest); existing files are never overwritten and failures leave no partial outputs.
 
 ---
 

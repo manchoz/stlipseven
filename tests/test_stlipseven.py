@@ -223,6 +223,34 @@ def _wav_payload_bytes(path: Path) -> bytes:
     return b""
 
 
+def _wav_fmt_fields(path: Path) -> tuple[int, int, int]:
+    """Test-side independent RIFF walk: return (channels, sample_rate, bit_depth)."""
+    raw = path.read_bytes()
+    pos = 12
+    while pos + 8 <= len(raw):
+        cid, csize = struct.unpack_from("<4sI", raw, pos)
+        if cid == b"fmt ":
+            _fmt, channels, rate, _byte_rate, _align, bits = struct.unpack_from(
+                "<HHIIHH", raw, pos + 8
+            )
+            return channels, rate, bits
+        pos += 8 + csize + (csize & 1)
+    raise AssertionError(f"no 'fmt ' chunk in {path}")
+
+
+def _wav_raw_metadata_chunks(path: Path) -> dict[bytes, list[bytes]]:
+    """Test-side independent RIFF walk: raw preserved chunks (header + payload)."""
+    raw = path.read_bytes()
+    found: dict[bytes, list[bytes]] = {}
+    pos = 12
+    while pos + 8 <= len(raw):
+        cid, csize = struct.unpack_from("<4sI", raw, pos)
+        if cid in (b"bext", b"cue ", b"LIST", b"acid"):
+            found.setdefault(cid, []).append(raw[pos : pos + 8 + csize])
+        pos += 8 + csize + (csize & 1)
+    return found
+
+
 class _TtyInput(io.StringIO):
     """A stdin stand-in that reports itself as an interactive TTY."""
 
@@ -847,6 +875,408 @@ class TestStlipSeven(unittest.TestCase):
         legacy_report = json.loads(out)
         self.assertIn("active_pair_count", legacy_report)
         self.assertNotIn("project_id", legacy_report)
+
+    # ------------------------------------------------------------------
+    # Session archive restoration (issue #4, parent #1)
+    # ------------------------------------------------------------------
+
+    def _make_restorable_x8_project(self, folder: Path, prefix: str = "260924_0038") -> dict:
+        """Mono (rich metadata) + silent mono + stereo project for restore tests."""
+        umid = bytes(range(64))
+        coding = "A=PCM,F=44100,W=24,M=mono\r\n"
+        _write_x8_wav(
+            folder / f"{prefix}_1.WAV",
+            channels=1,
+            umid=umid,
+            coding_history=coding,
+            cue_markers=[(1, 100, "Hit"), (2, 500, "")],
+            bpm=123.5,
+        )
+        _write_x8_wav(folder / f"{prefix}_2.WAV", channels=1, silent=True)
+        _write_x8_wav(folder / f"{prefix}_3-4.WAV", channels=2)
+        return {"umid": umid, "coding": coding}
+
+    def _create_session_archive(self, root: Path, out_dir: Path, prefix: str = "260924_0038") -> Path:
+        """Create a validated session archive through the public CLI."""
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        archive = out_dir / f"{prefix}.mka"
+        self.assertTrue(archive.is_file(), err)
+        return archive
+
+    def _remux_session_archive(self, src_archive: Path, out_archive: Path, mutate) -> Path:
+        """Rebuild a session archive carrying a mutated session.json (test fixture).
+
+        Mirrors the creation pipeline: extract tracks by TrackUID, re-mux,
+        re-bind the fresh TrackUIDs into the manifest, apply `mutate`, then
+        remux with the manifest attached (remuxing preserves TrackUIDs).
+        `mutate` must not add or remove tracks.
+        """
+        rc, out, err = _run_cli_session(
+            ["inspect", str(src_archive), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        manifest = json.loads(out)["manifest"]
+
+        info = json.loads(
+            subprocess.run(
+                ["mkvmerge", "-J", str(src_archive)], capture_output=True, text=True, check=True
+            ).stdout
+        )
+        by_uid = {t["properties"]["uid"]: t for t in info["tracks"] if t.get("type") == "audio"}
+        work = Path(tempfile.mkdtemp(prefix="remux_", dir=self.tmp_dir))
+        wavs = []
+        specs = []
+        for index, track in enumerate(manifest["tracks"]):
+            wav = work / f"track_{index}.wav"
+            wavs.append(wav)
+            specs.append(f"{by_uid[track['container_track_uid']]['id']}:{wav}")
+        subprocess.run(
+            ["mkvextract", str(src_archive), "tracks", *specs], capture_output=True, check=True
+        )
+
+        pass1 = work / "pass1.mka"
+        cmd = ["mkvmerge", "-o", str(pass1)]
+        for track, wav in zip(manifest["tracks"], wavs):
+            cmd += ["--track-name", f"0:{track['track_id']}", str(wav)]
+        subprocess.run(cmd, capture_output=True, check=True)
+
+        info1 = json.loads(
+            subprocess.run(
+                ["mkvmerge", "-J", str(pass1)], capture_output=True, text=True, check=True
+            ).stdout
+        )
+        by_name = {
+            t["properties"].get("track_name"): t
+            for t in info1["tracks"]
+            if t.get("type") == "audio"
+        }
+        for track in manifest["tracks"]:
+            props = by_name[track["track_id"]]["properties"]
+            track["container_track_uid"] = props["uid"]
+            track["container_track_number"] = props.get("number", 0)
+
+        mutate(manifest)
+        manifest_path = work / "session.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        subprocess.run(
+            [
+                "mkvmerge", "-o", str(out_archive), str(pass1),
+                "--attachment-name", "session.json",
+                "--attachment-mime-type", "application/json",
+                "--attach-file", str(manifest_path),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return out_archive
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_restore_roundtrip_tracks_and_metadata(self) -> None:
+        """Restore dispatches by session.json; per-track WAVs match sample-for-sample."""
+        root = self.tmp_dir / "restore_src"
+        meta = self._make_restorable_x8_project(root)
+        out_dir = self.tmp_dir / "restore_out"
+        archive = self._create_session_archive(root, out_dir)
+
+        sources_before = {p.name: p.read_bytes() for p in root.rglob("*.WAV")}
+        archive_before = archive.read_bytes()
+        archive_mtime = archive.stat().st_mtime_ns
+
+        # Default destination: a new <project>_restored/ next to the archive.
+        rc, out, err = _run_cli_session(["restore", str(archive), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["project_id"], "260924_0038")
+        self.assertEqual(result["backup_format"], "mka")
+        self.assertEqual(result["track_count"], 3)
+        dest = out_dir / "260924_0038_restored"
+        self.assertEqual(result["output_dir"], str(dest.resolve()))
+        self.assertTrue(dest.is_dir())
+
+        by_id = {t["track_id"]: t for t in result["tracks"]}
+        self.assertEqual(set(by_id), {"track-1", "track-2", "track-3-4"})
+        expected = {
+            "track-1": (root / "260924_0038_1.WAV", 1, "mono"),
+            "track-2": (root / "260924_0038_2.WAV", 1, "mono"),  # silent track restored too
+            "track-3-4": (root / "260924_0038_3-4.WAV", 2, "stereo"),
+        }
+        for tid, (src, channels, layout) in expected.items():
+            t = by_id[tid]
+            self.assertEqual(t["layout"], layout)
+            self.assertEqual(t["channels"], channels)
+            self.assertEqual(t["sample_rate"], 44100)
+            self.assertEqual(t["bit_depth"], 24)
+            self.assertEqual(t["frame_count"], 1000)
+            restored = Path(t["restored_path"])
+            self.assertEqual(restored.parent, dest.resolve())
+            self.assertEqual(restored.name, src.name)
+            # Sample-for-sample payload vs an independent test-side RIFF walk.
+            self.assertEqual(_wav_payload_bytes(restored), _wav_payload_bytes(src))
+            self.assertEqual(
+                t["payload_sha256"], hashlib.sha256(_wav_payload_bytes(src)).hexdigest()
+            )
+            # Format fields via an independent fmt-chunk parse (no flattening).
+            self.assertEqual(_wav_fmt_fields(restored), (channels, 44100, 24))
+        # The silent track is exact digital zero, frame count preserved.
+        self.assertEqual(_wav_payload_bytes(dest / "260924_0038_2.WAV"), b"\x00" * (1000 * 3))
+
+        # Preserved metadata recreated byte-identically (independent chunk walk):
+        # bext (UMID + coding history), cue/LIST markers, and ACID tempo.
+        src_chunks = _wav_raw_metadata_chunks(root / "260924_0038_1.WAV")
+        restored_chunks = _wav_raw_metadata_chunks(dest / "260924_0038_1.WAV")
+        for cid in (b"bext", b"cue ", b"LIST", b"acid"):
+            self.assertEqual(restored_chunks.get(cid), src_chunks.get(cid), cid)
+        bext_payload = restored_chunks[b"bext"][0][8:]
+        self.assertEqual(bext_payload[348:412], meta["umid"])
+        self.assertIn(meta["coding"].strip().encode(), bext_payload[602:])
+
+        # The archive and the original sources are never modified.
+        self.assertEqual(archive.read_bytes(), archive_before)
+        self.assertEqual(archive.stat().st_mtime_ns, archive_mtime)
+        self.assertEqual({p.name: p.read_bytes() for p in root.rglob("*.WAV")}, sources_before)
+
+        # Human (non-JSON) output lists every restored track.
+        rc, out, err = _run_cli_session(
+            ["restore", str(archive), "-o", str(self.tmp_dir / "human_out")], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Restored session '260924_0038' (3 track(s))", out)
+        self.assertIn("260924_0038_1.WAV", out)
+        self.assertIn("260924_0038_3-4.WAV", out)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_restore_destinations_and_no_clobber(self) -> None:
+        """Explicit -o honored; existing files/dirs never overwritten; no partial outputs."""
+        root = self.tmp_dir / "dest_src"
+        self._make_restorable_x8_project(root)
+        archive = self._create_session_archive(root, self.tmp_dir / "dest_out")
+
+        # Explicit output directory is honored (created fresh, nested).
+        explicit = self.tmp_dir / "nested" / "explicit_out"
+        rc, out, err = _run_cli_session(
+            ["restore", str(archive), "-o", str(explicit), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["output_dir"], str(explicit.resolve()))
+        self.assertEqual(
+            sorted(p.name for p in explicit.iterdir()),
+            ["260924_0038_1.WAV", "260924_0038_2.WAV", "260924_0038_3-4.WAV"],
+        )
+
+        # Re-restoring into the same explicit directory fails cleanly, no overwrites.
+        before = {p.name: p.read_bytes() for p in explicit.iterdir()}
+        rc, _out, err = _run_cli_session(
+            ["restore", str(archive), "-o", str(explicit)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing to overwrite", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual({p.name: p.read_bytes() for p in explicit.iterdir()}, before)
+
+        # Default destination is a NEW directory: a second default restore fails.
+        rc, _out, err = _run_cli_session(["restore", str(archive)], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        rc, _out, err = _run_cli_session(["restore", str(archive)], stdin=io.StringIO(""))
+        self.assertEqual(rc, 1)
+        self.assertIn("already exists", err)
+        self.assertNotIn("Traceback", err)
+
+        # A .wav -o target is rejected actionably for session archives.
+        rc, _out, err = _run_cli_session(
+            ["restore", str(archive), "-o", str(self.tmp_dir / "single.wav")], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("directory", err)
+        self.assertNotIn("Traceback", err)
+
+        # A pre-existing colliding file blocks the whole restore: no partial outputs.
+        collide_dir = self.tmp_dir / "collide_out"
+        collide_dir.mkdir()
+        (collide_dir / "260924_0038_2.WAV").write_bytes(b"precious")
+        rc, _out, err = _run_cli_session(
+            ["restore", str(archive), "-o", str(collide_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("refusing to overwrite", err)
+        self.assertEqual((collide_dir / "260924_0038_2.WAV").read_bytes(), b"precious")
+        self.assertEqual(sorted(p.name for p in collide_dir.iterdir()), ["260924_0038_2.WAV"])
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_restore_filename_safety_collisions_and_mix(self) -> None:
+        """Unsafe names are sanitized/confined; collisions fail cleanly; MIX restored."""
+        root = self.tmp_dir / "safe_src"
+        self._make_restorable_x8_project(root)
+        archive = self._create_session_archive(root, self.tmp_dir / "safe_out")
+
+        # Unsafe source filenames are sanitized and confined to the destination;
+        # an archived MIX is restored like any other logical track.
+        def unsafe(manifest) -> None:
+            manifest["tracks"][0]["source_filename"] = "../../evil.wav"
+            manifest["tracks"][1]["source_filename"] = "/abs/path/nested.wav"
+            manifest["tracks"][2]["logical_name"] = "MIX"
+
+        mutated = self._remux_session_archive(archive, self.tmp_dir / "unsafe.mka", unsafe)
+        dest = self.tmp_dir / "unsafe_dest"
+        rc, out, err = _run_cli_session(
+            ["restore", str(mutated), "-o", str(dest), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(
+            sorted(p.name for p in dest.iterdir()),
+            ["260924_0038_3-4.WAV", "evil.wav", "nested.wav"],
+        )
+        # Nothing escaped the destination directory.
+        self.assertFalse((self.tmp_dir / "evil.wav").exists())
+        self.assertFalse((self.tmp_dir / "abs").exists())
+        mix = [t for t in result["tracks"] if t["logical_name"] == "MIX"]
+        self.assertEqual(len(mix), 1)
+        self.assertEqual(Path(mix[0]["restored_path"]).name, "260924_0038_3-4.WAV")
+        # Payloads still match the original sources sample-for-sample.
+        self.assertEqual(
+            _wav_payload_bytes(dest / "evil.wav"), _wav_payload_bytes(root / "260924_0038_1.WAV")
+        )
+        self.assertEqual(
+            _wav_payload_bytes(dest / "nested.wav"), _wav_payload_bytes(root / "260924_0038_2.WAV")
+        )
+
+        # Filename collisions (case-insensitive) fail cleanly with no outputs.
+        def collide(manifest) -> None:
+            manifest["tracks"][0]["source_filename"] = "same.wav"
+            manifest["tracks"][1]["source_filename"] = "SAME.WAV"
+
+        mutated2 = self._remux_session_archive(archive, self.tmp_dir / "collide.mka", collide)
+        dest2 = self.tmp_dir / "collide_dest"
+        rc, _out, err = _run_cli_session(
+            ["restore", str(mutated2), "-o", str(dest2)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("both restore to the filename", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(dest2.exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_restore_corrupt_archive_fails_cleanly(self) -> None:
+        """Corrupt manifests/payloads/UIDs fail actionably; legacy restore unchanged."""
+        root = self.tmp_dir / "corrupt_src"
+        self._make_restorable_x8_project(root)
+        archive = self._create_session_archive(root, self.tmp_dir / "corrupt_out")
+
+        # Payload hash mismatch: the archive no longer matches its manifest.
+        def bad_hash(manifest) -> None:
+            manifest["tracks"][0]["payload_sha256"] = "0" * 64
+
+        mutated = self._remux_session_archive(archive, self.tmp_dir / "badhash.mka", bad_hash)
+        dest = self.tmp_dir / "badhash_dest"
+        rc, _out, err = _run_cli_session(
+            ["restore", str(mutated), "-o", str(dest)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("SHA-256 mismatch", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(dest.exists())
+
+        # Broken TrackUID mapping fails validation before any output.
+        def bad_uid(manifest) -> None:
+            manifest["tracks"][0]["container_track_uid"] = 999999
+
+        mutated2 = self._remux_session_archive(archive, self.tmp_dir / "baduid.mka", bad_uid)
+        dest2 = self.tmp_dir / "baduid_dest"
+        rc, _out, err = _run_cli_session(
+            ["restore", str(mutated2), "-o", str(dest2)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("failed validation", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(dest2.exists())
+
+        # Per-track sample_format missing or non-PCM fails schema validation
+        # actionably (no KeyError traceback, no raw mkvextract tool error).
+        def no_format(manifest) -> None:
+            del manifest["tracks"][0]["sample_format"]
+
+        def float_format(manifest) -> None:
+            manifest["tracks"][0]["sample_format"] = "float"
+
+        for name, mutate in (("noformat", no_format), ("floatfmt", float_format)):
+            mutated3 = self._remux_session_archive(archive, self.tmp_dir / f"{name}.mka", mutate)
+            rc, _out, err = _run_cli_session(["restore", str(mutated3)], stdin=io.StringIO(""))
+            self.assertEqual(rc, 1, name)
+            self.assertIn("sample_format", err, name)
+            self.assertNotIn("Traceback", err, name)
+
+        # Invalid-JSON and schema-invalid session.json attachments fail actionably.
+        for name, payload, needle in (
+            ("broken", "{not json", "not valid JSON"),
+            (
+                "badschema",
+                json.dumps({"schema": "stlipseven.session-archive", "schema_version": 99}),
+                "schema_version",
+            ),
+        ):
+            bad_json = self.tmp_dir / f"{name}.json"
+            bad_json.write_text(payload, encoding="utf-8")
+            bad_mka = self.tmp_dir / f"{name}.mka"
+            subprocess.run(
+                [
+                    "mkvmerge", "-o", str(bad_mka),
+                    "--attachment-name", "session.json",
+                    "--attachment-mime-type", "application/json",
+                    "--attach-file", str(bad_json),
+                    str(root / "260924_0038_3-4.WAV"),
+                ],
+                capture_output=True,
+                check=True,
+            )
+            rc, _out, err = _run_cli_session(["restore", str(bad_mka)], stdin=io.StringIO(""))
+            self.assertEqual(rc, 1, name)
+            self.assertIn(needle, err, name)
+            self.assertNotIn("Traceback", err, name)
+
+        # Non-archive paths keep the legacy error contract.
+        rc, _out, err = _run_cli_session(
+            ["restore", str(self.tmp_dir / "missing.mka")], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("Not a recognized", err)
+
+        # Legacy .mka backups still restore through the legacy single-WAV path.
+        demo = self.tmp_dir / "legacy_demo.wav"
+        generate_demo_tp7_wav(demo, duration_seconds=0.2, active_pairs=(1,))
+        legacy_dir = self.tmp_dir / "legacy_backup"
+        rc, _out, err = _run_cli_session(
+            ["backup", str(demo), "--format", "mka", "-o", str(legacy_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        legacy_mka = next(legacy_dir.rglob("*.mka"))
+        rc, out, err = _run_cli_session(["restore", str(legacy_mka), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        legacy_result = json.loads(out)
+        self.assertEqual(legacy_result["backup_format"], "mka")
+        self.assertIn("restored_wav_path", legacy_result)
+        self.assertNotIn("track_count", legacy_result)
+        self.assertTrue(Path(legacy_result["restored_wav_path"]).is_file())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_restore_missing_mkvtoolnix_fails_actionably(self) -> None:
+        """Missing MKVToolNix on the restore path is actionable and writes nothing."""
+        root = self.tmp_dir / "notools_restore"
+        self._make_restorable_x8_project(root)
+        archive = self._create_session_archive(root, self.tmp_dir / "notools_restore_out")
+        dest = self.tmp_dir / "notools_restore_dest"
+        with mock.patch("stlipseven.backup.find_audio_binary", return_value=None):
+            rc, _out, err = _run_cli_session(
+                ["restore", str(archive), "-o", str(dest)], stdin=io.StringIO("")
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("mkvtoolnix", err.lower())
+        self.assertIn("brew install mkvtoolnix", err)
+        self.assertIn("no fallback", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(dest.exists())
 
     def test_12ch_wav_analysis_and_6_stereo_pairs(self) -> None:
         """12-channel WAV is analyzed as 6 stereo pairs, distinguishing active audio, analog noise floor, and digital zero."""
