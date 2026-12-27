@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import gzip
 import hashlib
 import io
@@ -38,6 +39,7 @@ from stlipseven.backup import (
     extract_stems_from_tp7_backup,
     is_mka_supported,
     load_analysis_from_tp7_backup,
+    publish_no_clobber,
     resolve_backup_path,
     restore_backup,
 )
@@ -1000,6 +1002,29 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("differs from the invocation", err)
         self.assertNotIn("Traceback", err)
         self.assertFalse(out_dir.exists())
+
+    def test_session_create_plan_out_backup_error_handled(self) -> None:
+        """BackupError from the plan-out publish is handled cleanly, no traceback.
+
+        Regression test for the publish_no_clobber fallback wrap (PR #18 review):
+        the plan-out handler must catch BackupError, not just OSError."""
+        root = self.tmp_dir / "plan_out_bkp_err"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "plan_out_bkp_err_out"
+        plan_out = self.tmp_dir / "plan.json"
+        with mock.patch(
+            "stlipseven.cli.publish_no_clobber",
+            side_effect=BackupError("Failed to publish plan output"),
+        ):
+            rc, _, err = self._run_cli_session_edit(
+                ["session", "create", str(root), "-o", str(out_dir), "--edit", "--plan-out", str(plan_out)],
+                "noop",
+                _TtyInput("y\n"),
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot write plan output", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(plan_out.exists())
 
     def test_session_create_edit_approved_changes(self) -> None:
         """Approved edits: renames, MIX inclusion, selection, cross-folder assembly."""
@@ -5926,6 +5951,55 @@ File ID: 105
         self.assertEqual(len(list(stems_dir.glob("*.wav"))), 2)
         self.assertTrue(res_second.ableton_als_path and res_second.ableton_als_path.is_file())
         self.assertTrue(res_second.logic_bundle_path and res_second.logic_bundle_path.is_dir())
+
+    def test_publish_no_clobber_link_fallback_and_rename_failure(self) -> None:
+        """Existing target fires the caller's factory; hard-link fallback publishes;
+        fallback rename failure raises BackupError chaining the OSError, never raw."""
+        staged = self.tmp_dir / "staged.bin"
+        target = self.tmp_dir / "target.bin"
+
+        def factory(p: Path) -> BackupError:
+            return BackupError(f"refusing to overwrite: {p}")
+
+        def no_hard_link() -> mock._patch:
+            return mock.patch(
+                "stlipseven.backup.os.link",
+                side_effect=OSError(errno.EPERM, "Operation not permitted"),
+            )
+
+        # Existing target: the caller's error factory fires, target untouched.
+        staged.write_bytes(b"payload")
+        target.write_bytes(b"precious")
+        with self.assertRaisesRegex(BackupError, "refusing to overwrite"):
+            publish_no_clobber(staged, target, factory)
+        self.assertEqual(target.read_bytes(), b"precious")
+        target.unlink()
+
+        # No hard-link support (os.link fails, target absent): fallback rename publishes.
+        staged.write_bytes(b"payload")
+        with no_hard_link():
+            publish_no_clobber(staged, target, factory)
+        self.assertEqual(target.read_bytes(), b"payload")
+        target.unlink()
+
+        # Fallback rename itself fails (backup.py calls os.replace directly, so
+        # this seam holds on every supported Python): BackupError chaining the
+        # EXDEV OSError, staged left intact, target never created.
+        staged.write_bytes(b"payload")
+        with (
+            no_hard_link(),
+            mock.patch(
+                "stlipseven.backup.os.replace",
+                side_effect=OSError(errno.EXDEV, "Cross-device link"),
+            ),
+        ):
+            with self.assertRaises(BackupError) as ctx:
+                publish_no_clobber(staged, target, factory)
+        self.assertIn("Failed to publish", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+        self.assertEqual(ctx.exception.__cause__.errno, errno.EXDEV)
+        self.assertFalse(target.exists())
+        self.assertEqual(staged.read_bytes(), b"payload")
 
     def test_backup_tp7_flac_and_bit_exact_restore_pcm_and_float(self) -> None:
         """Backup 16/24/32-bit PCM & 32-bit IEEE float WAVs to .tp7/ and restore bit-identically."""

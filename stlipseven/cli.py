@@ -2429,7 +2429,7 @@ def _handle_session_create(args: argparse.Namespace) -> int:
         except _SessionPlanEditError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
-        except OSError as exc:
+        except (BackupError, OSError) as exc:
             print(f"Error: cannot write plan output {plan_out}: {exc}", file=sys.stderr)
             return 1
         print(f"Wrote approved session plan to {plan_out}", file=sys.stderr)

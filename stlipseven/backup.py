@@ -76,7 +76,9 @@ def publish_no_clobber(
     CLI; strict no-clobber on such filesystems is impossible with stdlib.
 
     *error* builds the exception raised when *target* already exists, so each
-    caller keeps its own message and exception type.
+    caller keeps its own message and exception type. If the fallback rename
+    itself fails, a BackupError chaining the OSError is raised, so the link
+    and rename calls never propagate a raw OSError.
     """
     try:
         os.link(staged, target)
@@ -84,7 +86,13 @@ def publish_no_clobber(
         if exc.errno == errno.EEXIST or target.exists():
             raise error(target) from exc
         # Filesystems without hard-link support; target confirmed absent above.
-        staged.replace(target)
+        # os.replace is called directly (not via Path.replace) so the call seam
+        # is stable on every supported Python: 3.10 pathlib routes replace
+        # through a bound _accessor reference that patching os.replace misses.
+        try:
+            os.replace(staged, target)
+        except OSError as replace_exc:
+            raise BackupError(f"Failed to publish '{target}': {replace_exc}") from replace_exc
 
 
 # ---------------------------------------------------------------------------
