@@ -5310,6 +5310,16 @@ File ID: 105
         self.assertEqual(rc_topic, 0)
         self.assertIn("usage: stlipseven tp7", buf_topic.getvalue())
 
+        # `help repack` states the v1 session-archive support boundary (issue #11).
+        buf_repack = io.StringIO()
+        with contextlib.redirect_stdout(buf_repack):
+            rc_repack = cli_main(["help", "repack"])
+        self.assertEqual(rc_repack, 0)
+        repack_out = buf_repack.getvalue()
+        self.assertIn("usage: stlipseven repack", repack_out)
+        self.assertIn("not repackable in v1", repack_out)
+        self.assertIn("stlipseven inspect", repack_out)
+
         err_buf = io.StringIO()
         with contextlib.redirect_stderr(err_buf):
             rc_bad = cli_main(["help", "nonexistent"])
@@ -5337,6 +5347,26 @@ File ID: 105
         tp7_out = buf_tp7.getvalue()
         self.assertIn("stlipseven tp7 inspect latest --peak", tp7_out)
         self.assertNotIn("Stem Extraction for roughcut (extract):", tp7_out)
+
+        # The session topic reflects the final command and flags (issue #11).
+        buf_session = io.StringIO()
+        with contextlib.redirect_stdout(buf_session):
+            rc_session = cli_main(["examples", "session"])
+        self.assertEqual(rc_session, 0)
+        session_out = buf_session.getvalue()
+        for recipe in (
+            "stlipseven session create ./recordings",
+            "stlipseven session create ./recordings -o ./backups",
+            "stlipseven session create ./recordings --yes",
+            "stlipseven session create ./recordings --edit",
+            "--plan-out ./backups/plan.json",
+            "--threshold-db -60 --tempo-track 2",
+            "stlipseven inspect backups/260924_0038.mka",
+            "stlipseven restore ./backups/260924_0038.mka",
+            "stlipseven extract ./backups/260924_0038.mka -o ./stems",
+        ):
+            self.assertIn(recipe, session_out)
+        self.assertNotIn("TP-7 USB / MTP Workflow (tp7):", session_out)
 
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as cm:
