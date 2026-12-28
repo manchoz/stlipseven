@@ -210,6 +210,101 @@ def _write_x8_wav(
     return path
 
 
+# Synthetic musical X8 fixtures (issue #8). 4.5 s at 44.1 kHz/16-bit: long
+# enough for tempo (>= 4 s) and key (>= 2 s) detection, short enough to keep
+# the suite fast. All files in one project must share the frame count.
+_SYNTH_SAMPLE_RATE = 44100
+_SYNTH_FRAMES = int(44100 * 4.5)
+_SYNTH_CACHE: dict[tuple, bytes] = {}
+
+
+def _synth_payload(
+    mode: str,
+    channels: int,
+    *,
+    bpm: float = 120.0,
+    midi_notes: tuple[int, ...] = (60, 64, 67),
+    amplitude: float = 0.3,
+    frames: int = _SYNTH_FRAMES,
+    sample_rate: int = _SYNTH_SAMPLE_RATE,
+    bit_depth: int = 16,
+) -> bytes:
+    """Deterministic musical payload (cached): "click" bursts every 60/bpm
+    seconds (detected BPM == bpm), "tone" sustained sines at the MIDI notes
+    (a major triad detects as its root major), "silent" exact digital zero."""
+    key = (mode, channels, bpm, midi_notes, amplitude, frames, sample_rate, bit_depth)
+    cached = _SYNTH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    sampwidth = bit_depth // 8
+    full_scale = float(1 << (bit_depth - 1))
+    limit_lo, limit_hi = -(1 << (bit_depth - 1)), (1 << (bit_depth - 1)) - 1
+    freqs = [440.0 * 2.0 ** ((m - 69) / 12.0) for m in midi_notes]
+    click_interval = max(1, int(round(60.0 / bpm * sample_rate)))
+    click_len = int(0.010 * sample_rate)
+    samples = bytearray()
+    for i in range(frames):
+        if mode == "silent":
+            value = 0.0
+        elif mode == "click":
+            pos = i % click_interval
+            value = (
+                amplitude
+                * math.sin(2.0 * math.pi * 2000.0 * pos / sample_rate)
+                * math.exp(-pos / (0.002 * sample_rate))
+                if pos < click_len
+                else 0.0
+            )
+        elif mode == "tone":
+            value = (amplitude / len(freqs)) * sum(
+                math.sin(2.0 * math.pi * f * i / sample_rate) for f in freqs
+            )
+        else:
+            raise ValueError(f"unknown synth mode {mode!r}")
+        sample = max(limit_lo, min(limit_hi, int(round(value * full_scale))))
+        samples += sample.to_bytes(sampwidth, "little", signed=True) * channels
+    payload = bytes(samples)
+    _SYNTH_CACHE[key] = payload
+    return payload
+
+
+def _write_x8_synth_wav(
+    path: Path,
+    channels: int,
+    *,
+    mode: str,
+    bpm: float = 120.0,
+    midi_notes: tuple[int, ...] = (60, 64, 67),
+    amplitude: float = 0.3,
+    frames: int = _SYNTH_FRAMES,
+) -> Path:
+    """Write a synthetic X8 WAV (BWF bext + musical payload) for analysis tests."""
+    sample_rate = _SYNTH_SAMPLE_RATE
+    bit_depth = 16
+    payload = _synth_payload(
+        mode,
+        channels,
+        bpm=bpm,
+        midi_notes=midi_notes,
+        amplitude=amplitude,
+        frames=frames,
+        sample_rate=sample_rate,
+        bit_depth=bit_depth,
+    )
+    block_align = channels * (bit_depth // 8)
+    fmt = struct.pack(
+        "<HHIIHH", 1, channels, sample_rate, sample_rate * block_align, block_align, bit_depth
+    )
+    fmt_chunk = b"fmt " + struct.pack("<I", 16) + fmt
+    bext = _bext_chunk(_X8_ORIGINATOR, _X8_TIME_REF)
+    data_chunk = b"data" + struct.pack("<I", len(payload)) + payload
+    body = fmt_chunk + bext + data_chunk
+    header = struct.pack("<4sI4s", b"RIFF", 4 + len(body), b"WAVE")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + body)
+    return path
+
+
 def _wav_payload_bytes(path: Path) -> bytes:
     """Test-side independent RIFF walk: return the data chunk payload bytes.
 
@@ -1179,7 +1274,7 @@ class TestStlipSeven(unittest.TestCase):
             rc, out, _ = _run_cli_session(["inspect", str(archive), "--json"], stdin=io.StringIO(""))
             self.assertEqual(rc, 0)
             manifest = json.loads(out)["manifest"]
-            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(manifest["schema_version"], 3)
             self.assertEqual(manifest["alignment"]["strategy"], "common-start-override")
             self.assertIsNone(manifest["alignment"]["bwf_time_reference_samples"])
 
@@ -1411,7 +1506,7 @@ class TestStlipSeven(unittest.TestCase):
 
         manifest = report["manifest"]
         self.assertEqual(manifest["schema"], "stlipseven.session-archive")
-        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["schema_version"], 3)
         self.assertEqual(manifest["alignment"]["strategy"], "common-timeline-zero")
         self.assertEqual(manifest["alignment"]["bwf_time_reference_samples"], _X8_TIME_REF)
         self.assertEqual(manifest["frame_count"], 1000)
@@ -1655,6 +1750,302 @@ class TestStlipSeven(unittest.TestCase):
         legacy_report = json.loads(out)
         self.assertIn("active_pair_count", legacy_report)
         self.assertNotIn("project_id", legacy_report)
+
+    # ------------------------------------------------------------------
+    # Session cached analysis & threshold-aware inspection (issue #8, parent #1)
+    # ------------------------------------------------------------------
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_stores_cached_analysis(self) -> None:
+        """Creation stores per-track measurements + labeled session BPM/key (v3)."""
+        root = self.tmp_dir / "anal_src"
+        _write_x8_synth_wav(root / "260924_0038_1.WAV", 1, mode="click", bpm=120.0)
+        _write_x8_synth_wav(root / "260924_0038_2.WAV", 1, mode="silent")
+        _write_x8_synth_wav(root / "260924_0038_3-4.WAV", 2, mode="click", bpm=120.0)
+        out_dir = self.tmp_dir / "anal_out"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes",
+             "--threshold-db", "-60"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        archive = out_dir / "260924_0038.mka"
+        self.assertTrue(archive.is_file(), err)
+
+        rc, out, err = _run_cli_session(
+            ["inspect", str(archive), "--json", "--threshold-db", "-60"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        manifest = report["manifest"]
+        self.assertEqual(manifest["schema_version"], 3)
+        tracks = {t["track_id"]: t for t in manifest["tracks"]}
+        self.assertEqual(set(tracks), {"track-1", "track-2", "track-3-4"})
+
+        # Per-track role + threshold-independent measurements (peak checked
+        # against an independent test-side calculation from the fixture bytes).
+        self.assertEqual(tracks["track-1"]["role"], "track")
+        self.assertEqual(tracks["track-3-4"]["role"], "track")
+        a1 = tracks["track-1"]["analysis"]
+        self.assertFalse(a1["is_digital_zero"])
+        self.assertAlmostEqual(
+            a1["peak_db"], _wav_expected_peak_dbfs(root / "260924_0038_1.WAV"), places=6
+        )
+        self.assertIsNotNone(a1["rms_db"])
+        a2 = tracks["track-2"]["analysis"]
+        self.assertTrue(a2["is_digital_zero"])
+        self.assertIsNone(a2["peak_db"])
+        self.assertIsNone(a2["rms_db"])
+
+        # Session-level cached analysis labeled with its settings.
+        analysis = manifest["analysis"]
+        self.assertEqual(analysis["threshold_db"], -60.0)
+        self.assertEqual(analysis["tempo_track"], "track-1")
+        self.assertEqual(analysis["tempo_track_selection"], "auto")
+        self.assertIsNotNone(analysis["bpm"])
+        self.assertAlmostEqual(analysis["bpm"], 120.0, delta=0.51)
+        self.assertGreaterEqual(analysis["bpm_confidence"], 0.0)
+        self.assertLessEqual(analysis["bpm_confidence"], 1.0)
+
+        # Inspection derives active states under the current threshold from the
+        # cached measurements: the silent track stays archived but inactive.
+        insp = report["analysis"]
+        self.assertEqual(insp["status"], "cached")
+        states = {t["track_id"]: t for t in insp["tracks"]}
+        self.assertTrue(states["track-1"]["active"])
+        self.assertFalse(states["track-2"]["active"])
+        self.assertTrue(states["track-3-4"]["active"])
+        self.assertFalse(insp["threshold_changed"])
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_inspect_threshold_derivation_is_read_only(self) -> None:
+        """Inspect derives active flags under the current threshold; bytes/mtime
+        and cached BPM/key never change."""
+        root = self.tmp_dir / "thr_src"
+        # Quiet C4 sine peaks near -40 dBFS; the loud triad near -10 dBFS.
+        _write_x8_synth_wav(root / "260924_0038_1.WAV", 1, mode="tone",
+                            midi_notes=(60,), amplitude=0.01)
+        _write_x8_synth_wav(root / "260924_0038_2.WAV", 1, mode="tone",
+                            midi_notes=(60, 64, 67), amplitude=0.3)
+        out_dir = self.tmp_dir / "thr_out"
+        archive = self._create_session_archive(root, out_dir)
+        digest_before = hashlib.sha256(archive.read_bytes()).hexdigest()
+        mtime_before = archive.stat().st_mtime_ns
+
+        rc, out, err = _run_cli_session(
+            ["inspect", str(archive), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        default_report = json.loads(out)
+        default_states = {t["track_id"]: t["active"] for t in default_report["analysis"]["tracks"]}
+        self.assertEqual(default_states, {"track-1": True, "track-2": True})
+
+        # A higher current threshold reclassifies the quiet track only.
+        rc, out, err = _run_cli_session(
+            ["inspect", str(archive), "--json", "--threshold-db", "-30"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        raised = json.loads(out)
+        raised_states = {t["track_id"]: t["active"] for t in raised["analysis"]["tracks"]}
+        self.assertEqual(raised_states, {"track-1": False, "track-2": True})
+        self.assertTrue(raised["analysis"]["threshold_changed"])
+        self.assertEqual(raised["analysis"]["current_threshold_db"], -30.0)
+        self.assertEqual(raised["analysis"]["creation_threshold_db"], -70.0)
+        # Cached BPM/key are labeled with their creation settings and never
+        # re-analyzed or mutated by inspection under a different threshold.
+        for key in ("bpm", "bpm_confidence", "key_root", "key_scale",
+                    "key_confidence", "tempo_track", "tempo_track_selection"):
+            self.assertEqual(
+                raised["analysis"][key], default_report["analysis"][key], key
+            )
+        self.assertEqual(raised["analysis"]["tempo_track"], "track-1")
+
+        # The archive itself is untouched: identical bytes and mtime.
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), digest_before)
+        self.assertEqual(archive.stat().st_mtime_ns, mtime_before)
+
+        # Human-readable format surfaces the cached analysis block.
+        rc, out, err = _run_cli_session(
+            ["inspect", str(archive), "--threshold-db", "-30"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Analysis (cached at creation; threshold -70.0 dBFS", out)
+        self.assertIn("active=no", out)
+        self.assertIn("differs from the creation threshold", out)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_tempo_track_selection(self) -> None:
+        """Auto tempo track skips silent tracks; explicit missing/silent fails."""
+        root = self.tmp_dir / "tempo_src"
+        _write_x8_synth_wav(root / "260924_0038_1.WAV", 1, mode="silent")
+        _write_x8_synth_wav(root / "260924_0038_2.WAV", 1, mode="click", bpm=120.0)
+
+        # Auto: the lowest-numbered ACTIVE non-MIX track (track-1 is silent).
+        out_auto = self.tmp_dir / "tempo_auto"
+        archive = self._create_session_archive(root, out_auto)
+        rc, out, err = _run_cli_session(
+            ["inspect", str(archive), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        analysis = json.loads(out)["manifest"]["analysis"]
+        self.assertEqual(analysis["tempo_track"], "track-2")
+        self.assertEqual(analysis["tempo_track_selection"], "auto")
+        self.assertAlmostEqual(analysis["bpm"], 120.0, delta=0.51)
+
+        # Explicit active choice is honored and labeled.
+        out_explicit = self.tmp_dir / "tempo_explicit"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_explicit), "--yes",
+             "--tempo-track", "2"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        rc, out, err = _run_cli_session(
+            ["inspect", str(out_explicit / "260924_0038.mka"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        analysis = json.loads(out)["manifest"]["analysis"]
+        self.assertEqual(analysis["tempo_track"], "track-2")
+        self.assertEqual(analysis["tempo_track_selection"], "explicit")
+
+        # Explicit silent choice fails actionably and writes nothing.
+        out_silent = self.tmp_dir / "tempo_silent"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_silent), "--yes",
+             "--tempo-track", "1"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("silent", err)
+        self.assertIn("--tempo-track 1", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse((out_silent / "260924_0038.mka").exists())
+
+        # Explicit missing choice fails actionably and writes nothing.
+        out_missing = self.tmp_dir / "tempo_missing"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_missing), "--yes",
+             "--tempo-track", "3"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("matches no non-MIX logical track", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse((out_missing / "260924_0038.mka").exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_key_aggregates_active_non_mix(self) -> None:
+        """Key aggregates active non-MIX tracks; an archived MIX is excluded."""
+        root = self.tmp_dir / "key_src"
+        # Two soft C-major tracks; the MIX master carries a LOUD F# major
+        # triad, so wrongly including it would flip the detected key to F#.
+        _write_x8_synth_wav(root / "260924_0038_1.WAV", 1, mode="tone",
+                            midi_notes=(60, 64, 67), amplitude=0.1)
+        _write_x8_synth_wav(root / "260924_0038_3-4.WAV", 2, mode="tone",
+                            midi_notes=(60, 64, 67), amplitude=0.1)
+        _write_x8_synth_wav(root / "260924_0038_MIX.WAV", 2, mode="tone",
+                            midi_notes=(54, 58, 61), amplitude=1.0)
+        out_dir = self.tmp_dir / "key_out"
+        rc, _out, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "include-mix",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+        archive = out_dir / "260924_0038.mka"
+        self.assertTrue(archive.is_file(), err)
+        rc, out, err = _run_cli_session(
+            ["inspect", str(archive), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        manifest = json.loads(out)["manifest"]
+        tracks = {t["track_id"]: t for t in manifest["tracks"]}
+        self.assertEqual(tracks["mix"]["role"], "mix")
+        analysis = manifest["analysis"]
+        self.assertEqual(analysis["key_root"], "C")
+        self.assertEqual(analysis["key_scale"], "major")
+        # Tempo auto-choice also excludes the MIX (lowest active non-MIX track).
+        self.assertEqual(analysis["tempo_track"], "track-1")
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_all_silent_null_analysis(self) -> None:
+        """All-silent sessions stay valid with null BPM/key at create/inspect."""
+        root = self.tmp_dir / "silent_src"
+        _write_x8_synth_wav(root / "260924_0038_1.WAV", 1, mode="silent")
+        _write_x8_synth_wav(root / "260924_0038_2.WAV", 1, mode="silent")
+        out_dir = self.tmp_dir / "silent_out"
+        archive = self._create_session_archive(root, out_dir)
+        rc, out, err = _run_cli_session(
+            ["inspect", str(archive), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["valid"], report["errors"])
+        analysis = report["manifest"]["analysis"]
+        self.assertIsNone(analysis["bpm"])
+        self.assertIsNone(analysis["key_root"])
+        self.assertIsNone(analysis["key_scale"])
+        self.assertIsNone(analysis["tempo_track"])
+        self.assertIsNone(analysis["tempo_track_selection"])
+        insp = report["analysis"]
+        self.assertEqual(insp["status"], "cached")
+        self.assertTrue(all(not t["active"] for t in insp["tracks"]))
+        self.assertTrue(all(t["is_digital_zero"] for t in insp["tracks"]))
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_inspect_pre_v3_archive_analysis_unavailable(self) -> None:
+        """A schema v2 session archive stays readable; analysis reported unavailable."""
+        root = self.tmp_dir / "prev3_src"
+        self._make_valid_x8_project(root)
+        archive = self._create_session_archive(root, self.tmp_dir / "prev3_out")
+
+        def downgrade(manifest) -> None:
+            manifest["schema_version"] = 2
+            del manifest["analysis"]
+            for track in manifest["tracks"]:
+                del track["analysis"]
+                del track["role"]
+
+        mutated = self._remux_session_archive(
+            archive, self.tmp_dir / "prev3.mka", downgrade
+        )
+        rc, out, err = _run_cli_session(
+            ["inspect", str(mutated), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        report = json.loads(out)
+        self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["manifest"]["schema_version"], 2)
+        self.assertEqual(report["analysis"]["status"], "unavailable")
+        self.assertIn("predates cached analysis", report["analysis"]["reason"])
+
+    def test_session_analysis_invalid_threshold_rejected(self) -> None:
+        """Non-finite thresholds fail actionably at create and inspect."""
+        root = self.tmp_dir / "badthr_src"
+        self._make_valid_x8_project(root)
+        out_dir = self.tmp_dir / "badthr_out"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes",
+             "--threshold-db", "nan"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("--threshold-db must be finite", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(list(out_dir.rglob("*.mka")) if out_dir.exists() else [])
+
+        if is_mka_supported():
+            archive = self._create_session_archive(root, self.tmp_dir / "badthr_out2")
+            rc, out, err = _run_cli_session(
+                ["inspect", str(archive), "--threshold-db", "inf", "--json"],
+                stdin=io.StringIO(""),
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("must be finite", out)
+            self.assertNotIn("Traceback", err)
 
     # ------------------------------------------------------------------
     # Session archive restoration (issue #4, parent #1)
@@ -2101,7 +2492,7 @@ class TestStlipSeven(unittest.TestCase):
         src_sess = sidecar["source_session"]
         self.assertEqual(src_sess["project_id"], "260924_0038")
         self.assertEqual(src_sess["session_schema"], "stlipseven.session-archive")
-        self.assertEqual(src_sess["session_schema_version"], 2)
+        self.assertEqual(src_sess["session_schema_version"], 3)
         self.assertEqual(src_sess["archive_filename"], archive.name)
         self.assertEqual(sidecar["active_threshold_db"], -70.0)
         self.assertIs(sidecar["active_only"], False)

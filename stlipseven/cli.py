@@ -63,6 +63,8 @@ from .mtp import (
     query_tp7_midi_greet,
 )
 from .session import (
+    MAX_TRACK_NUMBER,
+    MIN_TRACK_NUMBER,
     SessionPlan,
     SessionPlanError,
     discover_session_plan,
@@ -1046,6 +1048,28 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_session_create.add_argument(
+        "-t",
+        "--threshold-db",
+        type=float,
+        default=None,
+        help=(
+            "Creation-time silence threshold in dBFS: classifies active tracks for the "
+            "cached tempo/key analysis and is stored as the analysis settings label "
+            "(default: saved config or -70.0)."
+        ),
+    )
+    p_session_create.add_argument(
+        "--tempo-track",
+        type=int,
+        default=None,
+        choices=list(range(MIN_TRACK_NUMBER, MAX_TRACK_NUMBER + 1)),
+        help=(
+            "Recorder track number whose logical track drives the cached tempo analysis "
+            f"(default: lowest-numbered active non-MIX track; an explicit missing or "
+            f"silent choice in {MIN_TRACK_NUMBER}..{MAX_TRACK_NUMBER} fails creation)."
+        ),
+    )
+    p_session_create.add_argument(
         "--no-config",
         action="store_true",
         help="Ignore saved config.json and use built-in defaults.",
@@ -1263,6 +1287,10 @@ def _format_session_inspection(report: dict) -> str:
     lines = [
         f"Session archive: {report['archive_path']} ({report['archive_size_bytes']} bytes)"
     ]
+    analysis = report.get("analysis")
+    track_states: dict[str, dict] = {}
+    if isinstance(analysis, dict) and analysis.get("status") == "cached":
+        track_states = {t["track_id"]: t for t in analysis.get("tracks") or []}
     manifest = report.get("manifest")
     if manifest is not None:
         alignment = manifest.get("alignment") or {}
@@ -1280,12 +1308,56 @@ def _format_session_inspection(report: dict) -> str:
         tracks = manifest.get("tracks") or []
         lines.append(f"Logical tracks ({len(tracks)}):")
         for t in tracks:
-            lines.append(
+            line = (
                 f"  {t['track_id']:<12} {t['logical_name']:<14} {t['layout']:<6} "
                 f"{t['channels']}ch {t['sample_rate']} Hz/{t['bit_depth']}-bit  "
                 f"{t['frame_count']} frames  uid={t['container_track_uid']}  "
                 f"source={t['source_filename']}"
             )
+            state = track_states.get(t["track_id"])
+            if state is not None:
+                peak = state["peak_db"]
+                rms = state["rms_db"]
+                peak_text = f"{peak:.1f}" if peak is not None else "-inf"
+                rms_text = f"{rms:.1f}" if rms is not None else "-inf"
+                line += (
+                    f"  peak={peak_text} dBFS rms={rms_text} dBFS"
+                    f" active={'yes' if state['active'] else 'no'}"
+                )
+            lines.append(line)
+    if isinstance(analysis, dict):
+        if analysis.get("status") == "cached":
+            tempo_track = analysis.get("tempo_track")
+            tempo_label = "none"
+            if tempo_track:
+                tempo_label = f"{tempo_track} [{analysis.get('tempo_track_selection')}]"
+            lines.append(
+                f"Analysis (cached at creation; threshold "
+                f"{analysis['creation_threshold_db']:.1f} dBFS, tempo track {tempo_label}):"
+            )
+            bpm = analysis.get("bpm")
+            if bpm is not None:
+                lines.append(
+                    f"  BPM: {bpm:.1f} (confidence {analysis['bpm_confidence']:.2f})"
+                )
+            else:
+                lines.append("  BPM: none (no active non-MIX tempo track or undetectable)")
+            key_root = analysis.get("key_root")
+            if key_root is not None:
+                lines.append(
+                    f"  Key: {key_root} {analysis.get('key_scale')} "
+                    f"(confidence {analysis['key_confidence']:.2f})"
+                )
+            else:
+                lines.append("  Key: none (no active non-MIX channels or undetectable)")
+            if analysis.get("threshold_changed"):
+                lines.append(
+                    f"  Note: current threshold {analysis['current_threshold_db']:.1f} dBFS "
+                    "differs from the creation threshold; active flags above are derived "
+                    "under the current threshold. Cached BPM/key are unchanged."
+                )
+        else:
+            lines.append(f"Analysis: {analysis.get('reason', 'unavailable')}")
     lines.append(f"Status: {'VALID' if report['valid'] else 'INVALID'}")
     for key, value in (report.get("validation") or {}).items():
         lines.append(f"  {key}: {value}")
@@ -1295,10 +1367,29 @@ def _format_session_inspection(report: dict) -> str:
 
 
 def _handle_inspect(args: argparse.Namespace) -> int:
+    user_cfg = _effective_config(args)
+    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    profile = args.profile if args.profile is not None else user_cfg.profile
+    if not math.isfinite(threshold_db):
+        # Session archives derive active states under the current threshold, so
+        # an invalid threshold fails actionably for every input kind.
+        if args.json:
+            print(
+                json.dumps(
+                    {"error": f"--threshold-db must be finite (got {threshold_db})."},
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"Error: --threshold-db must be finite (got {threshold_db}).",
+                file=sys.stderr,
+            )
+        return 1
     # Session archives dispatch by their session.json manifest (content-based,
     # never suffix alone) and are reported read-only; legacy paths are untouched.
     try:
-        session_report = inspect_session_archive(args.wav_file)
+        session_report = inspect_session_archive(args.wav_file, threshold_db=threshold_db)
     except (BackupError, OSError) as exc:
         if args.json:
             print(json.dumps({"error": str(exc)}, indent=2))
@@ -1312,12 +1403,7 @@ def _handle_inspect(args: argparse.Namespace) -> int:
             print(_format_session_inspection(session_report))
         return 0 if session_report["valid"] else 1
 
-    user_cfg = _effective_config(args)
-    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
-    profile = args.profile if args.profile is not None else user_cfg.profile
     try:
-        if not math.isfinite(threshold_db):
-            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
         track_names = _parse_track_names(args.track_name)
         analysis = analyze_tp7_wav(
             wav_path=args.wav_file,
@@ -2286,6 +2372,10 @@ def _handle_session_create(args: argparse.Namespace) -> int:
         print("Error: --edit and --yes are mutually exclusive.", file=sys.stderr)
         return 2
     user_cfg = _effective_config(args)
+    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    if not math.isfinite(threshold_db):
+        print(f"Error: --threshold-db must be finite (got {threshold_db}).", file=sys.stderr)
+        return 2
     raw_out = args.output_dir if args.output_dir else user_cfg.backup_output_dir
     output_dir = Path(raw_out).expanduser().resolve() if raw_out else Path.home()
 
@@ -2439,7 +2529,10 @@ def _handle_session_create(args: argparse.Namespace) -> int:
     for proj in plan.projects:
         try:
             archive = create_session_archive(
-                proj, on_stage=lambda msg: print(msg, file=sys.stderr)
+                proj,
+                on_stage=lambda msg: print(msg, file=sys.stderr),
+                threshold_db=threshold_db,
+                tempo_track=args.tempo_track,
             )
         except (BackupError, OSError) as exc:
             print(f"Error [{proj.project_id}]: {exc}", file=sys.stderr)
