@@ -398,6 +398,38 @@ with open(path, "w") as fh:
     json.dump(data, fh, indent=2)
 '''
 
+# Fake `mkvmerge` for issue-#7 CLI-boundary failure injection. The test writes
+# this script into a controlled tool directory (STLIPSEVEN_TOOL_PATH) with the
+# __PYTHON__ placeholder replaced by sys.executable, so no dependency is
+# mocked: the fake is a real executable resolved through the env-configured
+# search path. Behavior is driven entirely by environment configuration:
+# STLIPSEVEN_TEST_REAL_MKVMERGE delegates to the real binary,
+# STLIPSEVEN_TEST_FAIL_MATCH exits 3 when any argument contains the substring
+# (MKVToolNix treats exit 1 as warnings-only, so injection uses 3), and
+# STLIPSEVEN_TEST_TAMPER_FILE flips one payload byte of that file on the first
+# invocation only (marker-guarded), simulating a source changing mid-batch.
+_FAKE_MKVMERGE_SCRIPT = '''#!__PYTHON__
+import os, sys
+
+tamper = os.environ.get("STLIPSEVEN_TEST_TAMPER_FILE")
+marker = (tamper + ".tampered") if tamper else ""
+if tamper and not os.path.exists(marker):
+    with open(tamper, "r+b") as fh:
+        fh.seek(-1, os.SEEK_END)
+        last = fh.read(1)[0]
+        fh.seek(-1, os.SEEK_END)
+        fh.write(bytes([last ^ 0xFF]))
+    open(marker, "w").close()
+
+fail_match = os.environ.get("STLIPSEVEN_TEST_FAIL_MATCH")
+if fail_match and any(fail_match in arg for arg in sys.argv[1:]):
+    print("fake mkvmerge: injected failure", file=sys.stderr)
+    sys.exit(3)
+
+real = os.environ["STLIPSEVEN_TEST_REAL_MKVMERGE"]
+os.execv(real, [real, *sys.argv[1:]])
+'''
+
 
 def _session_invalid_plan(testcase: unittest.TestCase, setup, prefix: str) -> dict:
     """Build an invalid session project in a fresh dir; assert it fails closed.
@@ -746,6 +778,48 @@ class TestStlipSeven(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def _run_cli_with_tool_path(
+        self,
+        argv: list[str],
+        tool_dirs: list[Path],
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[int, str, str]:
+        """Run cli_main with STLIPSEVEN_TOOL_PATH restricting executable lookup
+        to *tool_dirs* (controlled search path at the CLI boundary, issue #7);
+        *extra_env* adds injection variables for fake tool scripts."""
+        extra_env = extra_env or {}
+        keys = {"STLIPSEVEN_TOOL_PATH", *extra_env}
+        old = {k: os.environ.get(k) for k in keys}
+        os.environ["STLIPSEVEN_TOOL_PATH"] = os.pathsep.join(str(d) for d in tool_dirs)
+        os.environ.update(extra_env)
+        try:
+            return _run_cli_session(argv, stdin=io.StringIO(""))
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def _make_fake_mkvmerge_dir(self, name: str = "fakebin") -> tuple[Path, str]:
+        """Write the env-driven fake mkvmerge into a controlled tool directory.
+
+        Returns (fake_bin_dir, real_mkvmerge_path); the caller adds the real
+        tool's directory to STLIPSEVEN_TOOL_PATH so mkvextract still resolves.
+        """
+        from stlipseven.backup import find_audio_binary
+
+        real_mkvmerge = find_audio_binary("mkvmerge")
+        assert real_mkvmerge is not None, "test requires real mkvmerge"
+        fake_bin = self.tmp_dir / name
+        fake_bin.mkdir()
+        script = fake_bin / "mkvmerge"
+        script.write_text(
+            _FAKE_MKVMERGE_SCRIPT.replace("__PYTHON__", sys.executable), encoding="utf-8"
+        )
+        script.chmod(0o755)
+        return fake_bin, real_mkvmerge
 
     def _assert_approval_rc(self, rc: int, err: str, out_dir: Path) -> None:
         """Approval succeeds with MKVToolNix; without it, archive creation fails
@@ -1607,6 +1681,208 @@ class TestStlipSeven(unittest.TestCase):
         self.assertNotIn("Traceback", err)
         self.assertFalse(out_dir.exists() and any(out_dir.rglob("*.mka")))
         self.assertEqual([p for p in out_dir.iterdir() if p.name.startswith(".")] if out_dir.exists() else [], [])
+
+    # ------------------------------------------------------------------
+    # Session batch creation with independent failure semantics (issue #7)
+    # ------------------------------------------------------------------
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_batch_creates_each_project_deterministically(self) -> None:
+        """A folder batch yields a reviewable plan; approval creates one .mka per
+        project at deterministic unique paths; sources are never modified."""
+        root = self.tmp_dir / "batch_root"
+        self._make_valid_x8_project(root / "takeA", prefix="260924_0038")
+        self._make_valid_x8_project(root / "takeB", prefix="260924_0038")
+        self._make_valid_x8_project(root / "takeC", prefix="260924_0039")
+        out_dir = self.tmp_dir / "batch_out"
+        sources_before = {p: p.read_bytes() for p in root.rglob("*.WAV")}
+
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        self.assertEqual(plan["project_count"], 3)
+        outputs = [p["output_path"] for p in plan["projects"]]
+        self.assertEqual(len(set(outputs)), 3, "batch output paths must be unique")
+        for path_str in outputs:
+            self.assertTrue(Path(path_str).is_file(), err)
+        # Same-prefix projects in different folders get distinct deterministic
+        # folder-tagged names instead of colliding on one archive file.
+        same_prefix = sorted(
+            Path(p).name for p in outputs if Path(p).name.startswith("260924_0038")
+        )
+        self.assertEqual(len(same_prefix), 2)
+        self.assertNotEqual(same_prefix[0], same_prefix[1])
+        for name in same_prefix:
+            self.assertTrue(name.startswith("260924_0038_"), name)
+            self.assertTrue(name.endswith(".mka"), name)
+        self.assertTrue((out_dir / "260924_0039.mka").is_file())
+        self.assertEqual(err.count("Created session archive"), 3)
+        # Sources are never modified or deleted.
+        self.assertEqual({p: p.read_bytes() for p in root.rglob("*.WAV")}, sources_before)
+        # Every archive reads back valid through the CLI inspect boundary.
+        for proj in plan["projects"]:
+            rc, out, err = _run_cli_session(
+                ["inspect", proj["output_path"], "--json"], stdin=io.StringIO("")
+            )
+            self.assertEqual(rc, 0, err)
+            report = json.loads(out)
+            self.assertTrue(report["valid"], report["errors"])
+            self.assertEqual(report["project_id"], proj["project_id"])
+        # Deterministic: a fresh plan-only run reports identical output paths.
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual([p["output_path"] for p in json.loads(out)["projects"]], outputs)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_batch_preflight_collision_blocks_all_writes(self) -> None:
+        """An output collision in ANY project prevents all archive writes for
+        the invocation (issue #7): the earlier project is not written either."""
+        root = self.tmp_dir / "collide_root"
+        self._make_valid_x8_project(root / "a_first", prefix="260924_0038")
+        self._make_valid_x8_project(root / "b_second", prefix="260924_0039")
+        out_dir = self.tmp_dir / "collide_out"
+        out_dir.mkdir()
+        existing = out_dir / "260924_0039.mka"
+        existing.write_bytes(b"pre-existing archive")
+
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("260924_0039", err)
+        self.assertIn("overwrite", err)
+        self.assertIn("no archives were written", err)
+        self.assertNotIn("Traceback", err)
+        # Preflight blocks the whole batch: the first project's archive was
+        # NOT written before the collision was discovered.
+        self.assertFalse((out_dir / "260924_0038.mka").exists())
+        # The pre-existing file is untouched and no staging dirs remain.
+        self.assertEqual(existing.read_bytes(), b"pre-existing archive")
+        self.assertEqual([p for p in out_dir.iterdir() if p.name.startswith(".")], [])
+
+    def test_session_create_batch_missing_tool_blocks_all_writes(self) -> None:
+        """With the executable search path controlled to an empty directory,
+        missing MKVToolNix fails the whole batch actionably — never a silent
+        archive-format fallback (issue #7). Hermetic via STLIPSEVEN_TOOL_PATH."""
+        root = self.tmp_dir / "batch_notools"
+        self._make_valid_x8_project(root / "a_first", prefix="260924_0038")
+        self._make_valid_x8_project(root / "b_second", prefix="260924_0039")
+        out_dir = self.tmp_dir / "batch_notools_out"
+        empty_bin = self.tmp_dir / "empty_bin"
+        empty_bin.mkdir()
+
+        rc, out, err = self._run_cli_with_tool_path(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], [empty_bin]
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("mkvtoolnix", err.lower())
+        self.assertIn("brew install mkvtoolnix", err)
+        self.assertIn("no fallback", err)
+        self.assertIn("no archives were written", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(out_dir.exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_batch_later_failure_preserves_earlier_archives(self) -> None:
+        """A simulated later failure (fake mkvmerge via controlled search path)
+        keeps earlier archives present and valid, discards the failed archive's
+        temporary output, and reports an honest partial failure naming the
+        affected project (issue #7)."""
+        root = self.tmp_dir / "partial_root"
+        self._make_valid_x8_project(root / "a_first", prefix="260924_0038")
+        self._make_valid_x8_project(root / "b_second", prefix="260924_0039")
+        out_dir = self.tmp_dir / "partial_out"
+        fake_bin, real_mkvmerge = self._make_fake_mkvmerge_dir()
+
+        rc, out, err = self._run_cli_with_tool_path(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"],
+            [fake_bin, Path(real_mkvmerge).parent],
+            {
+                "STLIPSEVEN_TEST_REAL_MKVMERGE": real_mkvmerge,
+                "STLIPSEVEN_TEST_FAIL_MATCH": "260924_0039",
+            },
+        )
+        self.assertEqual(rc, 1)
+        # Partial failure is reported accurately, naming the affected project.
+        self.assertIn("Partial failure", err)
+        self.assertIn("260924_0039", err)
+        self.assertIn("injected failure", err)
+        self.assertNotIn("Traceback", err)
+        # The earlier archive completed, remains present, and reads back valid.
+        earlier = out_dir / "260924_0038.mka"
+        self.assertTrue(earlier.is_file(), err)
+        rc, out, err = _run_cli_session(["inspect", str(earlier), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)["valid"])
+        # The failed project wrote no archive and left no temporary output.
+        self.assertFalse((out_dir / "260924_0039.mka").exists())
+        self.assertEqual([p for p in out_dir.iterdir() if p.name.startswith(".")], [])
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_batch_source_change_during_write_aborts_affected_only(self) -> None:
+        """A source fingerprint change detected during writing (injected by a
+        fake mkvmerge that tampers the later project's source mid-batch) aborts
+        only the affected archive; completed archives are preserved (issue #7)."""
+        root = self.tmp_dir / "tamper_root"
+        self._make_valid_x8_project(root / "a_first", prefix="260924_0038")
+        self._make_valid_x8_project(root / "b_second", prefix="260924_0039")
+        out_dir = self.tmp_dir / "tamper_out"
+        victim = root / "b_second" / "260924_0039_1-2.WAV"
+        victim_before = victim.read_bytes()
+        fake_bin, real_mkvmerge = self._make_fake_mkvmerge_dir()
+
+        rc, out, err = self._run_cli_with_tool_path(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"],
+            [fake_bin, Path(real_mkvmerge).parent],
+            {
+                "STLIPSEVEN_TEST_REAL_MKVMERGE": real_mkvmerge,
+                "STLIPSEVEN_TEST_TAMPER_FILE": str(victim),
+            },
+        )
+        self.assertEqual(rc, 1)
+        # The write-time fingerprint re-check caught the change; the affected
+        # project is named in an honest partial-failure report.
+        self.assertIn("changed since plan review", err)
+        self.assertIn("260924_0039", err)
+        self.assertIn("Partial failure", err)
+        self.assertNotIn("Traceback", err)
+        # The earlier archive completed and remains valid.
+        earlier = out_dir / "260924_0038.mka"
+        self.assertTrue(earlier.is_file(), err)
+        rc, out, err = _run_cli_session(["inspect", str(earlier), "--json"], stdin=io.StringIO(""))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)["valid"])
+        # The affected archive was discarded together with its temporary output.
+        self.assertFalse((out_dir / "260924_0039.mka").exists())
+        self.assertEqual([p for p in out_dir.iterdir() if p.name.startswith(".")], [])
+        # Proof the injection actually ran: the victim source was modified.
+        self.assertNotEqual(victim.read_bytes(), victim_before)
+
+    def test_session_create_batch_stale_input_blocks_all_writes(self) -> None:
+        """A source changed during review (fake $EDITOR flips a payload byte)
+        fails the whole batch closed: no project's archive is written (issue #7)."""
+        root = self.tmp_dir / "stale_root"
+        self._make_valid_x8_project(root / "a_first", prefix="260924_0038")
+        self._make_valid_x8_project(root / "b_second", prefix="260924_0039")
+        out_dir = self.tmp_dir / "stale_out"
+        victim = root / "b_second" / "260924_0039_1-2.WAV"
+
+        rc, out, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "stale-source",
+            _TtyInput("y\n"),
+            stale_target=victim,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("changed since the plan was displayed", err)
+        self.assertNotIn("Traceback", err)
+        # Neither project's archive was written.
+        existing = list(out_dir.rglob("*.mka")) if out_dir.exists() else []
+        self.assertEqual(existing, [])
 
     @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
     def test_session_inspect_schema_enforcement_and_legacy_dispatch(self) -> None:

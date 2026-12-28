@@ -74,6 +74,7 @@ from .session_archive import (
     extract_session_stems_with_sidecar,
     inspect_session_archive,
     is_session_archive,
+    preflight_session_projects,
     restore_session_archive,
 )
 from .ui import add_ui_arguments, launch_from_namespace
@@ -2277,7 +2278,10 @@ def _handle_session_create(args: argparse.Namespace) -> int:
     session archive per project in the same invocation. --edit opens the plan in
     $EDITOR and revalidates the edited plan before confirmation; --plan-out
     preserves the final approved plan for audit. Anything short of approval
-    writes nothing."""
+    writes nothing. After approval, every selected project is preflighted
+    before the first archive write (issue #7): any preflight failure prevents
+    all archive writes; each archive is then committed atomically and
+    independently with honest partial-failure reporting."""
     folder = Path(args.folder).expanduser()
     if not folder.is_dir():
         print(f"Error: folder not found or not a directory: {folder}", file=sys.stderr)
@@ -2434,8 +2438,27 @@ def _handle_session_create(args: argparse.Namespace) -> int:
             return 1
         print(f"Wrote approved session plan to {plan_out}", file=sys.stderr)
 
-    # Approved: create one validated session archive per project in this invocation.
-    failures = 0
+    # Batch preflight (issue #7): every selected project is validated before
+    # the first archive write; any preflight failure (output collision, stale
+    # or invalid selected input, unavailable required tool) prevents all
+    # archive writes for this invocation.
+    preflight_errors = preflight_session_projects(plan.projects)
+    if preflight_errors:
+        for message in preflight_errors:
+            print(f"Preflight error: {message}", file=sys.stderr)
+        print(
+            "Session batch preflight failed; no archives were written "
+            "(fix the reported issues and re-run 'session create').",
+            file=sys.stderr,
+        )
+        return 1
+
+    # Approved: create one validated session archive per project in this
+    # invocation. Each archive is committed atomically and independently: a
+    # later failure keeps earlier completed archives in place and discards only
+    # the failed archive's temporary output.
+    failed: list[str] = []
+    created = 0
     for proj in plan.projects:
         try:
             archive = create_session_archive(
@@ -2443,16 +2466,21 @@ def _handle_session_create(args: argparse.Namespace) -> int:
             )
         except (BackupError, OSError) as exc:
             print(f"Error [{proj.project_id}]: {exc}", file=sys.stderr)
-            failures += 1
+            failed.append(proj.project_id)
             continue
+        created += 1
         print(
             f"Created session archive '{archive.name}' "
             f"({archive.stat().st_size} bytes, {len(proj.sources)} track(s)) at {archive}",
             file=sys.stderr,
         )
-    if failures:
+    if failed:
         print(
-            f"{failures} session project(s) failed; no archive was written for them.",
+            f"Partial failure: session archive creation failed for "
+            f"{', '.join(failed)} ({len(failed)} of {len(plan.projects)} "
+            f"project(s)). {created} archive(s) completed successfully and remain "
+            "in place; failed projects wrote no archive (each project is "
+            "committed independently).",
             file=sys.stderr,
         )
         return 1

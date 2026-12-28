@@ -800,6 +800,90 @@ def _build_track_entry(src: SessionSource) -> tuple[dict[str, Any], dict[str, An
     return entry, header
 
 
+def _preflight_source_errors(src: SessionSource, project_id: str) -> list[str]:
+    """Re-read one selected source and return error strings when it no longer
+    matches the reviewed plan (stale or invalid selected input)."""
+    try:
+        with src.path.open("rb") as fp:
+            header = _read_wav_headers(fp)
+    except (OSError, WavFormatError) as exc:
+        return [
+            f"project '{project_id}': {src.filename}: cannot re-read source "
+            f"during preflight: {exc}"
+        ]
+    digest = _hash_payload(src.path, int(header["data_offset"]), int(header["data_size"]))
+    if digest != src.fingerprint_sha256:
+        return [
+            f"project '{project_id}': {src.filename}: source audio changed since "
+            "plan review (SHA-256 mismatch); re-run 'session create' to review a "
+            "fresh plan"
+        ]
+    block_align = int(header["block_align"] or 0)
+    frames = int(header["data_size"]) // block_align if block_align > 0 else 0
+    errors: list[str] = []
+    if frames != src.num_frames:
+        errors.append(
+            f"project '{project_id}': {src.filename}: source frame count changed "
+            f"since plan review ({frames} != {src.num_frames}); re-run 'session create'"
+        )
+    for field, fresh, claimed in (
+        ("sample rate", int(header["sample_rate"]), src.sample_rate),
+        ("bit depth", int(header["bit_depth"]), src.bit_depth),
+        ("sample format", header["sample_format"], src.sample_format),
+        ("channel count", int(header["num_channels"]), src.num_channels),
+    ):
+        if fresh != claimed:
+            errors.append(
+                f"project '{project_id}': {src.filename}: {field} changed since "
+                f"plan review ({fresh} != {claimed}); re-run 'session create'"
+            )
+    return errors
+
+
+def preflight_session_projects(projects: list[SessionProject]) -> list[str]:
+    """Batch preflight (issue #7): validate every approved project before the
+    first archive write. Returns human-readable error strings; when the list is
+    non-empty the invocation must write no archives at all.
+
+    Checks across the whole batch: required MKVToolNix tools are available
+    (session archives are `.mka` only, never a silent fallback format), output
+    paths are unique within the batch and collide with no existing file, and
+    every selected source still matches the reviewed plan (fresh header read +
+    payload SHA-256 + frame count + format fields).
+    """
+    errors: list[str] = []
+    for tool in ("mkvmerge", "mkvextract"):
+        try:
+            _require_session_tool(tool)
+        except SessionArchiveError as exc:
+            errors.append(str(exc))
+    seen_outputs: dict[Path, str] = {}
+    for project in projects:
+        target = project.output_path
+        other = seen_outputs.get(target)
+        if other is not None:
+            errors.append(
+                f"project '{project.project_id}': output path collides with project "
+                f"'{other}': both target {target}"
+            )
+        else:
+            seen_outputs[target] = project.project_id
+        if target.exists():
+            errors.append(
+                f"project '{project.project_id}': refusing to overwrite existing "
+                f"session archive: {target} (session archives are never overwritten; "
+                "choose a fresh output directory)"
+            )
+        if not project.sources:
+            errors.append(
+                f"project '{project.project_id}' has no selected tracks to archive"
+            )
+            continue
+        for src in project.sources:
+            errors.extend(_preflight_source_errors(src, project.project_id))
+    return errors
+
+
 def create_session_archive(
     project: SessionProject,
     *,
