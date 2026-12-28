@@ -1085,9 +1085,17 @@ def _effective_config(args: argparse.Namespace) -> StlipSevenConfig:
     return load_config()
 
 
+def _resolve_threshold_db(args: argparse.Namespace, user_cfg: StlipSevenConfig) -> float:
+    """Resolve --threshold-db (explicit flag over saved config) and reject
+    non-finite values with the standard actionable message (ValueError)."""
+    value = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
+    if not math.isfinite(value):
+        raise ValueError(f"--threshold-db must be finite (got {value}).")
+    return value
+
+
 def _handle_extract(args: argparse.Namespace) -> int:
     user_cfg = _effective_config(args)
-    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
     profile = args.profile if args.profile is not None else user_cfg.profile
     raw_out_dir = args.output_dir if args.output_dir else user_cfg.stems_output_dir
     out_dir = Path(raw_out_dir).expanduser().resolve() if raw_out_dir else Path.home()
@@ -1096,8 +1104,7 @@ def _handle_extract(args: argparse.Namespace) -> int:
         track_names = _parse_track_names(args.track_name)
         if args.bpm is not None and (not math.isfinite(args.bpm) or not 5.0 <= args.bpm <= 990.0):
             raise ValueError(f"--bpm must be a finite number between 5.0 and 990.0 (got {args.bpm}).")
-        if not math.isfinite(threshold_db):
-            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
+        threshold_db = _resolve_threshold_db(args, user_cfg)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -1194,7 +1201,6 @@ def _handle_extract(args: argparse.Namespace) -> int:
 def _handle_convert(args: argparse.Namespace) -> int:
     user_cfg = _effective_config(args)
     daw = args.daw if args.daw is not None else user_cfg.daw
-    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
     profile = args.profile if args.profile is not None else user_cfg.profile
     raw_out_dir = args.output_dir if args.output_dir else user_cfg.output_dir
     out_dir = Path(raw_out_dir).expanduser().resolve() if raw_out_dir else Path.home()
@@ -1203,8 +1209,7 @@ def _handle_convert(args: argparse.Namespace) -> int:
         track_names = _parse_track_names(args.track_name)
         if args.bpm is not None and (not math.isfinite(args.bpm) or not 5.0 <= args.bpm <= 990.0):
             raise ValueError(f"--bpm must be a finite number between 5.0 and 990.0 (got {args.bpm}).")
-        if not math.isfinite(threshold_db):
-            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
+        threshold_db = _resolve_threshold_db(args, user_cfg)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -1369,23 +1374,16 @@ def _format_session_inspection(report: dict) -> str:
 
 def _handle_inspect(args: argparse.Namespace) -> int:
     user_cfg = _effective_config(args)
-    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
     profile = args.profile if args.profile is not None else user_cfg.profile
-    if not math.isfinite(threshold_db):
+    try:
+        threshold_db = _resolve_threshold_db(args, user_cfg)
+    except ValueError as exc:
         # Session archives derive active states under the current threshold, so
         # an invalid threshold fails actionably for every input kind.
         if args.json:
-            print(
-                json.dumps(
-                    {"error": f"--threshold-db must be finite (got {threshold_db})."},
-                    indent=2,
-                )
-            )
+            print(json.dumps({"error": str(exc)}, indent=2))
         else:
-            print(
-                f"Error: --threshold-db must be finite (got {threshold_db}).",
-                file=sys.stderr,
-            )
+            print(f"Error: {exc}", file=sys.stderr)
         return 1
     # Session archives dispatch by their session.json manifest (content-based,
     # never suffix alone) and are reported read-only; legacy paths are untouched.
@@ -1671,8 +1669,7 @@ def _handle_tp7(args: argparse.Namespace) -> int:
             return 0
 
         if action == "backup":
-            if not math.isfinite(threshold_db):
-                raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
+            threshold_db = _resolve_threshold_db(args, user_cfg)
             target_sel = args.tp7_target or args.file or "all"
             raw_dest = args.output_dir if args.output_dir else user_cfg.backup_output_dir
             dest_dir = Path(raw_dest).expanduser().resolve() if raw_dest else Path.home()
@@ -1788,15 +1785,13 @@ def _print_backup_result(res: BackupResult) -> None:
 
 def _handle_backup(args: argparse.Namespace) -> int:
     user_cfg = _effective_config(args)
-    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
     backup_format = args.format if args.format is not None else user_cfg.backup_format
     profile = args.profile if args.profile is not None else user_cfg.profile
     raw_out_dir = args.output_dir if args.output_dir else user_cfg.backup_output_dir
     resolved_out_dir = Path(raw_out_dir).expanduser().resolve() if raw_out_dir else Path.home()
 
     try:
-        if not math.isfinite(threshold_db):
-            raise ValueError(f"--threshold-db must be finite (got {threshold_db}).")
+        threshold_db = _resolve_threshold_db(args, user_cfg)
         track_names = _parse_track_names(args.track_name)
     except ValueError as exc:
         if args.json:
@@ -2376,9 +2371,10 @@ def _handle_session_create(args: argparse.Namespace) -> int:
         print("Error: --edit and --yes are mutually exclusive.", file=sys.stderr)
         return 2
     user_cfg = _effective_config(args)
-    threshold_db = args.threshold_db if args.threshold_db is not None else user_cfg.threshold_db
-    if not math.isfinite(threshold_db):
-        print(f"Error: --threshold-db must be finite (got {threshold_db}).", file=sys.stderr)
+    try:
+        threshold_db = _resolve_threshold_db(args, user_cfg)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 2
     raw_out = args.output_dir if args.output_dir else user_cfg.backup_output_dir
     output_dir = Path(raw_out).expanduser().resolve() if raw_out else Path.home()
