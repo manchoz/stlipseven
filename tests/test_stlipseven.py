@@ -23,6 +23,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import NamedTuple
 from unittest import mock
 
 from stlipseven.audio import (
@@ -347,6 +348,31 @@ def _wav_raw_metadata_chunks(path: Path) -> dict[bytes, list[bytes]]:
             found.setdefault(cid, []).append(raw[pos : pos + 8 + csize])
         pos += 8 + csize + (csize & 1)
     return found
+
+
+class _Source(NamedTuple):
+    """One synthetic source track in the issue #9 format matrix."""
+
+    path: Path
+    channels: int
+    layout: str
+
+
+def _assert_track_format(
+    testcase: unittest.TestCase,
+    track: dict,
+    source: _Source,
+    *,
+    sample_rate: int,
+    bit_depth: int,
+    frame_count: int,
+) -> None:
+    """Assert a manifest/restore/sidecar track entry matches its source format."""
+    testcase.assertEqual(track["layout"], source.layout)
+    testcase.assertEqual(track["channels"], source.channels)
+    testcase.assertEqual(track["sample_rate"], sample_rate)
+    testcase.assertEqual(track["bit_depth"], bit_depth)
+    testcase.assertEqual(track["frame_count"], frame_count)
 
 
 def _wav_expected_peak_dbfs(path: Path) -> float:
@@ -3210,8 +3236,8 @@ class TestStlipSeven(unittest.TestCase):
                         frames=frames,
                     )
                     sources = {
-                        "Track 1": (root / "P_1.WAV", 1, "mono"),
-                        "Track 3-4": (root / "P_3-4.WAV", 2, "stereo"),
+                        "Track 1": _Source(root / "P_1.WAV", 1, "mono"),
+                        "Track 3-4": _Source(root / "P_3-4.WAV", 2, "stereo"),
                     }
                     archive = self._create_session_archive(
                         root, self.tmp_dir / f"matrix_out_{tag}", prefix="P"
@@ -3229,13 +3255,15 @@ class TestStlipSeven(unittest.TestCase):
                     self.assertEqual(manifest["frame_count"], frames)
                     self.assertEqual(len(manifest["tracks"]), 2)
                     by_name = {t["logical_name"]: t for t in manifest["tracks"]}
-                    for name, (_src, channels, layout) in sources.items():
-                        t = by_name[name]
-                        self.assertEqual(t["layout"], layout)
-                        self.assertEqual(t["channels"], channels)
-                        self.assertEqual(t["sample_rate"], rate)
-                        self.assertEqual(t["bit_depth"], bit_depth)
-                        self.assertEqual(t["frame_count"], frames)
+                    for name, source in sources.items():
+                        _assert_track_format(
+                            self,
+                            by_name[name],
+                            source,
+                            sample_rate=rate,
+                            bit_depth=bit_depth,
+                            frame_count=frames,
+                        )
 
                     # Restore: sample-exact payloads, preserved format fields,
                     # and byte-identical BWF metadata at every rate/depth.
@@ -3250,19 +3278,33 @@ class TestStlipSeven(unittest.TestCase):
                     self.assertEqual(rc, 0, err)
                     restored = {t["logical_name"]: t for t in json.loads(out)["tracks"]}
                     self.assertEqual(set(restored), set(sources))
-                    for name, (src, channels, layout) in sources.items():
+                    # Guard against a vacuous None == None bext comparison: the
+                    # fixture must actually emit a bext chunk for every source.
+                    src_bext = {
+                        name: _wav_raw_metadata_chunks(source.path).get(b"bext")
+                        for name, source in sources.items()
+                    }
+                    for name, bext in src_bext.items():
+                        self.assertTrue(bext, f"fixture {name} emitted no bext chunk")
+                    for name, source in sources.items():
                         t = restored[name]
-                        self.assertEqual(t["layout"], layout)
-                        self.assertEqual(t["channels"], channels)
-                        self.assertEqual(t["sample_rate"], rate)
-                        self.assertEqual(t["bit_depth"], bit_depth)
-                        self.assertEqual(t["frame_count"], frames)
+                        _assert_track_format(
+                            self,
+                            t,
+                            source,
+                            sample_rate=rate,
+                            bit_depth=bit_depth,
+                            frame_count=frames,
+                        )
                         wav = Path(t["restored_path"])
-                        self.assertEqual(_wav_fmt_fields(wav), (channels, rate, bit_depth))
-                        self.assertEqual(_wav_payload_bytes(wav), _wav_payload_bytes(src))
                         self.assertEqual(
-                            _wav_raw_metadata_chunks(wav).get(b"bext"),
-                            _wav_raw_metadata_chunks(src).get(b"bext"),
+                            _wav_fmt_fields(wav), (source.channels, rate, bit_depth)
+                        )
+                        self.assertEqual(
+                            _wav_payload_bytes(wav), _wav_payload_bytes(source.path)
+                        )
+                        self.assertEqual(
+                            _wav_raw_metadata_chunks(wav).get(b"bext"), src_bext[name]
                         )
 
                     # Extract: stems are sample-exact with real mono/stereo
@@ -3280,24 +3322,31 @@ class TestStlipSeven(unittest.TestCase):
                     sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
                     stems = {t["logical_name"]: t for t in sidecar["tracks"]}
                     self.assertEqual(set(stems), set(sources))
-                    for name, (src, channels, layout) in sources.items():
+                    for name, source in sources.items():
                         t = stems[name]
-                        self.assertEqual(t["layout"], layout)
-                        self.assertEqual(t["channels"], channels)
-                        self.assertEqual(t["sample_rate"], rate)
-                        self.assertEqual(t["bit_depth"], bit_depth)
-                        self.assertEqual(t["frame_count"], frames)
+                        _assert_track_format(
+                            self,
+                            t,
+                            source,
+                            sample_rate=rate,
+                            bit_depth=bit_depth,
+                            frame_count=frames,
+                        )
                         self.assertIs(t["extracted"], True)
                         stem = dest / t["filename"]
                         self.assertTrue(stem.is_file(), name)
-                        self.assertEqual(_wav_fmt_fields(stem), (channels, rate, bit_depth))
-                        self.assertEqual(_wav_payload_bytes(stem), _wav_payload_bytes(src))
+                        self.assertEqual(
+                            _wav_fmt_fields(stem), (source.channels, rate, bit_depth)
+                        )
+                        self.assertEqual(
+                            _wav_payload_bytes(stem), _wav_payload_bytes(source.path)
+                        )
 
     @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
     def test_session_topology_matrix_end_to_end(self) -> None:
         """Issue #9: sparse numbering, silent tracks, all-silent sessions, and
-        reviewed MIX inclusion survive the full create -> restore -> extract
-        vertical. Silent logical tracks are never dropped; mono stays mono.
+        reviewed MIX inclusion/exclusion survive the full create -> restore ->
+        extract vertical. Silent logical tracks are never dropped; mono stays mono.
         """
         # Sparse numbering (tracks 1 and 5) + a silent track, end to end.
         root = self.tmp_dir / "sparse_src"
@@ -3322,9 +3371,11 @@ class TestStlipSeven(unittest.TestCase):
             _wav_payload_bytes(Path(by_id["track-1"]["restored_path"])),
             _wav_payload_bytes(root / "S_1.WAV"),
         )
-        # The silent track is restored, not dropped: exact digital zero kept.
+        # The silent track is restored, not dropped: payload matches the
+        # digital-zero source exactly (no hardcoded fixture defaults).
         self.assertEqual(
-            _wav_payload_bytes(Path(by_id["track-5"]["restored_path"])), b"\x00" * (1000 * 3)
+            _wav_payload_bytes(Path(by_id["track-5"]["restored_path"])),
+            _wav_payload_bytes(root / "S_5.WAV"),
         )
 
         rc, out, err = _run_cli_session(
@@ -3340,7 +3391,9 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIs(tracks["Track 5"]["active"], False)
         self.assertIs(tracks["Track 5"]["extracted"], True)  # silent not dropped
         self.assertEqual(_wav_fmt_fields(dest / "Track 1.wav"), (1, 44100, 24))  # mono stays mono
-        self.assertEqual(_wav_payload_bytes(dest / "Track 5.wav"), b"\x00" * (1000 * 3))
+        self.assertEqual(
+            _wav_payload_bytes(dest / "Track 5.wav"), _wav_payload_bytes(root / "S_5.WAV")
+        )
 
         # All-silent session: restore preserves every track as digital zero.
         root2 = self.tmp_dir / "allsilent_src"
@@ -3355,9 +3408,12 @@ class TestStlipSeven(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         result2 = json.loads(out)
         self.assertEqual(result2["track_count"], 2)
+        sources2 = {"track-1": root2 / "Z_1.WAV", "track-2": root2 / "Z_2.WAV"}
         for t in result2["tracks"]:
+            # Every track restored bit-exactly from its digital-zero source.
             self.assertEqual(
-                _wav_payload_bytes(Path(t["restored_path"])), b"\x00" * (1000 * 3)
+                _wav_payload_bytes(Path(t["restored_path"])),
+                _wav_payload_bytes(sources2[t["track_id"]]),
             )
 
         # Reviewed MIX inclusion flows through restore and extract like any
@@ -3403,6 +3459,32 @@ class TestStlipSeven(unittest.TestCase):
             _wav_payload_bytes(dest3 / "MIX.wav"),
             _wav_payload_bytes(root3 / "260924_0038_MIX.WAV"),
         )
+
+        # Default create excludes the recorder MIX; the exclusion must survive
+        # restore and extract too (no MIX track, WAV, or sidecar entry).
+        excl_archive = self._create_session_archive(
+            root3, self.tmp_dir / "mixexcl_out", prefix="260924_0038"
+        )
+        rc, out, err = _run_cli_session(
+            ["restore", str(excl_archive), "-o", str(self.tmp_dir / "mixexcl_restore"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result4 = json.loads(out)
+        self.assertEqual(result4["track_count"], 3)
+        self.assertNotIn("MIX", {t["logical_name"] for t in result4["tracks"]})
+
+        rc, out, err = _run_cli_session(
+            ["extract", str(excl_archive), "-o", str(self.tmp_dir / "mixexcl_stems"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        dest4 = (self.tmp_dir / "mixexcl_stems" / "260924_0038").resolve()
+        self.assertFalse((dest4 / "MIX.wav").exists())
+        sidecar4 = json.loads((dest4 / "stems.json").read_text(encoding="utf-8"))
+        tracks4 = {t["logical_name"]: t for t in sidecar4["tracks"]}
+        self.assertEqual(len(tracks4), 3)
+        self.assertNotIn("MIX", tracks4)
 
     def test_session_create_mixed_time_reference_override(self) -> None:
         """Issue #9: a mix of unset + present BWF time references fails closed
