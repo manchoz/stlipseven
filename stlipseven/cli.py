@@ -802,6 +802,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_repack = subparsers.add_parser(
         "repack",
         help="Translate backups or WAV recordings losslessly between .mka, .tp7/ (flac), .wv, and .wav.",
+        description=(
+            "Translate backups or WAV recordings losslessly between .mka, .tp7/ (flac), .wv, and .wav.\n"
+            "Session archives (.mka carrying a session.json manifest) are not repackable in v1:\n"
+            "use 'stlipseven inspect', 'stlipseven restore', or 'stlipseven extract' on them instead."
+        ),
     )
     p_repack.add_argument(
         "source",
@@ -2138,7 +2143,12 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
             ("Discover recorder projects and review the session plan (writes nothing without approval)", "stlipseven session create ./recordings"),
             ("Review the plan with an explicit output directory", "stlipseven session create ./recordings -o ./backups"),
             ("Accept the plan and create session archives non-interactively", "stlipseven session create ./recordings --yes"),
+            ("Reviewed edits: open the plan in $EDITOR, revalidate, then confirm (interactive TTY only)", "stlipseven session create ./recordings --edit"),
+            ("Preserve the final approved plan (including all edits) as JSON for audit", "stlipseven session create ./recordings --yes --plan-out ./backups/plan.json"),
+            ("Set the creation-time silence threshold and explicit tempo track", "stlipseven session create ./recordings --yes --threshold-db -60 --tempo-track 2"),
             ("Inspect a session archive (read-only, dispatched by its session.json manifest)", "stlipseven inspect backups/260924_0038.mka"),
+            ("Restore a session archive as one separate WAV per logical track", "stlipseven restore ./backups/260924_0038.mka"),
+            ("Extract every logical track as a sample-exact stem + session-aware stems.json", "stlipseven extract ./backups/260924_0038.mka -o ./stems"),
         ),
     ),
 }
