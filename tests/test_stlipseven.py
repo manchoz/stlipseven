@@ -553,13 +553,21 @@ def _session_invalid_plan(testcase: unittest.TestCase, setup, prefix: str) -> di
     """Build an invalid session project in a fresh dir; assert it fails closed.
 
     Returns the first project dict from the displayed plan. Shared by the
-    topology and alignment/envelope/originator rejection tests.
+    topology and alignment/envelope/originator rejection tests. The explicit
+    `-o` output dir confinement proves rejection leaves no unintended archives
+    (issue #9: every rejection fails cleanly, without raw tracebacks).
     """
     folder = Path(tempfile.mkdtemp(prefix=prefix, dir=testcase.tmp_dir))
     setup(folder)
-    rc, out, _ = _run_cli_session(["session", "create", str(folder)], stdin=io.StringIO(""))
+    out_dir = folder.with_name(folder.name + "_out")
+    rc, out, err = _run_cli_session(
+        ["session", "create", str(folder), "-o", str(out_dir)], stdin=io.StringIO("")
+    )
     testcase.assertNotEqual(rc, 0)
+    testcase.assertNotIn("Traceback", err)
     testcase.assertEqual(list(folder.rglob("*.mka")), [])
+    existing = list(out_dir.rglob("*.mka")) if out_dir.exists() else []
+    testcase.assertEqual(existing, [])
     return json.loads(out)["projects"][0]
 
 
@@ -3168,6 +3176,270 @@ class TestStlipSeven(unittest.TestCase):
         dest = (self.tmp_dir / "flags_thr" / "260924_0038").resolve()
         sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
         self.assertEqual(sidecar["active_threshold_db"], -60.0)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_format_matrix_end_to_end(self) -> None:
+        """Issue #9: the full input format matrix — 16/24-bit integer PCM at
+        44.1/48/96/192 kHz, mono and stereo — passes through create, inspect,
+        restore, and extract sample-exactly with preserved channel counts.
+
+        Every expectation derives from independently written synthetic WAVs and
+        test-side RIFF walks (no StlipSeven parsing code), exercised only
+        through the public CLI.
+        """
+        frames = 256
+        for rate in (44100, 48000, 96000, 192000):
+            for bit_depth in (16, 24):
+                with self.subTest(sample_rate=rate, bit_depth=bit_depth):
+                    tag = f"{rate}_{bit_depth}"
+                    root = self.tmp_dir / f"matrix_{tag}"
+                    root.mkdir()
+                    # One mono track + one stereo pair: both layouts per combo.
+                    _write_x8_wav(
+                        root / "P_1.WAV",
+                        channels=1,
+                        sample_rate=rate,
+                        bit_depth=bit_depth,
+                        frames=frames,
+                    )
+                    _write_x8_wav(
+                        root / "P_3-4.WAV",
+                        channels=2,
+                        sample_rate=rate,
+                        bit_depth=bit_depth,
+                        frames=frames,
+                    )
+                    sources = {
+                        "Track 1": (root / "P_1.WAV", 1, "mono"),
+                        "Track 3-4": (root / "P_3-4.WAV", 2, "stereo"),
+                    }
+                    archive = self._create_session_archive(
+                        root, self.tmp_dir / f"matrix_out_{tag}", prefix="P"
+                    )
+
+                    # Inspect: the manifest carries the exact format per track.
+                    rc, out, err = _run_cli_session(
+                        ["inspect", str(archive), "--json"], stdin=io.StringIO("")
+                    )
+                    self.assertEqual(rc, 0, err)
+                    manifest = json.loads(out)["manifest"]
+                    self.assertEqual(manifest["schema_version"], 3)
+                    self.assertEqual(manifest["sample_rate"], rate)
+                    self.assertEqual(manifest["bit_depth"], bit_depth)
+                    self.assertEqual(manifest["frame_count"], frames)
+                    self.assertEqual(len(manifest["tracks"]), 2)
+                    by_name = {t["logical_name"]: t for t in manifest["tracks"]}
+                    for name, (_src, channels, layout) in sources.items():
+                        t = by_name[name]
+                        self.assertEqual(t["layout"], layout)
+                        self.assertEqual(t["channels"], channels)
+                        self.assertEqual(t["sample_rate"], rate)
+                        self.assertEqual(t["bit_depth"], bit_depth)
+                        self.assertEqual(t["frame_count"], frames)
+
+                    # Restore: sample-exact payloads, preserved format fields,
+                    # and byte-identical BWF metadata at every rate/depth.
+                    rc, out, err = _run_cli_session(
+                        [
+                            "restore", str(archive),
+                            "-o", str(self.tmp_dir / f"matrix_restore_{tag}"),
+                            "--json",
+                        ],
+                        stdin=io.StringIO(""),
+                    )
+                    self.assertEqual(rc, 0, err)
+                    restored = {t["logical_name"]: t for t in json.loads(out)["tracks"]}
+                    self.assertEqual(set(restored), set(sources))
+                    for name, (src, channels, layout) in sources.items():
+                        t = restored[name]
+                        self.assertEqual(t["layout"], layout)
+                        self.assertEqual(t["channels"], channels)
+                        self.assertEqual(t["sample_rate"], rate)
+                        self.assertEqual(t["bit_depth"], bit_depth)
+                        self.assertEqual(t["frame_count"], frames)
+                        wav = Path(t["restored_path"])
+                        self.assertEqual(_wav_fmt_fields(wav), (channels, rate, bit_depth))
+                        self.assertEqual(_wav_payload_bytes(wav), _wav_payload_bytes(src))
+                        self.assertEqual(
+                            _wav_raw_metadata_chunks(wav).get(b"bext"),
+                            _wav_raw_metadata_chunks(src).get(b"bext"),
+                        )
+
+                    # Extract: stems are sample-exact with real mono/stereo
+                    # layouts (mono never duplicated into stereo).
+                    rc, out, err = _run_cli_session(
+                        [
+                            "extract", str(archive),
+                            "-o", str(self.tmp_dir / f"matrix_stems_{tag}"),
+                            "--json",
+                        ],
+                        stdin=io.StringIO(""),
+                    )
+                    self.assertEqual(rc, 0, err)
+                    dest = (self.tmp_dir / f"matrix_stems_{tag}" / "P").resolve()
+                    sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
+                    stems = {t["logical_name"]: t for t in sidecar["tracks"]}
+                    self.assertEqual(set(stems), set(sources))
+                    for name, (src, channels, layout) in sources.items():
+                        t = stems[name]
+                        self.assertEqual(t["layout"], layout)
+                        self.assertEqual(t["channels"], channels)
+                        self.assertEqual(t["sample_rate"], rate)
+                        self.assertEqual(t["bit_depth"], bit_depth)
+                        self.assertEqual(t["frame_count"], frames)
+                        self.assertIs(t["extracted"], True)
+                        stem = dest / t["filename"]
+                        self.assertTrue(stem.is_file(), name)
+                        self.assertEqual(_wav_fmt_fields(stem), (channels, rate, bit_depth))
+                        self.assertEqual(_wav_payload_bytes(stem), _wav_payload_bytes(src))
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_topology_matrix_end_to_end(self) -> None:
+        """Issue #9: sparse numbering, silent tracks, all-silent sessions, and
+        reviewed MIX inclusion survive the full create -> restore -> extract
+        vertical. Silent logical tracks are never dropped; mono stays mono.
+        """
+        # Sparse numbering (tracks 1 and 5) + a silent track, end to end.
+        root = self.tmp_dir / "sparse_src"
+        root.mkdir()
+        _write_x8_wav(root / "S_1.WAV", channels=1)
+        _write_x8_wav(root / "S_5.WAV", channels=1, silent=True)
+        archive = self._create_session_archive(root, self.tmp_dir / "sparse_out", prefix="S")
+
+        rc, out, err = _run_cli_session(
+            ["restore", str(archive), "-o", str(self.tmp_dir / "sparse_restore"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["track_count"], 2)
+        by_id = {t["track_id"]: t for t in result["tracks"]}
+        # Numbering is preserved (no renumbering into a dense 1..N range).
+        self.assertEqual(set(by_id), {"track-1", "track-5"})
+        self.assertEqual(by_id["track-1"]["logical_name"], "Track 1")
+        self.assertEqual(by_id["track-5"]["logical_name"], "Track 5")
+        self.assertEqual(
+            _wav_payload_bytes(Path(by_id["track-1"]["restored_path"])),
+            _wav_payload_bytes(root / "S_1.WAV"),
+        )
+        # The silent track is restored, not dropped: exact digital zero kept.
+        self.assertEqual(
+            _wav_payload_bytes(Path(by_id["track-5"]["restored_path"])), b"\x00" * (1000 * 3)
+        )
+
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "sparse_stems"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        dest = (self.tmp_dir / "sparse_stems" / "S").resolve()
+        sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
+        tracks = {t["logical_name"]: t for t in sidecar["tracks"]}
+        self.assertEqual(set(tracks), {"Track 1", "Track 5"})
+        self.assertIs(tracks["Track 1"]["active"], True)
+        self.assertIs(tracks["Track 5"]["active"], False)
+        self.assertIs(tracks["Track 5"]["extracted"], True)  # silent not dropped
+        self.assertEqual(_wav_fmt_fields(dest / "Track 1.wav"), (1, 44100, 24))  # mono stays mono
+        self.assertEqual(_wav_payload_bytes(dest / "Track 5.wav"), b"\x00" * (1000 * 3))
+
+        # All-silent session: restore preserves every track as digital zero.
+        root2 = self.tmp_dir / "allsilent_src"
+        root2.mkdir()
+        _write_x8_wav(root2 / "Z_1.WAV", channels=1, silent=True)
+        _write_x8_wav(root2 / "Z_2.WAV", channels=1, silent=True)
+        archive2 = self._create_session_archive(root2, self.tmp_dir / "allsilent_out", prefix="Z")
+        rc, out, err = _run_cli_session(
+            ["restore", str(archive2), "-o", str(self.tmp_dir / "allsilent_restore"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result2 = json.loads(out)
+        self.assertEqual(result2["track_count"], 2)
+        for t in result2["tracks"]:
+            self.assertEqual(
+                _wav_payload_bytes(Path(t["restored_path"])), b"\x00" * (1000 * 3)
+            )
+
+        # Reviewed MIX inclusion flows through restore and extract like any
+        # other logical track (not just via mutated-manifest fixtures).
+        root3 = self.tmp_dir / "mixchain_src"
+        self._make_valid_x8_project(root3)
+        mix_out = self.tmp_dir / "mixchain_out"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root3), "-o", str(mix_out), "--edit"],
+            "include-mix",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 0, err)
+        mix_archive = mix_out / "260924_0038.mka"
+        self.assertTrue(mix_archive.is_file(), err)
+
+        rc, out, err = _run_cli_session(
+            ["restore", str(mix_archive), "-o", str(self.tmp_dir / "mixchain_restore"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result3 = json.loads(out)
+        self.assertEqual(result3["track_count"], 4)
+        mix_track = next(t for t in result3["tracks"] if t["logical_name"] == "MIX")
+        self.assertEqual(Path(mix_track["restored_path"]).name, "260924_0038_MIX.WAV")
+        self.assertEqual(
+            _wav_payload_bytes(Path(mix_track["restored_path"])),
+            _wav_payload_bytes(root3 / "260924_0038_MIX.WAV"),
+        )
+
+        rc, out, err = _run_cli_session(
+            ["extract", str(mix_archive), "-o", str(self.tmp_dir / "mixchain_stems"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        dest3 = (self.tmp_dir / "mixchain_stems" / "260924_0038").resolve()
+        self.assertTrue((dest3 / "MIX.wav").is_file())
+        sidecar3 = json.loads((dest3 / "stems.json").read_text(encoding="utf-8"))
+        tracks3 = {t["logical_name"]: t for t in sidecar3["tracks"]}
+        self.assertEqual(len(tracks3), 4)
+        self.assertIs(tracks3["MIX"]["extracted"], True)
+        self.assertEqual(
+            _wav_payload_bytes(dest3 / "MIX.wav"),
+            _wav_payload_bytes(root3 / "260924_0038_MIX.WAV"),
+        )
+
+    def test_session_create_mixed_time_reference_override(self) -> None:
+        """Issue #9: a mix of unset + present BWF time references fails closed
+        automatically and is approvable only through the reviewed common-start
+        override (present references must still agree with each other)."""
+        root = self.tmp_dir / "mixed_tr"
+        root.mkdir()
+        _write_x8_wav(root / "P_1.WAV", channels=1, time_ref=0)  # recorder left unset
+        _write_x8_wav(root / "P_2.WAV", channels=1, time_ref=100)  # present
+        out_dir = self.tmp_dir / "mixed_tr_out"
+
+        # Without the override: fail closed, no archives, no raw traceback.
+        rc, _, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("missing BWF time reference", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(out_dir.exists())
+
+        # The reviewed common-start override excuses the unset reference; the
+        # single present reference is preserved as the project time reference.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "common-start-override",
+            _TtyInput("y\n"),
+        )
+        self._assert_approval_rc(rc, err, out_dir)
+        if is_mka_supported():
+            rc, out, _ = _run_cli_session(
+                ["inspect", str(out_dir / "P.mka"), "--json"], stdin=io.StringIO("")
+            )
+            self.assertEqual(rc, 0)
+            alignment = json.loads(out)["manifest"]["alignment"]
+            self.assertEqual(alignment["strategy"], "common-start-override")
+            self.assertEqual(alignment["bwf_time_reference_samples"], 100)
 
     def test_extract_active_only_rejected_for_legacy_sources(self) -> None:
         """--active-only is session-only; legacy extraction and its sidecar are unchanged."""
