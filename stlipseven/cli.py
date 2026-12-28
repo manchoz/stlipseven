@@ -675,7 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tp7.add_argument(
         "--force",
         action="store_true",
-        help="For 'backup': re-compress even if an up-to-date backup already exists on disk.",
+        help="For 'backup': re-compress even if an up-to-date backup already exists on disk, or overwrite an existing non-matching file at the target path.",
     )
     p_tp7.add_argument(
         "--flat",
@@ -776,7 +776,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument(
         "--force",
         action="store_true",
-        help="Re-compress even if an up-to-date backup already exists.",
+        help="Re-compress even if an up-to-date backup already exists, or overwrite an existing non-matching file at the target path.",
     )
     p_backup.add_argument("--json", action="store_true", help="Output backup result(s) as JSON.")
 
@@ -797,6 +797,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output WAV path or directory for backups (default: next to the backup with the original filename); for session archives, the output directory (default: a new <project>_restored/ next to the archive).",
     )
     p_restore.add_argument("--json", action="store_true", help="Output restore result as JSON.")
+    p_restore.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing output file (legacy backups only; session archives always refuse to overwrite).",
+    )
 
     # 3d. `repack` subcommand (lossless format-to-format translation)
     p_repack = subparsers.add_parser(
@@ -839,7 +844,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_repack.add_argument(
         "--force",
         action="store_true",
-        help="Overwrite existing target files/bundles.",
+        help="Overwrite existing target files/bundles, including targets that are not valid repacks of the source.",
     )
     p_repack.add_argument(
         "--delete-source",
@@ -1919,6 +1924,7 @@ def _handle_restore(args: argparse.Namespace) -> int:
         res: RestoreResult = restore_backup(
             backup_path=args.backup_path,
             output_path=args.output,
+            force=bool(args.force),
             on_stage=None if args.json else (lambda msg: print(f"-> {msg}")),
         )
         if args.json:

@@ -95,6 +95,16 @@ def publish_no_clobber(
             raise BackupError(f"Failed to publish '{target}': {replace_exc}") from replace_exc
 
 
+def _no_clobber_error(target: Path) -> BackupError:
+    """Refusal raised when a legacy publish target already exists (issue #24).
+
+    Used as the *error* callable for `publish_no_clobber` on legacy backup/restore
+    publish sites; the pre-encoding refusal in `backup_wav_file`/`restore_backup`
+    fires first in the normal case, so this covers publish-time races.
+    """
+    return BackupError(f"Refusing to overwrite existing target '{target}': pass --force to overwrite or choose a fresh output path.")
+
+
 # ---------------------------------------------------------------------------
 # Codec & Tool Discovery
 # ---------------------------------------------------------------------------
@@ -802,21 +812,29 @@ def backup_wav_file(
     orig_size = src.stat().st_size
     source_label = tp7_file.display_path if tp7_file is not None else str(src)
 
-    if not force:
+    def _skip_existing(path: Path, fmt: BackupFormat) -> BackupResult | None:
+        """Return a skipped result when a valid matching backup exists at `path` (never when force)."""
+        if force:
+            return None
         existing = check_existing_backup(
-            target_path,
-            backup_format=backup_format,
+            path,
+            backup_format=fmt,
             expected_original_size=orig_size,
             include_silent=include_silent,
             source_label=source_label,
             tp7_file=tp7_file,
         )
-        if existing is not None:
-            if on_stage:
-                on_stage(f"Skipping '{Path(src_name).name}' (already backed up at {target_path.name})")
-            if on_progress:
-                on_progress(1.0)
-            return existing
+        if existing is None:
+            return None
+        if on_stage:
+            on_stage(f"Skipping '{Path(src_name).name}' (already backed up at {path.name})")
+        if on_progress:
+            on_progress(1.0)
+        return existing
+
+    skipped = _skip_existing(target_path, backup_format)
+    if skipped is not None:
+        return skipped
 
     if on_stage:
         on_stage(f"Analyzing '{src.name}' for lossless {backup_format.upper()} backup...")
@@ -839,6 +857,19 @@ def backup_wav_file(
             backup_format=backup_format,
             preserve_subfolders=preserve_subfolders,
         )
+        # The fallback retargeted the archive: re-run the skip check on the new target.
+        skipped = _skip_existing(target_path, backup_format)
+        if skipped is not None:
+            return skipped
+
+    if not force and target_path.exists():
+        # Issue #24: an existing target that is not a valid matching backup (foreign file,
+        # session archive, or a backup made with different settings) is refused instead of
+        # being silently overwritten; --force explicitly overrides the refusal.
+        raise BackupError(
+            f"Refusing to overwrite existing target '{target_path}': it is not a valid matching "
+            f"{backup_format} backup of '{src.name}'. Choose a fresh output directory or pass --force to overwrite."
+        )
 
     if backup_format == "wv":
         if on_stage:
@@ -847,7 +878,10 @@ def backup_wav_file(
         try:
             encode_wav_to_wv(src, tmp_wv)
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_wv.replace(target_path)
+            if force:
+                tmp_wv.replace(target_path)
+            else:
+                publish_no_clobber(tmp_wv, target_path, _no_clobber_error)
         finally:
             tmp_wv.unlink(missing_ok=True)
         if on_progress:
@@ -978,16 +1012,25 @@ def backup_wav_file(
             tmp_mka = target_path.with_name(f".{target_path.name}.tmp")
             try:
                 _mux_mka(stem_tracks, staging_dir / "manifest.json", tmp_mka)
-                if target_path.is_dir():
-                    shutil.rmtree(target_path)
-                tmp_mka.replace(target_path)
+                if force:
+                    if target_path.is_dir():
+                        shutil.rmtree(target_path)
+                    tmp_mka.replace(target_path)
+                else:
+                    publish_no_clobber(tmp_mka, target_path, _no_clobber_error)
             finally:
                 tmp_mka.unlink(missing_ok=True)
             shutil.rmtree(staging_dir, ignore_errors=True)
         else:
-            if target_path.exists():
-                shutil.rmtree(target_path)
-            staging_dir.rename(target_path)
+            if force:
+                if target_path.exists():
+                    shutil.rmtree(target_path)
+                staging_dir.rename(target_path)
+            else:
+                if target_path.exists():
+                    # Race-only: the pre-encoding refusal already fired for this target.
+                    raise _no_clobber_error(target_path)
+                staging_dir.rename(target_path)
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
@@ -1124,10 +1167,16 @@ def restore_backup(
     backup_path: str | Path,
     output_path: str | Path | None = None,
     *,
+    force: bool = False,
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[float], None] | None = None,
 ) -> RestoreResult:
-    """Restore a `.tp7/` backup bundle or `.wv` archive back into a multitrack `.wav` file."""
+    """Restore a `.tp7/` backup bundle or `.wv` archive back into a multitrack `.wav` file.
+
+    Issue #24: an existing output file is refused unless `force` is set (session
+    archives never reach this function — they restore through `restore_session_archive`,
+    which always refuses to overwrite).
+    """
     resolved = resolve_backup_path(backup_path)
     if resolved is None:
         raise BackupError(
@@ -1150,12 +1199,19 @@ def restore_backup(
     if bkp_fmt == "wv":
         default_name = f"{bkp_path.stem}.wav"
         dest_wav = _resolve_dest(default_name)
+        if not force and dest_wav.exists():
+            raise BackupError(
+                f"Refusing to overwrite existing file '{dest_wav}'. Choose a fresh output path or pass --force to overwrite."
+            )
         if on_stage:
             on_stage(f"Unpacking WavPack backup '{bkp_path.name}' -> '{dest_wav.name}'...")
         tmp_wav = dest_wav.with_name(f".{dest_wav.name}.tmp")
         try:
             decode_wv_to_wav(bkp_path, tmp_wav)
-            tmp_wav.replace(dest_wav)
+            if force:
+                tmp_wav.replace(dest_wav)
+            else:
+                publish_no_clobber(tmp_wav, dest_wav, _no_clobber_error)
         finally:
             tmp_wav.unlink(missing_ok=True)
         with open(dest_wav, "rb") as fp:
@@ -1183,6 +1239,10 @@ def restore_backup(
     if not source_filename.lower().endswith(".wav"):
         source_filename = f"{source_filename}.wav"
     dest_wav = _resolve_dest(source_filename)
+    if not force and dest_wav.exists():
+        raise BackupError(
+            f"Refusing to overwrite existing file '{dest_wav}'. Choose a fresh output path or pass --force to overwrite."
+        )
 
     num_channels = int(manifest["num_channels"])
     sample_rate = int(manifest["sample_rate"])
@@ -1279,7 +1339,10 @@ def restore_backup(
                 if trailer_bytes:
                     out_fp.write(trailer_bytes)
 
-            tmp_wav.replace(dest_wav)
+            if force:
+                tmp_wav.replace(dest_wav)
+            else:
+                publish_no_clobber(tmp_wav, dest_wav, _no_clobber_error)
         finally:
             for _l, _r, fp_stem, _ba in decoded_sources:
                 fp_stem.close()
@@ -1861,7 +1924,6 @@ def repack_backup(
     src_size = _path_size_bytes(src_path)
 
     dest_dir = Path(output_dir).expanduser().resolve() if output_dir is not None else src_path.parent
-    dest_dir.mkdir(parents=True, exist_ok=True)
 
     safe_stem = sanitize_path_component(src_path.stem, fallback="TP7_Recording")
     ext = {"flac": ".tp7", "wv": ".wv", "mka": ".mka", "wav": ".wav"}[to_format]
@@ -1893,6 +1955,15 @@ def repack_backup(
             skipped=True,
             deleted_source=False,
         )
+
+    if not force and target_path.exists():
+        # Issue #24: an existing target that failed verification is refused instead of
+        # being silently overwritten; --force explicitly overrides the refusal.
+        raise BackupError(
+            f"Refusing to overwrite existing target '{target_path}': it is not a valid {to_format} repack of "
+            f"'{src_path.name}'. Choose a fresh output directory or pass --force to overwrite."
+        )
+    dest_dir.mkdir(parents=True, exist_ok=True)
 
     fast_path = False
     if src_fmt == "flac" and to_format == "mka":
@@ -1928,6 +1999,7 @@ def repack_backup(
         res_r = restore_backup(
             src_path,
             target_path,
+            force=force,
             on_stage=on_stage,
             on_progress=on_progress,
         )
@@ -1935,7 +2007,7 @@ def repack_backup(
     else:
         with tempfile.TemporaryDirectory(prefix=".repack_wav_", dir=str(dest_dir)) as td:
             tmp_wav = Path(td) / f"{safe_stem}.wav"
-            restore_backup(src_path, tmp_wav, on_stage=on_stage)
+            restore_backup(src_path, tmp_wav, force=force, on_stage=on_stage)
             res = backup_wav_file(
                 tmp_wav,
                 dest_dir,

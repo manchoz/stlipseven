@@ -146,6 +146,8 @@ stlipseven restore ./Backups/recording.mka -o restored.wav
 stlipseven demo-wav TP7_Demo.wav --duration 4.0 --active-pairs 1,3,5
 ```
 
+Existing targets are never silently overwritten: `backup` and `repack` skip up-to-date targets and refuse foreign or non-matching files at the target path, and `restore` refuses to overwrite an existing output file. Pass `--force` to any of the three to explicitly override the refusal.
+
 ### 4. Direct TP-7 USB / MTP Workflow
 ```bash
 # Check USB/MTP status & SysEx device info
