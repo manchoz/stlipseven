@@ -181,7 +181,7 @@ stlipseven convert recording.wav --daw ableton -o ./Projects
 *(In the Field UI, click **`DAW Exporter`** in the bottom-right footer or choose **File → DAW Exporter...**.)*
 
 ### 6. Session Archives from Independent Field-Recorder WAVs
-Field recorders such as the Tascam Portacapture X8 write one WAV per track (`<prefix>_<N>.WAV` mono, `<prefix>_<N>-<M>.WAV` stereo-linked pairs, `<prefix>_MIX.WAV` mix). `session create` groups them into projects, validates topology/formats/alignment, and shows a reviewable JSON plan before anything is written. **Discovery boundary:** `session create` currently recognizes these X8-style layouts only — multitrack collections with descriptive file names (e.g. `01_Kick.wav`) are archived per file through `backup`/`inspect`/`restore`/`extract`/`repack` instead.
+Field recorders such as the Tascam Portacapture X8 write one WAV per track (`<prefix>_<N>.WAV` mono, `<prefix>_<N>-<M>.WAV` stereo-linked pairs, `<prefix>_MIX.WAV` mix), and DAW stem exports often use numbered descriptive names (`01_Kick.wav`, `03_Overheads.wav`). `session create` recognizes both layouts, detected **per folder**: a folder containing any X8-style file groups its files by prefix; otherwise a folder of `NN_Name.wav` files forms **one session project named after the folder**, where each file is one logical track (numbered 1–99, mono/stereo taken from the file itself, named `Track N (Name)`). It validates topology/formats/alignment and shows a reviewable JSON plan before anything is written. Files matching neither layout are listed as unrecognized and are never archived silently.
 
 ```bash
 # Discover projects and review the plan (writes nothing without approval)

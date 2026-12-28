@@ -63,7 +63,7 @@ from .mtp import (
     query_tp7_midi_greet,
 )
 from .session import (
-    MAX_TRACK_NUMBER,
+    MAX_NUMBERED_TRACK_NUMBER,
     MIN_TRACK_NUMBER,
     SessionPlan,
     SessionPlanError,
@@ -1008,11 +1008,12 @@ def build_parser() -> argparse.ArgumentParser:
     # 12. `session` subcommand (independent field-recorder WAVs -> session archives)
     p_session = subparsers.add_parser(
         "session",
-        help="Discover, validate, and archive multi-file field-recorder session projects (e.g. Tascam X8).",
+        help="Discover, validate, and archive multi-file session projects (Tascam X8 recorder layouts or numbered <NN>_<Name>.wav stem-export folders).",
         description=(
             "Work with independent field-recorder WAVs (one file per track) as a single "
-            "session. 'create' discovers recorder projects, validates topology/formats/"
-            "alignment, and displays a reviewable JSON session plan. Interactive approval "
+            "session. 'create' discovers recorder projects (X8 prefix layouts, or "
+            "numbered <NN>_<Name>.wav folders where one folder forms one project), "
+            "validates topology/formats/alignment, and displays a reviewable JSON session plan. Interactive approval "
             "or --yes creates one lossless .mka session archive per approved project in "
             "the same invocation; anything else writes nothing. '--edit' opens the plan "
             "in $EDITOR for reviewed corrections (revalidated before confirmation); "
@@ -1026,7 +1027,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_session_create.add_argument(
         "folder",
-        help="Folder to scan (recursively) for recorder projects (X8 layouts).",
+        help="Folder to scan (recursively) for session projects (X8 prefix layouts or numbered <NN>_<Name>.wav folders).",
     )
     p_session_create.add_argument(
         "-o",
@@ -1073,11 +1074,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--tempo-track",
         type=int,
         default=None,
-        choices=list(range(MIN_TRACK_NUMBER, MAX_TRACK_NUMBER + 1)),
+        choices=list(range(MIN_TRACK_NUMBER, MAX_NUMBERED_TRACK_NUMBER + 1)),
         help=(
             "Recorder track number whose logical track drives the cached tempo analysis "
             f"(default: lowest-numbered active non-MIX track; an explicit missing or "
-            f"silent choice in {MIN_TRACK_NUMBER}..{MAX_TRACK_NUMBER} fails creation)."
+            f"silent choice in {MIN_TRACK_NUMBER}..{MAX_NUMBERED_TRACK_NUMBER} fails creation)."
         ),
     )
     p_session_create.add_argument(
@@ -2408,14 +2409,14 @@ def _handle_session_create(args: argparse.Namespace) -> int:
     if plan.unrecognized_files:
         print(
             f"Warning: {len(plan.unrecognized_files)} unrecognized WAV file(s) were not "
-            "included in any session project (no X8 project prefix match):",
+            "included in any session project (no X8 prefix or numbered <NN>_<Name> match):",
             file=sys.stderr,
         )
         for name in plan.unrecognized_files:
             print(f"  {name}", file=sys.stderr)
 
     if not plan.projects:
-        print(f"No recorder projects discovered under {folder}.", file=sys.stderr)
+        print(f"No session projects discovered under {folder}.", file=sys.stderr)
         return 0
 
     if args.edit:

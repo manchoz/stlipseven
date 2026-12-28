@@ -3,8 +3,9 @@
 """Session archive discovery and plan review for independent field-recorder WAVs.
 
 Implements the review half of the `session create <folder>` workflow (issue #2,
-parent #1). A field recordist can discover recorder projects (Tascam Portacapture
-X8 layouts in v1), validate their topology / formats / alignment, and review a
+parent #1). A field recordist can discover session projects (Tascam Portacapture
+X8 prefix layouts, or numbered `<NN>_<Name>.wav` stem-export folders), validate
+their topology / formats / alignment, and review a
 JSON session plan. **This module writes nothing** — archive creation on approval
 (interactive or `--yes`) lives in `stlipseven/session_archive.py` (issue #3);
 this module fails closed instead of silently dropping unsupported material.
@@ -13,8 +14,8 @@ Issue #6 adds `revalidate_session_plan`: an edited plan (via `session create
 the edited choices, so stale fingerprints, dropped material, output collisions,
 or unsafe overrides fail closed before any archive write.
 
-X8 filename convention (v1 automatic discovery)
------------------------------------------------
+X8 filename convention (automatic discovery)
+-------------------------------------------
 Files of one recording share a project prefix and are named::
 
     <prefix>_<track>.WAV        mono track,   e.g. TASCAM_0001_3.WAV
@@ -25,6 +26,21 @@ The project prefix is everything before the final ``_<spec>`` token, so the real
 fixture ``260924_0038`` groups files such as ``260924_0038_1-2.WAV`` under the
 prefix ``260924_0038``. Grouping key is (parent folder, prefix): identical
 prefixes in different folders are never merged automatically.
+
+Numbered descriptive-name convention (``<NN>_<Name>.wav``)
+----------------------------------------------------------
+DAW stem-export style folders name one file per logical track::
+
+    01_Kick.wav                 mono track 1 named "Kick"
+    03_Overheads.wav            stereo track 3 named "Overheads"
+
+The convention is detected **per parent folder**: when any WAV in the folder
+matches the X8 layout the folder is X8-mode (numbered files there stay
+unrecognized); otherwise numbered matches form ONE folder-level project whose
+prefix is the folder name. One file = one logical track with exactly one track
+number (1..99); the filename implies no channel count, so the mono/stereo
+layout derives from the file's actual header and the descriptive name labels
+the logical track (``Track <N> (<Name>)``).
 
 Implementation-selectable decisions (documented per the parent spec)
 -------------------------------------------------------------------
@@ -52,7 +68,7 @@ from typing import Any, Literal
 from .audio import WavFormatError, _read_wav_headers
 from .models import sanitize_path_component
 
-SESSION_SCHEMA_VERSION = 2
+SESSION_SCHEMA_VERSION = 3
 SESSION_PLAN_SCHEMA = "stlipseven.session-plan"
 
 
@@ -64,25 +80,50 @@ SUPPORTED_BIT_DEPTHS = (16, 24)
 VALID_STEREO_PAIRS = ((1, 2), (3, 4), (5, 6))
 MIN_TRACK_NUMBER = 1
 MAX_TRACK_NUMBER = 6
+# Numbered <NN>_<Name>.wav convention: one file = one logical track; the
+# number labels/orders the track. Two-digit numbering covers DAW stem exports.
+MAX_NUMBERED_TRACK_NUMBER = 99
 
 _FINGERPRINT_CHUNK_BYTES = 1024 * 1024
 
-# <prefix>_<spec>.wav where spec is MIX, a mono track number, or an N-M pair.
+# X8: <prefix>_<spec>.wav where spec is MIX, a mono track number, or an N-M pair.
 # The spec token never contains an underscore, so the split is unambiguous.
 _X8_FILENAME_RE = re.compile(
     r"^(?P<prefix>.+)_(?P<spec>MIX|\d+(?:-\d+)?)\.wav$",
     re.IGNORECASE,
 )
 
+# Numbered: <NN>_<Name>.wav (DAW stem-export style). The number token never
+# contains an underscore and the name part may, so the split is unambiguous.
+_NUMBERED_FILENAME_RE = re.compile(
+    r"^(?P<number>\d+)_(?P<name>.+)\.wav$",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class _SpecInfo:
-    """Parsed meaning of a filename ``<spec>`` token."""
+    """Parsed meaning of a filename spec token (X8) or numbered name.
+
+    For the numbered ``<NN>_<Name>.wav`` convention, ``track_name`` carries the
+    descriptive name and ``is_stereo`` is a placeholder: the filename implies
+    no channel count, so the logical layout derives from the file's header in
+    ``_read_numbered_source``.
+    """
 
     role: Literal["track", "mix"]
     track_numbers: tuple[int, ...]
     is_stereo: bool
     error: str | None = None
+    track_name: str = ""
+
+
+@dataclass
+class _DiscoveredGroup:
+    """One (parent folder, prefix) group of WAVs under a naming convention."""
+
+    convention: Literal["x8", "numbered"]
+    members: list[tuple[Path, _SpecInfo]] = field(default_factory=list)
 
 
 @dataclass
@@ -138,11 +179,18 @@ class SessionSource:
 
 @dataclass
 class SessionProject:
-    """One candidate session project (a parent folder + project prefix group)."""
+    """One candidate session project (a parent folder + project prefix group).
+
+    ``convention`` is the naming layout discovery detected for the project's
+    folder: ``"x8"`` (prefix-grouped recorder files) or ``"numbered"`` (one
+    folder-level project of ``<NN>_<Name>.wav`` files). It gates which
+    track-number/layout rules edited-plan revalidation applies.
+    """
 
     prefix: str
     folder: Path
     output_path: Path
+    convention: Literal["x8", "numbered"] = "x8"
     sources: list[SessionSource] = field(default_factory=list)  # selected (non-MIX)
     excluded_sources: list[SessionSource] = field(default_factory=list)  # MIX etc.
     errors: list[str] = field(default_factory=list)
@@ -163,6 +211,7 @@ class SessionProject:
         return {
             "project_id": self.project_id,
             "prefix": self.prefix,
+            "convention": self.convention,
             "folder": str(self.folder),
             "output_path": str(self.output_path),
             "valid": self.is_valid,
@@ -259,6 +308,42 @@ def _parse_spec(spec: str) -> _SpecInfo:
     return _SpecInfo(role="track", track_numbers=(number,), is_stereo=False)
 
 
+def _parse_numbered_filename(name: str) -> tuple[int, str] | None:
+    """Split a numbered ``<NN>_<Name>.wav`` filename into (track number, name).
+
+    Returns None when the name does not match the numbered layout. The name
+    part is humanized (underscores become spaces) for logical-track display.
+    """
+    m = _NUMBERED_FILENAME_RE.match(name)
+    if not m:
+        return None
+    track_name = m.group("name").replace("_", " ").strip()
+    if not track_name:
+        return None
+    return int(m.group("number")), track_name
+
+
+def _parse_numbered_spec(number: int, track_name: str) -> _SpecInfo:
+    """Interpret a numbered-convention filename: one file = one logical track.
+
+    The layout placeholder stays mono; ``_read_numbered_source`` derives the
+    real mono/stereo layout from the file's header.
+    """
+    if not (MIN_TRACK_NUMBER <= number <= MAX_NUMBERED_TRACK_NUMBER):
+        return _SpecInfo(
+            role="track", track_numbers=(number,), is_stereo=False,
+            error=(
+                f"track number {number} out of range "
+                f"(expected {MIN_TRACK_NUMBER}..{MAX_NUMBERED_TRACK_NUMBER} "
+                "for the numbered <NN>_<Name>.wav convention)"
+            ),
+            track_name=track_name,
+        )
+    return _SpecInfo(
+        role="track", track_numbers=(number,), is_stereo=False, track_name=track_name
+    )
+
+
 def _logical_identity(spec: _SpecInfo) -> tuple[str, str]:
     """Return (track_id, logical_name) for a parsed spec."""
     if spec.role == "mix":
@@ -349,6 +434,21 @@ def _read_source_physical(path: Path) -> _PhysicalRead:
     return phys
 
 
+def _apply_physical(src: SessionSource, phys: _PhysicalRead) -> None:
+    """Copy fresh on-disk physical facts (header + fingerprint) into a source."""
+    src.is_rf64 = phys.is_rf64
+    src.sample_rate = phys.sample_rate
+    src.bit_depth = phys.bit_depth
+    src.sample_format = phys.sample_format
+    src.num_channels = phys.num_channels
+    src.num_frames = phys.num_frames
+    src.file_size_bytes = phys.file_size_bytes
+    src.bwf_originator = phys.bwf_originator
+    src.bwf_time_reference = phys.bwf_time_reference
+    src.fingerprint_sha256 = phys.fingerprint_sha256
+    src.errors.extend(phys.errors)
+
+
 def _read_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
     """Read one source WAV's header + fingerprint into a SessionSource."""
     track_id, logical_name = _logical_identity(spec)
@@ -365,18 +465,44 @@ def _read_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
     if spec.error:
         src.errors.append(spec.error)
         return src
+    _apply_physical(src, _read_source_physical(path))
+    return src
+
+
+def _read_numbered_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
+    """Read one numbered-convention (``<NN>_<Name>.wav``) source WAV.
+
+    Unlike the X8 layout the filename implies no channel count: the logical
+    layout (mono/stereo) derives from the file's actual header, and the
+    descriptive name labels the logical track. One file = one logical track
+    with exactly one track number.
+    """
+    number = spec.track_numbers[0] if spec.track_numbers else 0
+    src = SessionSource(
+        path=path,
+        filename=path.name,
+        prefix=prefix,
+        role=spec.role,
+        track_numbers=spec.track_numbers,
+        is_stereo=spec.is_stereo,
+        logical_name=f"Track {number} ({spec.track_name})",
+        track_id=f"track-{number}",
+    )
+    if spec.error:
+        src.errors.append(spec.error)
+        return src
     phys = _read_source_physical(path)
-    src.is_rf64 = phys.is_rf64
-    src.sample_rate = phys.sample_rate
-    src.bit_depth = phys.bit_depth
-    src.sample_format = phys.sample_format
-    src.num_channels = phys.num_channels
-    src.num_frames = phys.num_frames
-    src.file_size_bytes = phys.file_size_bytes
-    src.bwf_originator = phys.bwf_originator
-    src.bwf_time_reference = phys.bwf_time_reference
-    src.fingerprint_sha256 = phys.fingerprint_sha256
-    src.errors.extend(phys.errors)
+    _apply_physical(src, phys)
+    if phys.errors:
+        return src
+    channels = phys.num_channels
+    if channels == 2:
+        src.is_stereo = True
+    elif channels is not None and channels != 1:
+        src.errors.append(
+            f"{path.name}: {channels} channel(s) is not supported "
+            "(session archives support mono (1 ch) or stereo (2 ch) logical tracks)"
+        )
     return src
 
 
@@ -416,12 +542,14 @@ def _validate_source_envelope(src: SessionSource) -> list[str]:
             f"{src.filename}: sample rate {src.sample_rate} Hz is not supported "
             f"(expected {'/'.join(str(r) for r in SUPPORTED_SAMPLE_RATES)} Hz)"
         )
-    # Filename/channel-count consistency: mono file must be 1ch, pair/MIX must be 2ch.
+    # Layout/channel-count consistency: the claimed logical layout (X8 filename
+    # spec, or the numbered convention's header-derived/plan-claimed layout)
+    # must match the file's actual channel count.
     expected = _expected_channels(src)
     if src.num_channels is not None and src.num_channels != expected:
         errors.append(
-            f"{src.filename}: filename indicates a {src.layout} source "
-            f"({expected} ch) but the file has {src.num_channels} channel(s)"
+            f"{src.filename}: logical layout '{src.layout}' implies "
+            f"{expected} ch but the file has {src.num_channels} channel(s)"
         )
     return errors
 
@@ -557,48 +685,73 @@ def _iter_wav_files(root: Path) -> list[Path]:
 def _attribute_wav_files(
     root: Path,
 ) -> tuple[
-    dict[tuple[Path, str], list[tuple[Path, _SpecInfo]]],
+    dict[tuple[Path, str], _DiscoveredGroup],
     dict[tuple[Path, str], list[str]],
     list[str],
 ]:
     """Group WAVs under *root* by (parent folder, prefix) — filename-only.
 
-    Returns (groups, extra_material, unrecognized). Identical prefixes in
-    different folders are never merged; unparsed files sharing a known prefix
-    are attributed as extra (non-single-pass) material, the rest are
-    unrecognized. Shared by discovery and edited-plan revalidation.
-    """
-    groups: dict[tuple[Path, str], list[tuple[Path, _SpecInfo]]] = {}
-    unparsed: list[Path] = []
-    for path in _iter_wav_files(root):
-        parsed_name = _parse_x8_filename(path.name)
-        if parsed_name is None:
-            unparsed.append(path)
-            continue
-        prefix, spec_token = parsed_name
-        key = (path.parent.resolve(), prefix)
-        groups.setdefault(key, []).append((path, _parse_spec(spec_token)))
+    The naming convention is detected per parent folder: when any WAV in the
+    folder matches the X8 layout, the folder is X8-mode and files group by
+    prefix (unparsed files sharing a known prefix are attributed as extra
+    non-single-pass material, the rest are unrecognized). Otherwise, when any
+    WAV matches the numbered ``<NN>_<Name>.wav`` layout, the whole folder forms
+    ONE group whose prefix is the folder name (one file = one logical track);
+    non-matching files are unrecognized.
 
-    # Attribute unparsed files that share a known prefix to that project as
-    # extra (non-single-pass) material; the rest are globally unrecognized.
-    prefixes_by_folder: dict[Path, set[str]] = {}
-    for folder, prefix in groups:
-        prefixes_by_folder.setdefault(folder, set()).add(prefix)
+    Returns (groups, extra_material, unrecognized). Identical prefixes in
+    different folders are never merged. Shared by discovery and edited-plan
+    revalidation.
+    """
+    folders: dict[Path, list[Path]] = {}
+    for path in _iter_wav_files(root):
+        folders.setdefault(path.parent.resolve(), []).append(path)
+
+    groups: dict[tuple[Path, str], _DiscoveredGroup] = {}
     extra_material: dict[tuple[Path, str], list[str]] = {}
     unrecognized: list[str] = []
-    for path in unparsed:
-        folder = path.parent.resolve()
-        candidates = prefixes_by_folder.get(folder, set())
-        # Longest matching prefix wins so nested prefixes attribute correctly.
-        match = None
-        for prefix in sorted(candidates, key=len, reverse=True):
-            if path.name.lower().startswith(prefix.lower() + "_"):
-                match = prefix
-                break
-        if match is not None:
-            extra_material.setdefault((folder, match), []).append(path.name)
-        else:
-            unrecognized.append(str(path))
+    for folder, paths in sorted(folders.items()):
+        x8_parsed = [(path, _parse_x8_filename(path.name)) for path in paths]
+        if any(parsed is not None for _, parsed in x8_parsed):
+            # X8 mode: group by prefix; attribute unparsed prefix-sharers as
+            # extra (non-single-pass) material — longest prefix wins so nested
+            # prefixes attribute correctly.
+            prefixes: set[str] = set()
+            for path, parsed in x8_parsed:
+                if parsed is None:
+                    continue
+                prefix, spec_token = parsed
+                prefixes.add(prefix)
+                key = (folder, prefix)
+                group = groups.setdefault(key, _DiscoveredGroup(convention="x8"))
+                group.members.append((path, _parse_spec(spec_token)))
+            for path, parsed in x8_parsed:
+                if parsed is not None:
+                    continue
+                match = None
+                for prefix in sorted(prefixes, key=len, reverse=True):
+                    if path.name.lower().startswith(prefix.lower() + "_"):
+                        match = prefix
+                        break
+                if match is not None:
+                    extra_material.setdefault((folder, match), []).append(path.name)
+                else:
+                    unrecognized.append(str(path))
+            continue
+        # No X8 material in this folder: try the numbered convention.
+        members: list[tuple[Path, _SpecInfo]] = []
+        for path in paths:
+            parsed = _parse_numbered_filename(path.name)
+            if parsed is None:
+                unrecognized.append(str(path))
+                continue
+            number, track_name = parsed
+            members.append((path, _parse_numbered_spec(number, track_name)))
+        if members:
+            prefix = folder.name or "session"
+            groups[(folder, prefix)] = _DiscoveredGroup(
+                convention="numbered", members=members
+            )
     return groups, extra_material, unrecognized
 
 
@@ -613,19 +766,28 @@ def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
     plan.unrecognized_files = unrecognized
 
     # Build and validate each project.
-    for (folder, prefix), members in sorted(groups.items()):
+    for (folder, prefix), group in sorted(groups.items()):
         safe_name = sanitize_path_component(prefix, fallback="session")
         project = SessionProject(
             prefix=prefix,
             folder=folder,
             output_path=output_dir / f"{safe_name}.mka",
+            convention=group.convention,
         )
-        for path, spec in sorted(members, key=lambda m: m[0].name):
-            src = _read_source(path, prefix, spec)
-            if spec.role == "mix":
-                project.excluded_sources.append(src)  # MIX excluded by default
-            else:
-                project.sources.append(src)
+        if group.convention == "numbered":
+            # One folder = one project; members sort by track number so plan
+            # and archive track order follow the numbering.
+            for path, spec in sorted(
+                group.members, key=lambda m: (m[1].track_numbers, m[0].name)
+            ):
+                project.sources.append(_read_numbered_source(path, prefix, spec))
+        else:
+            for path, spec in sorted(group.members, key=lambda m: m[0].name):
+                src = _read_source(path, prefix, spec)
+                if spec.role == "mix":
+                    project.excluded_sources.append(src)  # MIX excluded by default
+                else:
+                    project.sources.append(src)
         # Extra (non-single-pass) material sharing the prefix fails closed.
         extras = extra_material.get((folder, prefix), [])
         if extras:
@@ -758,17 +920,33 @@ def _parse_plan_source(
             len(set(numbers)) == len(numbers),
             f"{where}: duplicate track numbers {numbers}",
         )
-        _plan_require(
-            all(MIN_TRACK_NUMBER <= n <= MAX_TRACK_NUMBER for n in numbers),
-            f"{where}: track numbers must be within {MIN_TRACK_NUMBER}..{MAX_TRACK_NUMBER} "
-            f"(got {numbers})",
-        )
-        expected = 2 if layout == "stereo" else 1
-        _plan_require(
-            len(numbers) == expected,
-            f"{where}: layout '{layout}' needs exactly {expected} track number(s) "
-            f"(got {numbers})",
-        )
+        if project.convention == "numbered":
+            # Numbered convention: one file = one logical track with exactly
+            # one track number, mono or stereo (the layout claim is verified
+            # against the fresh header read by the input-envelope gate).
+            _plan_require(
+                len(numbers) == 1,
+                f"{where}: a numbered-convention track needs exactly one track "
+                f"number (got {numbers})",
+            )
+            _plan_require(
+                all(MIN_TRACK_NUMBER <= n <= MAX_NUMBERED_TRACK_NUMBER for n in numbers),
+                f"{where}: track numbers must be within "
+                f"{MIN_TRACK_NUMBER}..{MAX_NUMBERED_TRACK_NUMBER} for the numbered "
+                f"convention (got {numbers})",
+            )
+        else:
+            _plan_require(
+                all(MIN_TRACK_NUMBER <= n <= MAX_TRACK_NUMBER for n in numbers),
+                f"{where}: track numbers must be within {MIN_TRACK_NUMBER}..{MAX_TRACK_NUMBER} "
+                f"(got {numbers})",
+            )
+            expected = 2 if layout == "stereo" else 1
+            _plan_require(
+                len(numbers) == expected,
+                f"{where}: layout '{layout}' needs exactly {expected} track number(s) "
+                f"(got {numbers})",
+            )
     path = _plan_absolute_path(data, "source_path", where)
     return SessionSource(
         path=path,
@@ -871,6 +1049,11 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
         where = f"projects[{index}]"
         _plan_require(isinstance(proj_data, dict), f"{where}: project must be a JSON object")
         prefix = _plan_nonempty_str(proj_data, "prefix", where)
+        convention = proj_data.get("convention", "x8")
+        _plan_require(
+            convention in ("x8", "numbered"),
+            f"{where}: 'convention' must be 'x8' or 'numbered' (got {convention!r})",
+        )
         folder = _plan_absolute_path(proj_data, "folder", where)
         output_path = _plan_absolute_path(proj_data, "output_path", where)
         override = proj_data.get("common_start_override", False)
@@ -887,6 +1070,7 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
             prefix=prefix,
             folder=folder,
             output_path=output_path,
+            convention=convention,
             common_start_override=override,
             originator_classification=classification,
         )
@@ -931,8 +1115,8 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
     # material is silently dropped by edits. Unrecognized files are re-derived.
     groups, extra_material, unrecognized = _attribute_wav_files(root_folder)
     plan.unrecognized_files = unrecognized
-    for (folder, prefix), members in sorted(groups.items()):
-        for path, _spec in members:
+    for (folder, prefix), group in sorted(groups.items()):
+        for path, _spec in group.members:
             resolved = path.resolve()
             if resolved not in accounted:
                 plan.errors.append(
@@ -940,6 +1124,20 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
                     f"{resolved} (prefix '{prefix}' in {folder}); keep it in a project "
                     "(selected or excluded) or re-run 'session create'"
                 )
+    # Convention consistency: an edited project's declared convention must match
+    # the fresh per-folder discovery mode, so edits cannot flip a project
+    # between layouts to bypass the other convention's track-number rules.
+    folder_conventions: dict[Path, str] = {}
+    for (folder, _prefix), group in groups.items():
+        folder_conventions.setdefault(folder, group.convention)
+    for project in plan.projects:
+        fresh = folder_conventions.get(project.folder)
+        if fresh is not None and fresh != project.convention:
+            plan.errors.append(
+                f"project '{project.project_id}': convention '{project.convention}' "
+                f"does not match the fresh discovery mode '{fresh}' for "
+                f"{project.folder}; re-run 'session create' to review a fresh plan"
+            )
     # Recorder-state exclusions remain enforced: extra non-single-pass
     # material can never be edited away.
     for (folder, prefix), names in sorted(extra_material.items()):

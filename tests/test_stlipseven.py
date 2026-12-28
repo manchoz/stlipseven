@@ -521,6 +521,15 @@ elif mode == "misdeclare-layout":
     track = data["projects"][0]["selected_tracks"][0]
     track["layout"] = "mono"
     track["track_numbers"] = [1]
+elif mode == "flip-convention":
+    # Edited convention contradicts the fresh per-folder discovery mode.
+    proj = data["projects"][0]
+    proj["convention"] = "x8" if proj.get("convention") == "numbered" else "numbered"
+elif mode == "numbered-two-numbers":
+    # Numbered-convention track claiming two track numbers (X8 pair style).
+    track = data["projects"][0]["selected_tracks"][0]
+    track["track_numbers"] = [1, 2]
+    track["layout"] = "stereo"
 elif mode == "fake-sample-rate":
     # Edited physical claim that contradicts the fresh read (files are 44100).
     data["projects"][0]["selected_tracks"][0]["sample_rate"] = 48000
@@ -651,7 +660,7 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("non-interactive", err)
         plan = json.loads(out)
         self.assertEqual(plan["schema"], "stlipseven.session-plan")
-        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(plan["schema_version"], 3)
         self.assertEqual(plan["output_dir"], str(out_dir.resolve()))
 
         # Three projects: takeA/0038, takeA/0039, takeB/0038 (no cross-folder merge).
@@ -712,6 +721,160 @@ class TestStlipSeven(unittest.TestCase):
         proj = json.loads(out)["projects"][0]
         self.assertTrue(proj["valid"], proj["errors"])
         self.assertEqual([t["track_numbers"] for t in proj["selected_tracks"]], [[1], [5]])
+
+    def test_session_create_numbered_convention_discovery(self) -> None:
+        """<NN>_<Name>.wav folders form one folder-level project; layout from headers."""
+        root = self.tmp_dir / "numbered" / "My_Session"
+        _write_x8_wav(root / "01_Kick.wav", channels=1)
+        _write_x8_wav(root / "02_Snare.wav", channels=1)
+        _write_x8_wav(root / "03_Overheads.wav", channels=2)
+        _write_x8_wav(root / "10_Room_Mic.wav", channels=1)
+        out_dir = self.tmp_dir / "numbered_out"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        self.assertEqual(plan["schema_version"], 3)
+        self.assertEqual(plan["project_count"], 1)
+        self.assertEqual(plan["unrecognized_files"], [])
+        proj = plan["projects"][0]
+        # One folder = one project; identity and output name come from the folder.
+        self.assertEqual(proj["convention"], "numbered")
+        self.assertEqual(proj["project_id"], "My_Session")
+        self.assertEqual(proj["prefix"], "My_Session")
+        self.assertEqual(proj["output_path"], str(out_dir.resolve() / "My_Session.mka"))
+        self.assertTrue(proj["valid"], proj["errors"])
+        tracks = proj["selected_tracks"]
+        # Members sort by track number (not lexicographic filename order).
+        self.assertEqual([t["track_numbers"] for t in tracks], [[1], [2], [3], [10]])
+        self.assertEqual(
+            [t["logical_name"] for t in tracks],
+            ["Track 1 (Kick)", "Track 2 (Snare)", "Track 3 (Overheads)", "Track 10 (Room Mic)"],
+        )
+        self.assertEqual(
+            [t["track_id"] for t in tracks], ["track-1", "track-2", "track-3", "track-10"]
+        )
+        # Layout derives from the file header, not the filename: the 2ch file is
+        # one stereo logical track carrying a single track number.
+        self.assertEqual([t["layout"] for t in tracks], ["mono", "mono", "stereo", "mono"])
+        self.assertEqual([t["channels"] for t in tracks], [1, 1, 2, 1])
+        self.assertEqual(proj["excluded_sources"], [])
+        self.assertEqual(list(root.rglob("*.mka")), [])
+
+        # Non-matching WAVs in a numbered folder are surfaced, never dropped silently.
+        _write_x8_wav(root / "bounce.wav", channels=2)
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        plan = json.loads(out)
+        self.assertEqual(plan["project_count"], 1)
+        self.assertEqual(len(plan["unrecognized_files"]), 1)
+        self.assertTrue(plan["unrecognized_files"][0].endswith("bounce.wav"))
+        self.assertIn("unrecognized WAV", err)
+
+        # Mixed folder: any X8 match keeps the folder in X8 mode; numbered files
+        # there are not reclassified into a folder-level project.
+        mixed = self.tmp_dir / "mixed_conv"
+        _write_x8_wav(mixed / "TASCAM_0001_1.WAV", channels=1)
+        _write_x8_wav(mixed / "01_Kick.wav", channels=1)
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(mixed), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        plan = json.loads(out)
+        self.assertEqual(plan["project_count"], 1)
+        proj = plan["projects"][0]
+        self.assertEqual(proj["convention"], "x8")
+        self.assertEqual(proj["prefix"], "TASCAM_0001")
+        self.assertEqual(
+            [t["source_filename"] for t in proj["selected_tracks"]], ["TASCAM_0001_1.WAV"]
+        )
+        self.assertEqual(len(plan["unrecognized_files"]), 1)
+        self.assertTrue(plan["unrecognized_files"][0].endswith("01_Kick.wav"))
+
+        # Duplicate track numbers fail closed.
+        proj = _session_invalid_plan(
+            self,
+            lambda f: (
+                _write_x8_wav(f / "01_Kick.wav", channels=1),
+                _write_x8_wav(f / "01_Snare.wav", channels=1),
+            ),
+            "num_dup",
+        )
+        self.assertFalse(proj["valid"])
+        self.assertTrue(
+            any("duplicate assignment of track 1" in e for e in proj["errors"]), proj["errors"]
+        )
+
+        # Out-of-range track number (numbered cap is 99; the X8 cap stays 6).
+        proj = _session_invalid_plan(
+            self, lambda f: _write_x8_wav(f / "100_Big.wav", channels=1), "num_range"
+        )
+        self.assertFalse(proj["valid"])
+        self.assertTrue(any("out of range" in e for e in proj["errors"]), proj["errors"])
+
+        # More than two channels cannot form a logical track.
+        proj = _session_invalid_plan(
+            self, lambda f: _write_x8_wav(f / "01_Quad.wav", channels=4), "num_ch"
+        )
+        self.assertFalse(proj["valid"])
+        self.assertTrue(
+            any("4 channel(s) is not supported" in e for e in proj["errors"]), proj["errors"]
+        )
+
+    def test_session_create_numbered_plan_revalidation(self) -> None:
+        """Numbered plans round-trip through --edit; convention flips fail closed."""
+        root = self.tmp_dir / "num_edit" / "Take1"
+        _write_x8_wav(root / "01_Kick.wav", channels=1)
+        _write_x8_wav(root / "02_Snare.wav", channels=1)
+        _write_x8_wav(root / "03_Overheads.wav", channels=2)
+        out_dir = self.tmp_dir / "num_edit_out"
+        plan_out = self.tmp_dir / "num_approved_plan.json"
+
+        # Approved rename round-trips: the numbered convention and its
+        # one-number-per-track mapping survive revalidation.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit", "--plan-out", str(plan_out)],
+            "rename",
+            _TtyInput("y\n"),
+        )
+        self._assert_approval_rc(rc, err, out_dir)
+        approved = json.loads(plan_out.read_text(encoding="utf-8"))
+        proj = approved["projects"][0]
+        self.assertEqual(proj["convention"], "numbered")
+        self.assertIn("Edited Name", [t["logical_name"] for t in proj["selected_tracks"]])
+        stereo = [t for t in proj["selected_tracks"] if t["layout"] == "stereo"]
+        self.assertEqual(len(stereo), 1)
+        self.assertEqual(stereo[0]["track_numbers"], [3])
+
+        # Flipping the declared convention fails closed against fresh discovery
+        # (mono-only folder, so the X8 parse rules alone would not catch it).
+        mono_root = self.tmp_dir / "num_flip" / "Take2"
+        _write_x8_wav(mono_root / "01_Kick.wav", channels=1)
+        _write_x8_wav(mono_root / "02_Snare.wav", channels=1)
+        flip_out = self.tmp_dir / "num_flip_out"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(mono_root), "-o", str(flip_out), "--edit"],
+            "flip-convention",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("does not match the fresh discovery mode", err)
+        self.assertNotIn("Traceback", err)
+        existing = list(flip_out.rglob("*.mka")) if flip_out.exists() else []
+        self.assertEqual(existing, [])
+
+        # A numbered track claiming two track numbers is rejected by the
+        # convention's plan rules (one file = one logical track).
+        two_out = self.tmp_dir / "num_two_out"
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(two_out), "--edit"],
+            "numbered-two-numbers",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("numbered-convention track needs exactly one track number", err)
+        self.assertNotIn("Traceback", err)
 
     def test_session_create_topology_validation(self) -> None:
         """Duplicate/invalid/out-of-range/channel-mismatch/MIX-only fail closed with no writes."""
@@ -1187,7 +1350,7 @@ class TestStlipSeven(unittest.TestCase):
             _TtyInput("y\n"),
         )
         self.assertEqual(rc, 1)
-        self.assertIn("indicates a mono source", err)
+        self.assertIn("logical layout 'mono' implies 1 ch but the file has 2 channel(s)", err)
         self.assertFalse(out_dir.exists())
 
         # Format facts: edited physical claims must match the fresh read.
@@ -1286,7 +1449,7 @@ class TestStlipSeven(unittest.TestCase):
         self._assert_approval_rc(rc, err, out_dir)
         self.assertTrue(plan_out.is_file())
         approved = json.loads(plan_out.read_text(encoding="utf-8"))
-        self.assertEqual(approved["schema_version"], 2)
+        self.assertEqual(approved["schema_version"], 3)
         names = [t["logical_name"] for t in approved["projects"][0]["selected_tracks"]]
         self.assertIn("Edited Name", names)
         track_ids = [t["track_id"] for t in approved["projects"][0]["selected_tracks"]]
