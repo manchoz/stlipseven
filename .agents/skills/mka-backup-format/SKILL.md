@@ -9,7 +9,7 @@ Read this checklist before modifying `.mka` archiving, restoration, EBML scannin
 
 ## 1. Tooling & Default Format
 - **MKVToolNix only (no `ffmpeg`)**: Discover `mkvmerge` and `mkvextract` via `find_audio_binary()`; `is_mka_supported()` requires both.
-- **Dynamic default**: `default_backup_format()` returns `"mka"` when MKVToolNix is installed, else `"flac"` (`.tp7/`). Tests expecting a specific format must pass `--format flac` / `backup_format="flac"` or mock `find_audio_binary` / `is_mka_supported`.
+- **Dynamic default**: `default_backup_format()` returns `"mka"` when MKVToolNix is installed, else `"flac"` (`.tp7/`). Tests expecting a specific format must pass `--format flac` / `backup_format="flac"`, or control tool lookup via `STLIPSEVEN_TOOL_PATH` (preferred for new tests over mocking `find_audio_binary` / `is_mka_supported`, which session-batch tests must not do per AGENTS.md).
 - **Exit codes**: MKVToolNix returns `1` for warnings. Treat `returncode in (0, 1)` as success and `2` (or anything else) as failure (`_run_mkv_tool`).
 
 ## 2. Container & Track-to-Pair Mapping

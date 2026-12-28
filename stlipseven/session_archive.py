@@ -147,6 +147,13 @@ SESSION_ARCHIVE_SCHEMA = "stlipseven.session-archive"
 # derives active/inactive states under the current threshold from the cached
 # measurements without re-reading audio or rewriting the archive.
 SESSION_ARCHIVE_SCHEMA_VERSION = 3
+# Compatibility policy: a version bump is deliberate — archives created by a
+# newer release are rejected by older readers (readers accept v1..current).
+# The cross-version schema enforcement policy is owned by issue #10.
+# First schema version carrying creation-time cached analysis; inspection keys
+# off the schema version (not mere key presence) so a foreign "analysis" object
+# on an older manifest can never crash the read-only derivation.
+_CACHED_ANALYSIS_MIN_SCHEMA_VERSION = 3
 SESSION_MANIFEST_NAME = "session.json"
 LEGACY_MANIFEST_NAME = "manifest.json"
 
@@ -391,7 +398,8 @@ def _require(cond: bool, message: str, source: str) -> None:
 
 
 def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
-    """Explicitly validate a parsed session.json document (schema v1 or v2)."""
+    """Explicitly validate a parsed session.json document (schema v1, v2, or the
+    current SESSION_ARCHIVE_SCHEMA_VERSION)."""
     _require(isinstance(data, dict), "top level must be a JSON object", source)
     _require(
         data.get("schema") == SESSION_ARCHIVE_SCHEMA,
@@ -896,20 +904,23 @@ def verify_session_archive(
 # ---------------------------------------------------------------------------
 
 
-def _build_track_entry(src: SessionSource) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Re-read one source at creation time, prove it matches the reviewed plan,
-    and build its manifest track entry (without container UID fields yet).
+def _verify_source_fresh(src: SessionSource) -> tuple[dict[str, Any], str, int]:
+    """Re-read one source and prove it still matches the reviewed plan.
 
-    Returns (track_entry, parsed_header); the header drives the mux-ready copy.
+    Shared by batch preflight (before any write) and the write-time gate in
+    `_build_track_entry` (to catch changes during writing), so both gates
+    verify the same facts: payload SHA-256, frame count, and the header format
+    fields (sample rate, bit depth, sample format, channel count).
+
+    Returns (parsed_header, payload_sha256, frame_count); raises
+    SessionArchiveError with an actionable message on any mismatch.
     """
     path = src.path
     try:
         with path.open("rb") as fp:
             header = _read_wav_headers(fp)
     except (OSError, WavFormatError) as exc:
-        raise SessionArchiveError(
-            f"{src.filename}: cannot re-read source at creation time: {exc}"
-        ) from exc
+        raise SessionArchiveError(f"{src.filename}: cannot re-read source: {exc}") from exc
     digest = _hash_payload(path, int(header["data_offset"]), int(header["data_size"]))
     if digest != src.fingerprint_sha256:
         raise SessionArchiveError(
@@ -923,6 +934,28 @@ def _build_track_entry(src: SessionSource) -> tuple[dict[str, Any], dict[str, An
             f"{src.filename}: source frame count changed since plan review "
             f"({frames} != {src.num_frames}); re-run 'session create'"
         )
+    for field, fresh, claimed in (
+        ("sample rate", int(header["sample_rate"]), src.sample_rate),
+        ("bit depth", int(header["bit_depth"]), src.bit_depth),
+        ("sample format", header["sample_format"], src.sample_format),
+        ("channel count", int(header["num_channels"]), src.num_channels),
+    ):
+        if fresh != claimed:
+            raise SessionArchiveError(
+                f"{src.filename}: {field} changed since plan review "
+                f"({fresh} != {claimed}); re-run 'session create'"
+            )
+    return header, digest, frames
+
+
+def _build_track_entry(src: SessionSource) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Re-read one source at creation time, prove it matches the reviewed plan,
+    and build its manifest track entry (without container UID fields yet).
+
+    Returns (track_entry, parsed_header); the header drives the mux-ready copy.
+    """
+    path = src.path
+    header, digest, frames = _verify_source_fresh(src)
     raw_chunks = _collect_raw_metadata_chunks(path, src.filename)
     entry = {
         "track_id": src.track_id,
@@ -948,40 +981,10 @@ def _preflight_source_errors(src: SessionSource, project_id: str) -> list[str]:
     """Re-read one selected source and return error strings when it no longer
     matches the reviewed plan (stale or invalid selected input)."""
     try:
-        with src.path.open("rb") as fp:
-            header = _read_wav_headers(fp)
-    except (OSError, WavFormatError) as exc:
-        return [
-            f"project '{project_id}': {src.filename}: cannot re-read source "
-            f"during preflight: {exc}"
-        ]
-    digest = _hash_payload(src.path, int(header["data_offset"]), int(header["data_size"]))
-    if digest != src.fingerprint_sha256:
-        return [
-            f"project '{project_id}': {src.filename}: source audio changed since "
-            "plan review (SHA-256 mismatch); re-run 'session create' to review a "
-            "fresh plan"
-        ]
-    block_align = int(header["block_align"] or 0)
-    frames = int(header["data_size"]) // block_align if block_align > 0 else 0
-    errors: list[str] = []
-    if frames != src.num_frames:
-        errors.append(
-            f"project '{project_id}': {src.filename}: source frame count changed "
-            f"since plan review ({frames} != {src.num_frames}); re-run 'session create'"
-        )
-    for field, fresh, claimed in (
-        ("sample rate", int(header["sample_rate"]), src.sample_rate),
-        ("bit depth", int(header["bit_depth"]), src.bit_depth),
-        ("sample format", header["sample_format"], src.sample_format),
-        ("channel count", int(header["num_channels"]), src.num_channels),
-    ):
-        if fresh != claimed:
-            errors.append(
-                f"project '{project_id}': {src.filename}: {field} changed since "
-                f"plan review ({fresh} != {claimed}); re-run 'session create'"
-            )
-    return errors
+        _verify_source_fresh(src)
+    except SessionArchiveError as exc:
+        return [f"project '{project_id}': {exc}"]
+    return []
 
 
 def preflight_session_projects(projects: list[SessionProject]) -> list[str]:
@@ -1028,10 +1031,16 @@ def preflight_session_projects(projects: list[SessionProject]) -> list[str]:
     return errors
 
 
-def _derive_active(peak_db: float, is_digital_zero: bool, threshold_db: float) -> bool:
+def _derive_active(peak_db: float | None, is_digital_zero: bool, threshold_db: float) -> bool:
     """Session active rule under a threshold (same rule as legacy `has_audio`:
-    not digital-zero AND peak above threshold)."""
-    return (not is_digital_zero) and (peak_db > threshold_db)
+    not digital-zero AND peak above threshold). A null peak (digital-zero
+    tracks store null in the manifest) is never active. Single implementation
+    shared by creation-time analysis, read-only inspection, and stem extraction."""
+    return (
+        peak_db is not None
+        and (not is_digital_zero)
+        and (float(peak_db) > threshold_db)
+    )
 
 
 def _select_tempo_source(
@@ -1087,6 +1096,21 @@ def _select_tempo_source(
     return best[1], "auto"
 
 
+def _wav_analysis_kwargs(hdr: dict[str, Any]) -> dict[str, Any]:
+    """Common keyword arguments for tempo/chroma analysis over one WAV header
+    (single source of the header-derived kwarg shape)."""
+    num_channels = int(hdr["num_channels"])
+    return {
+        "data_offset": int(hdr["data_offset"]),
+        "data_size": int(hdr["data_size"]),
+        "num_channels": num_channels,
+        "sample_rate": int(hdr["sample_rate"]),
+        "bit_depth": int(hdr["bit_depth"]),
+        "active_channel_indices": list(range(num_channels)),
+        "sample_format": str(hdr["sample_format"]),
+    }
+
+
 def _analyze_session_sources(
     project: SessionProject,
     entries: list[dict[str, Any]],
@@ -1127,14 +1151,7 @@ def _analyze_session_sources(
             with src.path.open("rb") as fp:
                 hdr = _read_wav_headers(fp)
                 detected_bpm, confidence = detect_audio_tempo(
-                    fp,
-                    data_offset=int(hdr["data_offset"]),
-                    data_size=int(hdr["data_size"]),
-                    num_channels=int(hdr["num_channels"]),
-                    sample_rate=int(hdr["sample_rate"]),
-                    bit_depth=int(hdr["bit_depth"]),
-                    active_channel_indices=list(range(int(hdr["num_channels"]))),
-                    sample_format=str(hdr["sample_format"]),
+                    fp, **_wav_analysis_kwargs(hdr)
                 )
         except (OSError, WavFormatError) as exc:
             raise SessionArchiveError(
@@ -1154,16 +1171,7 @@ def _analyze_session_sources(
         try:
             with src.path.open("rb") as fp:
                 hdr = _read_wav_headers(fp)
-                chroma = _compute_chroma(
-                    fp,
-                    data_offset=int(hdr["data_offset"]),
-                    data_size=int(hdr["data_size"]),
-                    num_channels=int(hdr["num_channels"]),
-                    sample_rate=int(hdr["sample_rate"]),
-                    bit_depth=int(hdr["bit_depth"]),
-                    active_channel_indices=list(range(int(hdr["num_channels"]))),
-                    sample_format=str(hdr["sample_format"]),
-                )
+                chroma = _compute_chroma(fp, **_wav_analysis_kwargs(hdr))
         except (OSError, WavFormatError) as exc:
             raise SessionArchiveError(
                 f"{src.filename}: cannot run key analysis at creation time: {exc}"
@@ -1456,7 +1464,10 @@ def _build_inspection_analysis(
     settings; inspection never re-analyzes or mutates them.
     """
     cached = manifest.get("analysis")
-    if not isinstance(cached, dict):
+    if (
+        int(manifest["schema_version"]) < _CACHED_ANALYSIS_MIN_SCHEMA_VERSION
+        or not isinstance(cached, dict)
+    ):
         return {
             "status": "unavailable",
             "reason": (
@@ -1472,9 +1483,7 @@ def _build_inspection_analysis(
         track_analysis = entry.get("analysis") or {}
         peak = track_analysis.get("peak_db")
         is_zero = bool(track_analysis.get("is_digital_zero"))
-        active = (
-            (not is_zero) and peak is not None and float(peak) > current
-        )
+        active = _derive_active(peak, is_zero, current)
         tracks.append(
             {
                 "track_id": entry["track_id"],
@@ -2052,7 +2061,7 @@ def _measure_wav_track_levels(path: Path) -> tuple[float, float, bool]:
         with path.open("rb") as fp:
             hdr = _read_wav_headers(fp)
     except (OSError, WavFormatError) as exc:
-        raise SessionArchiveError(f"cannot measure restored track '{path.name}': {exc}") from exc
+        raise SessionArchiveError(f"cannot measure track '{path.name}': {exc}") from exc
     num_channels = int(hdr["num_channels"])
     bit_depth = int(hdr["bit_depth"])
     sample_format = str(hdr["sample_format"])
@@ -2060,7 +2069,7 @@ def _measure_wav_track_levels(path: Path) -> tuple[float, float, bool]:
     data_offset = int(hdr["data_offset"])
     data_size = int(hdr["data_size"])
     if num_channels <= 0 or block_align <= 0:
-        raise SessionArchiveError(f"restored track '{path.name}' has an invalid format block")
+        raise SessionArchiveError(f"track '{path.name}' has an invalid format block")
     sampwidth = bit_depth // 8
     total_frames = data_size // block_align
     chunk_frames = max(1, _HASH_CHUNK_BYTES // block_align)
@@ -2076,7 +2085,7 @@ def _measure_wav_track_levels(path: Path) -> tuple[float, float, bool]:
             buf = fp.read(n * block_align)
             if len(buf) != n * block_align:
                 raise SessionArchiveError(
-                    f"restored track '{path.name}' payload ended early while measuring"
+                    f"track '{path.name}' payload ended early while measuring"
                 )
             mv = memoryview(buf)
             for ch in range(num_channels):
@@ -2299,7 +2308,7 @@ def extract_session_stems_with_sidecar(
                     peak_db=peak_db,
                     rms_db=rms_db,
                     is_digital_zero=is_zero,
-                    active=(not is_zero) and (peak_db > threshold_db),
+                    active=_derive_active(peak_db, is_zero, threshold_db),
                 )
             )
 

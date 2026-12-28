@@ -377,6 +377,29 @@ class _TtyInput(io.StringIO):
         return True
 
 
+class _TamperingTtyInput(_TtyInput):
+    """TTY stdin that flips one payload byte of a source file when the approval
+    answer is read — simulates a source changing during the interactive review
+    window (after the plan was displayed, before preflight runs). The file
+    modification is real bytes on disk at the stdio boundary; no dependency
+    (tool, library, service) is mocked."""
+
+    def __init__(self, text: str, tamper_path: Path) -> None:
+        super().__init__(text)
+        self._tamper_path = tamper_path
+        self._tampered = False
+
+    def readline(self, *args) -> str:
+        if not self._tampered:
+            self._tampered = True
+            with open(self._tamper_path, "r+b") as fh:
+                fh.seek(-1, os.SEEK_END)
+                last = fh.read(1)[0]
+                fh.seek(-1, os.SEEK_END)
+                fh.write(bytes([last ^ 0xFF]))
+        return super().readline(*args)
+
+
 def _run_cli_session(argv: list[str], stdin: io.StringIO | None = None) -> tuple[int, str, str]:
     """Run cli_main with captured stdout/stderr and an optional patched stdin."""
     out, err = io.StringIO(), io.StringIO()
@@ -1176,14 +1199,23 @@ class TestStlipSeven(unittest.TestCase):
         """BackupError from the plan-out publish is handled cleanly, no traceback.
 
         Regression test for the publish_no_clobber fallback wrap (PR #18 review):
-        the plan-out handler must catch BackupError, not just OSError."""
+        the plan-out handler must catch BackupError, not just OSError. Injection
+        uses the mandated os.link/os.replace seam (no hard-link support, then a
+        failing fallback rename), so the real wrap fires end-to-end:
+        os.replace failure -> wrapped BackupError -> plan-out handler catch."""
         root = self.tmp_dir / "plan_out_bkp_err"
         self._make_valid_x8_project(root)
         out_dir = self.tmp_dir / "plan_out_bkp_err_out"
         plan_out = self.tmp_dir / "plan.json"
-        with mock.patch(
-            "stlipseven.cli.publish_no_clobber",
-            side_effect=BackupError("Failed to publish plan output"),
+        with (
+            mock.patch(
+                "stlipseven.backup.os.link",
+                side_effect=OSError(errno.EXDEV, "Cross-device link"),
+            ),
+            mock.patch(
+                "stlipseven.backup.os.replace",
+                side_effect=OSError(errno.EIO, "simulated fallback rename failure"),
+            ),
         ):
             rc, _, err = self._run_cli_session_edit(
                 ["session", "create", str(root), "-o", str(out_dir), "--edit", "--plan-out", str(plan_out)],
@@ -1192,8 +1224,13 @@ class TestStlipSeven(unittest.TestCase):
             )
         self.assertEqual(rc, 1)
         self.assertIn("cannot write plan output", err)
+        # The real wrap fired end-to-end: the chained BackupError message surfaces.
+        self.assertIn("Failed to publish", err)
         self.assertNotIn("Traceback", err)
         self.assertFalse(plan_out.exists())
+        # The handler returned before any archive write.
+        existing = list(out_dir.rglob("*.mka")) if out_dir.exists() else []
+        self.assertEqual(existing, [])
 
     def test_session_create_edit_approved_changes(self) -> None:
         """Approved edits: renames, MIX inclusion, selection, cross-folder assembly."""
@@ -1980,6 +2017,67 @@ class TestStlipSeven(unittest.TestCase):
         self.assertEqual(existing, [])
 
     @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_batch_preflight_detects_stale_input_at_approval(self) -> None:
+        """A source changed during the interactive review window is caught by
+        PREFLIGHT (not just edit-revalidation or the write-time gate): the
+        whole batch is blocked and no archive is written for any project.
+        Closes the issue-#7 gap where the preflight stale-input branches had
+        no CLI-boundary test."""
+        root = self.tmp_dir / "preflight_stale_root"
+        self._make_valid_x8_project(root / "a_first", prefix="260924_0038")
+        self._make_valid_x8_project(root / "b_second", prefix="260924_0039")
+        out_dir = self.tmp_dir / "preflight_stale_out"
+        victim = root / "b_second" / "260924_0039_1-2.WAV"
+        victim_before = victim.read_bytes()
+
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir)],
+            stdin=_TamperingTtyInput("y\n", victim),
+        )
+        self.assertEqual(rc, 1)
+        # The preflight layer caught the change (its own message prefix), naming
+        # the affected project; the write-time gate never ran.
+        self.assertIn("Preflight error", err)
+        self.assertIn("260924_0039", err)
+        self.assertIn("changed since plan review", err)
+        self.assertIn("no archives were written", err)
+        self.assertNotIn("Traceback", err)
+        # Batch blocking: the earlier project's archive was NOT written either.
+        self.assertFalse((out_dir / "260924_0038.mka").exists())
+        self.assertFalse((out_dir / "260924_0039.mka").exists())
+        # Proof the simulation ran: the victim source really changed on disk.
+        self.assertNotEqual(victim.read_bytes(), victim_before)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_batch_preflight_detects_duplicate_output_paths(self) -> None:
+        """Two same-folder projects whose prefixes sanitize to the same output
+        name still collide after discovery's folder-tagging; preflight's
+        batch-internal duplicate check blocks the whole batch (issue #7
+        output-collision criterion). Prefix "x\\y" sanitizes to "y"
+        (backslash -> slash -> last path segment)."""
+        root = self.tmp_dir / "dup_out_root"
+        folder = root / "takes"
+        self._make_valid_x8_project(folder, prefix="x\\y")
+        self._make_valid_x8_project(folder, prefix="y")
+        out_dir = self.tmp_dir / "dup_out_out"
+
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 1)
+        plan = json.loads(out)
+        self.assertEqual(plan["project_count"], 2)
+        outputs = [p["output_path"] for p in plan["projects"]]
+        # The sanitize collision survives folder-tagging (same folder -> same tag).
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertIn("Preflight error", err)
+        self.assertIn("output path collides", err)
+        self.assertIn("no archives were written", err)
+        self.assertNotIn("Traceback", err)
+        existing = list(out_dir.rglob("*.mka")) if out_dir.exists() else []
+        self.assertEqual(existing, [])
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
     def test_session_inspect_schema_enforcement_and_legacy_dispatch(self) -> None:
         """Corrupt session manifests fail explicitly; legacy .mka keeps legacy inspect."""
         root = self.tmp_dir / "badschema"
@@ -2297,6 +2395,34 @@ class TestStlipSeven(unittest.TestCase):
         self.assertEqual(report["manifest"]["schema_version"], 2)
         self.assertEqual(report["analysis"]["status"], "unavailable")
         self.assertIn("predates cached analysis", report["analysis"]["reason"])
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_inspect_foreign_analysis_key_on_v2_reports_unavailable(self) -> None:
+        """A v2 manifest carrying a foreign top-level "analysis" object must not
+        crash inspection: cached analysis is reported unavailable. Regression
+        test — presence-keyed lookup indexed cached["threshold_db"] and raised
+        a raw KeyError (uncaught by the inspect handler)."""
+        root = self.tmp_dir / "foreign_src"
+        self._make_valid_x8_project(root)
+        archive = self._create_session_archive(root, self.tmp_dir / "foreign_out")
+
+        def downgrade(manifest) -> None:
+            manifest["schema_version"] = 2
+            manifest["analysis"] = {"unexpected": True}  # foreign key, no threshold_db
+            for track in manifest["tracks"]:
+                del track["analysis"]
+                del track["role"]
+
+        mutated = self._remux_session_archive(archive, self.tmp_dir / "foreign.mka", downgrade)
+        rc, out, err = _run_cli_session(
+            ["inspect", str(mutated), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("Traceback", err)
+        report = json.loads(out)
+        self.assertTrue(report["valid"], report["errors"])
+        self.assertEqual(report["manifest"]["schema_version"], 2)
+        self.assertEqual(report["analysis"]["status"], "unavailable")
 
     def test_session_analysis_invalid_threshold_rejected(self) -> None:
         """Non-finite thresholds fail actionably at create and inspect."""
