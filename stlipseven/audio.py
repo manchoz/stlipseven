@@ -907,7 +907,7 @@ def estimate_wav_beat_offset(
         )
 
 
-def detect_audio_key(
+def _compute_chroma(
     fp: BinaryIO,
     data_offset: int,
     data_size: int,
@@ -918,17 +918,18 @@ def detect_audio_key(
     window_duration_seconds: float = 15.0,
     positions: Sequence[float] = (0.15, 0.35, 0.55),
     sample_format: str = "pcm",
-) -> tuple[str | None, str | None, float]:
-    """Detect root note and musical scale (major/minor) using multi-window chromagram and key profiles.
+) -> list[float] | None:
+    """Compute the 12-bin Goertzel chroma over multi-window samples of one WAV.
 
-    Returns:
-        (root_note, scale_type, confidence) e.g. ("C#", "minor", 0.85).
+    Returns None when the audio is too short to analyze; digitally silent
+    windows yield an all-zero vector. Callers may sum chroma vectors across
+    separate files before profile matching (session key aggregation).
     """
     bytes_per_sample = bit_depth // 8
     frame_bytes = num_channels * bytes_per_sample
     total_frames = data_size // frame_bytes
     if total_frames < sample_rate * 2 or frame_bytes <= 0:
-        return None, None, 0.0
+        return None
 
     if not active_channel_indices:
         active_channel_indices = list(range(num_channels))
@@ -1024,6 +1025,15 @@ def detect_audio_key(
                 power = s1 * s1 + s2 * s2 - coeff * s1 * s2
                 chroma[m % 12] += power
 
+    return chroma
+
+
+def _match_key_profile(chroma: Sequence[float]) -> tuple[str | None, str | None, float]:
+    """Match a 12-bin chroma vector against Krumhansl major/minor key profiles.
+
+    Returns (root_note, scale_type, confidence), or (None, None, 0.0) when the
+    chroma carries no usable energy.
+    """
     max_ch = max(chroma)
     if max_ch <= 1e-9:
         return None, None, 0.0
@@ -1047,6 +1057,40 @@ def detect_audio_key(
     conf = max(0.0, min(1.0, best_score))
 
     return best_root, best_scale, conf
+
+
+def detect_audio_key(
+    fp: BinaryIO,
+    data_offset: int,
+    data_size: int,
+    num_channels: int,
+    sample_rate: int,
+    bit_depth: int,
+    active_channel_indices: Sequence[int] | None = None,
+    window_duration_seconds: float = 15.0,
+    positions: Sequence[float] = (0.15, 0.35, 0.55),
+    sample_format: str = "pcm",
+) -> tuple[str | None, str | None, float]:
+    """Detect root note and musical scale (major/minor) using multi-window chromagram and key profiles.
+
+    Returns:
+        (root_note, scale_type, confidence) e.g. ("C#", "minor", 0.85).
+    """
+    chroma = _compute_chroma(
+        fp,
+        data_offset,
+        data_size,
+        num_channels,
+        sample_rate,
+        bit_depth,
+        active_channel_indices,
+        window_duration_seconds,
+        positions,
+        sample_format,
+    )
+    if chroma is None:
+        return None, None, 0.0
+    return _match_key_profile(chroma)
 
 
 def analyze_wav_file(

@@ -89,6 +89,22 @@ active/inactive state derived at extraction time under the current threshold
 named from sanitized logical track names, confined to the destination; the
 source archive and original sources are never modified, existing outputs are
 never overwritten, and any failure leaves no partial outputs.
+
+Cached analysis (issue #8)
+-------------------------
+Schema v3 creation stores threshold-independent per-track peak/RMS/
+digital-zero measurements (full precision, null when digital zero) plus the
+logical `role` of every track, and a session-level `analysis` object holding
+the creation-time BPM/key results labeled with their settings (creation
+threshold and tempo-track choice). Tempo analysis uses the lowest-numbered
+active non-MIX logical track by default; an explicit `--tempo-track` that is
+missing or silent fails creation actionably. Key analysis aggregates the
+chroma of all active non-MIX tracks (MIX excluded by default). All-silent
+sessions remain valid with null BPM/key. Inspection derives each track's
+active/inactive state under the *current* threshold from the cached
+measurements — read-only, no audio re-read, no musical reanalysis, cached
+BPM/key reported exactly as stored; archives predating schema v3 report the
+cached analysis as unavailable.
 """
 
 from __future__ import annotations
@@ -109,9 +125,12 @@ from . import backup as _backup
 from .audio import (
     WavFormatError,
     _channel_stats_from_bytes,
+    _compute_chroma,
     _extract_channel_bytes,
     _linear_to_dbfs,
+    _match_key_profile,
     _read_wav_headers,
+    detect_audio_tempo,
 )
 from .backup import BackupError
 from .models import sanitize_path_component
@@ -121,7 +140,13 @@ SESSION_ARCHIVE_SCHEMA = "stlipseven.session-archive"
 # v2 (issue #6): records the reviewed-plan common-start override explicitly
 # (alignment.strategy "common-start-override" allows a null project time
 # reference). Readers accept both v1 and v2 manifests.
-SESSION_ARCHIVE_SCHEMA_VERSION = 2
+# v3 (issue #8): stores creation-time cached analysis — per-track role plus
+# threshold-independent peak/RMS/digital-zero measurements, and session-level
+# BPM/key results labeled with their analysis settings (creation threshold and
+# tempo-track choice). Readers accept v1, v2, and v3 manifests; inspection
+# derives active/inactive states under the current threshold from the cached
+# measurements without re-reading audio or rewriting the archive.
+SESSION_ARCHIVE_SCHEMA_VERSION = 3
 SESSION_MANIFEST_NAME = "session.json"
 LEGACY_MANIFEST_NAME = "manifest.json"
 
@@ -375,8 +400,8 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
     )
     version = data.get("schema_version")
     _require(
-        version in (1, SESSION_ARCHIVE_SCHEMA_VERSION),
-        f"schema_version must be 1 or {SESSION_ARCHIVE_SCHEMA_VERSION} "
+        version in (1, 2, SESSION_ARCHIVE_SCHEMA_VERSION),
+        f"schema_version must be 1, 2, or {SESSION_ARCHIVE_SCHEMA_VERSION} "
         f"(got {version!r})",
         source,
     )
@@ -441,6 +466,77 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
                 or (isinstance(align_tr, int) and not isinstance(align_tr, bool)),
                 "alignment.bwf_time_reference_samples must be an integer or null for "
                 "strategy 'common-start-override'",
+                source,
+            )
+    if version >= 3:
+        # Schema v3 carries creation-time cached analysis (issue #8): session
+        # BPM/key results labeled with the settings that produced them.
+        analysis = data.get("analysis")
+        _require(
+            isinstance(analysis, dict),
+            "analysis must be an object (schema v3)",
+            source,
+        )
+
+        def _finite_number(value: Any) -> bool:
+            return (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            )
+
+        _require(
+            _finite_number(analysis.get("threshold_db")),
+            "analysis.threshold_db must be a finite number",
+            source,
+        )
+        tempo_track = analysis.get("tempo_track")
+        selection = analysis.get("tempo_track_selection")
+        if tempo_track is None:
+            _require(
+                selection is None,
+                "analysis.tempo_track_selection must be null when tempo_track is null",
+                source,
+            )
+        else:
+            _require(
+                isinstance(tempo_track, str) and bool(tempo_track),
+                "analysis.tempo_track must be a non-empty string or null",
+                source,
+            )
+            _require(
+                selection in ("auto", "explicit"),
+                "analysis.tempo_track_selection must be 'auto' or 'explicit' "
+                "when tempo_track is set",
+                source,
+            )
+        bpm = analysis.get("bpm")
+        _require(
+            bpm is None or (_finite_number(bpm) and bpm > 0),
+            "analysis.bpm must be a positive finite number or null",
+            source,
+        )
+        for key in ("bpm_confidence", "key_confidence"):
+            confidence = analysis.get(key)
+            _require(
+                _finite_number(confidence) and 0.0 <= confidence <= 1.0,
+                f"analysis.{key} must be a finite number in [0, 1]",
+                source,
+            )
+        key_root = analysis.get("key_root")
+        key_scale = analysis.get("key_scale")
+        _require(
+            (key_root is None) == (key_scale is None),
+            "analysis.key_root and analysis.key_scale must both be null or both be set",
+            source,
+        )
+        if key_root is not None:
+            _require(
+                isinstance(key_root, str)
+                and bool(key_root)
+                and isinstance(key_scale, str)
+                and bool(key_scale),
+                "analysis.key_root and analysis.key_scale must be non-empty strings",
                 source,
             )
     tracks = data.get("tracks")
@@ -535,7 +631,7 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
             f"{where}.bwf_time_reference must be an integer or null",
             source,
         )
-        if version == 2 and strategy == "common-timeline-zero":
+        if version >= 2 and strategy == "common-timeline-zero":
             _require(
                 bwf_tr is not None,
                 f"{where}.bwf_time_reference must be an integer (not null) for strategy "
@@ -545,6 +641,53 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
         _require(
             isinstance(track.get("metadata"), dict),
             f"{where}.metadata must be an object",
+            source,
+        )
+        if version >= 3:
+            # Schema v3 per-track cached analysis (issue #8): the logical role
+            # (MIX exclusion) plus threshold-independent level measurements.
+            _require(
+                track.get("role") in ("track", "mix"),
+                f"{where}.role must be 'track' or 'mix' (schema v3)",
+                source,
+            )
+            track_analysis = track.get("analysis")
+            _require(
+                isinstance(track_analysis, dict),
+                f"{where}.analysis must be an object (schema v3)",
+                source,
+            )
+            is_zero = track_analysis.get("is_digital_zero")
+            _require(
+                isinstance(is_zero, bool),
+                f"{where}.analysis.is_digital_zero must be a boolean",
+                source,
+            )
+            peak = track_analysis.get("peak_db")
+            for label, value in (
+                ("peak_db", peak),
+                ("rms_db", track_analysis.get("rms_db")),
+            ):
+                _require(
+                    value is None
+                    or (
+                        isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        and math.isfinite(value)
+                    ),
+                    f"{where}.analysis.{label} must be a finite number or null",
+                    source,
+                )
+            _require(
+                (peak is None) == is_zero,
+                f"{where}.analysis.peak_db must be null exactly when "
+                "is_digital_zero is true",
+                source,
+            )
+    if version >= 3 and data["analysis"].get("tempo_track") is not None:
+        _require(
+            any(t.get("track_id") == data["analysis"]["tempo_track"] for t in tracks),
+            "analysis.tempo_track must match an archived track_id",
             source,
         )
     return data
@@ -784,6 +927,7 @@ def _build_track_entry(src: SessionSource) -> tuple[dict[str, Any], dict[str, An
     entry = {
         "track_id": src.track_id,
         "logical_name": src.logical_name,
+        "role": src.role,
         "track_numbers": list(src.track_numbers),
         "layout": src.layout,
         "channels": int(header["num_channels"]),
@@ -884,17 +1028,191 @@ def preflight_session_projects(projects: list[SessionProject]) -> list[str]:
     return errors
 
 
+def _derive_active(peak_db: float, is_digital_zero: bool, threshold_db: float) -> bool:
+    """Session active rule under a threshold (same rule as legacy `has_audio`:
+    not digital-zero AND peak above threshold)."""
+    return (not is_digital_zero) and (peak_db > threshold_db)
+
+
+def _select_tempo_source(
+    project: SessionProject,
+    entries: list[dict[str, Any]],
+    actives: list[bool],
+    threshold_db: float,
+    tempo_track: int | None,
+) -> tuple[int | None, str | None]:
+    """Choose the logical track that drives cached tempo analysis.
+
+    Returns (source_index, selection) where selection is "auto", "explicit",
+    or None when no track qualifies (all-silent session). An explicit
+    missing, ambiguous, or silent --tempo-track choice fails closed with an
+    actionable error instead of silently falling back to another track.
+    """
+    sources = project.sources
+    if tempo_track is not None:
+        matches = [
+            index
+            for index, src in enumerate(sources)
+            if src.role != "mix" and tempo_track in src.track_numbers
+        ]
+        if not matches:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': --tempo-track {tempo_track} matches "
+                "no non-MIX logical track in this session"
+            )
+        if len(matches) > 1:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': --tempo-track {tempo_track} is "
+                f"ambiguous (matches {len(matches)} logical tracks)"
+            )
+        index = matches[0]
+        if not actives[index]:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': --tempo-track {tempo_track} "
+                f"(logical track '{entries[index]['track_id']}') is silent under the "
+                f"creation threshold of {threshold_db:.1f} dBFS; choose an active "
+                "track or lower --threshold-db"
+            )
+        return index, "explicit"
+    # Automatic choice: the lowest-numbered active non-MIX logical track.
+    best: tuple[int, int] | None = None
+    for index, src in enumerate(sources):
+        if src.role == "mix" or not actives[index] or not src.track_numbers:
+            continue
+        number = min(src.track_numbers)
+        if best is None or number < best[0]:
+            best = (number, index)
+    if best is None:
+        return None, None
+    return best[1], "auto"
+
+
+def _analyze_session_sources(
+    project: SessionProject,
+    entries: list[dict[str, Any]],
+    *,
+    threshold_db: float,
+    tempo_track: int | None,
+) -> dict[str, Any]:
+    """Measure every source and compute the creation-time cached analysis.
+
+    Per-track peak/RMS/digital-zero measurements are threshold-independent
+    (stored at full precision so inspection classification stays consistent);
+    the session BPM/key are computed under *threshold_db* because active-track
+    selection depends on it, and are stored together with their settings.
+    All-silent sessions stay valid with null BPM/key. Mutates *entries* with
+    each track's `analysis` object and returns the top-level analysis dict.
+    """
+    sources = project.sources
+    actives: list[bool] = []
+    for src, entry in zip(sources, entries):
+        peak_db, rms_db, is_zero = _measure_wav_track_levels(src.path)
+        entry["analysis"] = {
+            "peak_db": None if not math.isfinite(peak_db) else peak_db,
+            "rms_db": None if not math.isfinite(rms_db) else rms_db,
+            "is_digital_zero": bool(is_zero),
+        }
+        actives.append(_derive_active(peak_db, is_zero, threshold_db))
+
+    tempo_index, selection = _select_tempo_source(
+        project, entries, actives, threshold_db, tempo_track
+    )
+    bpm: float | None = None
+    bpm_confidence = 0.0
+    tempo_track_id: str | None = None
+    if tempo_index is not None:
+        src = sources[tempo_index]
+        tempo_track_id = str(entries[tempo_index]["track_id"])
+        try:
+            with src.path.open("rb") as fp:
+                hdr = _read_wav_headers(fp)
+                detected_bpm, confidence = detect_audio_tempo(
+                    fp,
+                    data_offset=int(hdr["data_offset"]),
+                    data_size=int(hdr["data_size"]),
+                    num_channels=int(hdr["num_channels"]),
+                    sample_rate=int(hdr["sample_rate"]),
+                    bit_depth=int(hdr["bit_depth"]),
+                    active_channel_indices=list(range(int(hdr["num_channels"]))),
+                    sample_format=str(hdr["sample_format"]),
+                )
+        except (OSError, WavFormatError) as exc:
+            raise SessionArchiveError(
+                f"{src.filename}: cannot run tempo analysis at creation time: {exc}"
+            ) from exc
+        if detected_bpm is not None and math.isfinite(detected_bpm) and detected_bpm > 0:
+            bpm = float(detected_bpm)
+            bpm_confidence = float(confidence)
+
+    # Key analysis aggregates the chroma of every active non-MIX track (the
+    # MIX master is excluded by default); silent tracks contribute nothing.
+    chroma_total = [0.0] * 12
+    chroma_seen = False
+    for src, active in zip(sources, actives):
+        if src.role == "mix" or not active:
+            continue
+        try:
+            with src.path.open("rb") as fp:
+                hdr = _read_wav_headers(fp)
+                chroma = _compute_chroma(
+                    fp,
+                    data_offset=int(hdr["data_offset"]),
+                    data_size=int(hdr["data_size"]),
+                    num_channels=int(hdr["num_channels"]),
+                    sample_rate=int(hdr["sample_rate"]),
+                    bit_depth=int(hdr["bit_depth"]),
+                    active_channel_indices=list(range(int(hdr["num_channels"]))),
+                    sample_format=str(hdr["sample_format"]),
+                )
+        except (OSError, WavFormatError) as exc:
+            raise SessionArchiveError(
+                f"{src.filename}: cannot run key analysis at creation time: {exc}"
+            ) from exc
+        if chroma is None:
+            continue
+        chroma_seen = True
+        for bin_index in range(12):
+            chroma_total[bin_index] += chroma[bin_index]
+    key_root: str | None = None
+    key_scale: str | None = None
+    key_confidence = 0.0
+    if chroma_seen:
+        key_root, key_scale, key_confidence = _match_key_profile(chroma_total)
+
+    return {
+        "threshold_db": float(threshold_db),
+        "tempo_track": tempo_track_id,
+        "tempo_track_selection": selection,
+        "bpm": bpm,
+        "bpm_confidence": bpm_confidence,
+        "key_root": key_root,
+        "key_scale": key_scale,
+        "key_confidence": float(key_confidence),
+    }
+
+
 def create_session_archive(
     project: SessionProject,
     *,
     on_stage: Callable[[str], None] | None = None,
+    threshold_db: float = -70.0,
+    tempo_track: int | None = None,
 ) -> Path:
     """Create one validated `.mka` session archive for an approved project.
 
     Atomic, never overwrites an existing output, never modifies sources, and
     discards all temporary output when any write or read-back validation fails.
     Returns the published archive path.
+
+    *threshold_db* is the creation-time silence threshold: it classifies
+    active tracks for the cached tempo/key analysis and is stored as the
+    analysis settings label. *tempo_track* explicitly selects the recorder
+    track number driving tempo analysis (default: lowest-numbered active
+    non-MIX logical track); an explicit missing or silent choice fails
+    creation actionably.
     """
+    if not math.isfinite(threshold_db):
+        raise SessionArchiveError(f"threshold_db must be finite (got {threshold_db}).")
     if not project.sources:
         raise SessionArchiveError(
             f"project '{project.project_id}' has no selected tracks to archive"
@@ -953,6 +1271,19 @@ def create_session_archive(
                 "(BWF time references are no longer uniform and present); re-run "
                 "'session create --edit' to review an explicit common-start override"
             )
+
+        # Creation-time cached analysis (issue #8): threshold-independent
+        # per-track measurements plus session BPM/key under the creation
+        # threshold. Runs before any mux write so an analysis failure (e.g. an
+        # explicit silent --tempo-track) leaves no partial output.
+        if on_stage:
+            on_stage(
+                f"Analyzing {len(entries)} track(s) for session archive "
+                f"'{target.name}' (threshold {threshold_db:.1f} dBFS)..."
+            )
+        analysis = _analyze_session_sources(
+            project, entries, threshold_db=threshold_db, tempo_track=tempo_track
+        )
 
         # Pass 1: mux payload-faithful WAV copies (raw fmt + byte-exact data)
         # as individual real-channel-count PCM tracks. Metadata chunks stay out
@@ -1043,6 +1374,7 @@ def create_session_archive(
                 "note": align_note,
             },
             "metadata_limit_bytes": SESSION_METADATA_LIMIT_BYTES,
+            "analysis": analysis,
             "tracks": entries,
         }
         if project.originator_classification:
@@ -1111,10 +1443,76 @@ def create_session_archive(
 # ---------------------------------------------------------------------------
 
 
-def inspect_session_archive(path: str | Path) -> dict[str, Any] | None:
+def _build_inspection_analysis(
+    manifest: dict[str, Any], threshold_db: float | None
+) -> dict[str, Any]:
+    """Read-only inspection view of the cached creation-time analysis.
+
+    Schema v3 manifests carry threshold-independent per-track measurements;
+    each track's active/inactive state is derived here under the *current*
+    threshold (default: the creation threshold) without re-reading audio.
+    Older manifests report the cached analysis as unavailable. Cached BPM/key
+    values are reported exactly as stored, labeled with their creation
+    settings; inspection never re-analyzes or mutates them.
+    """
+    cached = manifest.get("analysis")
+    if not isinstance(cached, dict):
+        return {
+            "status": "unavailable",
+            "reason": (
+                f"session archive schema v{manifest['schema_version']} predates "
+                "cached analysis; re-create the session archive with a current "
+                "StlipSeven to store per-track measurements and BPM/key"
+            ),
+        }
+    creation_threshold = float(cached["threshold_db"])
+    current = creation_threshold if threshold_db is None else float(threshold_db)
+    tracks: list[dict[str, Any]] = []
+    for entry in manifest["tracks"]:
+        track_analysis = entry.get("analysis") or {}
+        peak = track_analysis.get("peak_db")
+        is_zero = bool(track_analysis.get("is_digital_zero"))
+        active = (
+            (not is_zero) and peak is not None and float(peak) > current
+        )
+        tracks.append(
+            {
+                "track_id": entry["track_id"],
+                "peak_db": peak,
+                "rms_db": track_analysis.get("rms_db"),
+                "is_digital_zero": is_zero,
+                "active": active,
+            }
+        )
+    return {
+        "status": "cached",
+        "creation_threshold_db": creation_threshold,
+        "current_threshold_db": current,
+        "threshold_changed": current != creation_threshold,
+        "tempo_track": cached.get("tempo_track"),
+        "tempo_track_selection": cached.get("tempo_track_selection"),
+        "bpm": cached.get("bpm"),
+        "bpm_confidence": cached.get("bpm_confidence"),
+        "key_root": cached.get("key_root"),
+        "key_scale": cached.get("key_scale"),
+        "key_confidence": cached.get("key_confidence"),
+        "tracks": tracks,
+    }
+
+
+def inspect_session_archive(
+    path: str | Path, *, threshold_db: float | None = None
+) -> dict[str, Any] | None:
     """Return a read-only inspection report for a session archive, or None when
     *path* is not a session archive (no session.json attachment). The archive
-    bytes and modification time are never touched."""
+    bytes and modification time are never touched.
+
+    *threshold_db* is the current silence threshold used to derive per-track
+    active/inactive states from the cached measurements (schema v3); it
+    defaults to the creation threshold stored in the manifest.
+    """
+    if threshold_db is not None and not math.isfinite(threshold_db):
+        raise SessionArchiveError(f"threshold_db must be finite (got {threshold_db}).")
     p = Path(path).expanduser()
     if not p.is_file():
         return None
@@ -1129,6 +1527,7 @@ def inspect_session_archive(path: str | Path) -> dict[str, Any] | None:
         "errors": [],
         "validation": {},
         "manifest": None,
+        "analysis": None,
     }
     try:
         manifest = _parse_session_manifest(raw, source=str(p))
@@ -1139,6 +1538,7 @@ def inspect_session_archive(path: str | Path) -> dict[str, Any] | None:
     report["manifest"] = manifest
     report["project_id"] = manifest["project_id"]
     report["schema_version"] = manifest["schema_version"]
+    report["analysis"] = _build_inspection_analysis(manifest, threshold_db)
     errors, checks = verify_session_archive(p, manifest, verify_payloads=False)
     report["errors"].extend(errors)
     report["validation"] = checks
