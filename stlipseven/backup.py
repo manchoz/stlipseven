@@ -101,7 +101,24 @@ def publish_no_clobber(
 
 
 def find_audio_binary(name: str) -> str | None:
-    """Locate an audio CLI binary (`afconvert`, `flac`, `wavpack`, `wvunpack`, `mkvmerge`, `mkvextract`)."""
+    """Locate an audio CLI binary (`afconvert`, `flac`, `wavpack`, `wvunpack`, `mkvmerge`, `mkvextract`).
+
+    When the ``STLIPSEVEN_TOOL_PATH`` environment variable is set (a
+    ``os.pathsep``-separated list of directories), the search is restricted to
+    exactly those directories, in order — a controlled tool search path for
+    packaging, CI, and CLI-boundary failure injection. When unset, behavior is
+    unchanged: bundled binary, then ``PATH``, then standard prefixes.
+    """
+    override = os.environ.get("STLIPSEVEN_TOOL_PATH")
+    if override is not None:
+        for directory in override.split(os.pathsep):
+            if not directory:
+                continue
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
     from .runtime import find_bundled_binary
 
     bundled = find_bundled_binary(name)
