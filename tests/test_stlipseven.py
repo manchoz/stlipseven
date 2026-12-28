@@ -440,6 +440,11 @@ def _run_cli_session(argv: list[str], stdin: io.StringIO | None = None) -> tuple
     return rc, out.getvalue(), err.getvalue()
 
 
+def _file_sha256(path: Path) -> str:
+    """SHA-256 of a file's bytes (test helper for bit-exactness assertions)."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 # Fake $EDITOR script for issue-#6 plan-editing tests. Driven entirely through
 # the CLI boundary: STLIPSEVEN_TEST_EDIT_MODE selects the edit, and the script
 # receives the temporary plan file as its last argument.
@@ -8064,8 +8069,10 @@ File ID: 105
 
             again = backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka", include_silent=True)
             self.assertTrue(again.skipped)
-            diff_silent = backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka")
-            self.assertFalse(diff_silent.skipped)
+            # Issue #24: re-backing up with different settings over an existing target
+            # refuses unless force is passed (no silent overwrite of a non-matching backup).
+            with self.assertRaises(BackupError):
+                backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka")
             res = backup_wav_file(wav, self.tmp_dir / "mka_out", backup_format="mka", include_silent=True, force=True)
 
             restored = restore_backup(res.backup_path, self.tmp_dir / f"{name}_restored.wav")
@@ -8116,6 +8123,152 @@ File ID: 105
         with contextlib.redirect_stdout(buf):
             rc = cli_main(["inspect", str(cli_out / "cli_take.mka"), "--json"])
         self.assertEqual(rc, 0)
+
+    def test_backup_no_clobber_refusal_skip_and_force(self) -> None:
+        """Issue #24: backup skips valid matching targets, refuses foreign ones, --force overrides."""
+        wav = generate_demo_tp7_wav(self.tmp_dir / "nc_wav.wav", duration_seconds=1.0, active_pairs=(1,))
+        out = self.tmp_dir / "nc_out"
+        rc, out_txt, err = _run_cli_session(["backup", str(wav), "-o", str(out), "--no-config", "--json"])
+        self.assertEqual(rc, 0, err)
+        target = Path(json.loads(out_txt)["backup_path"])
+        self.assertTrue(target.exists())
+
+        # Valid matching target: skip preserved (incremental re-runs keep working).
+        rc, out_txt, err = _run_cli_session(["backup", str(wav), "-o", str(out), "--no-config", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out_txt)["skipped"])
+
+        # Foreign content at the target path: refused, target untouched.
+        ext = target.suffix
+        foreign_dir = self.tmp_dir / "nc_foreign"
+        foreign_dir.mkdir()
+        foreign = foreign_dir / f"nc_wav{ext}"
+        if ext == ".tp7":
+            foreign.mkdir()
+            (foreign / "junk.bin").write_bytes(b"junk")
+        else:
+            foreign.write_bytes(b"NOT A BACKUP")
+        rc, _, err = _run_cli_session(["backup", str(wav), "-o", str(foreign_dir), "--no-config"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Refusing to overwrite", err)
+        if ext == ".tp7":
+            self.assertEqual(sorted(p.name for p in foreign.iterdir()), ["junk.bin"])
+        else:
+            self.assertEqual(foreign.read_bytes(), b"NOT A BACKUP")
+
+        # --force overrides; the result is a valid matching backup (a re-run then skips).
+        rc, _, err = _run_cli_session(["backup", str(wav), "-o", str(foreign_dir), "--no-config", "--force"])
+        self.assertEqual(rc, 0, err)
+        rc, out_txt, err = _run_cli_session(["backup", str(wav), "-o", str(foreign_dir), "--no-config", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out_txt)["skipped"])
+
+    def test_backup_refuses_session_archive_at_target_path(self) -> None:
+        """Issue #24: a session archive sitting at the legacy backup target is never silently overwritten."""
+        if not is_mka_supported():
+            self.skipTest("MKVToolNix not available")
+        root = self.tmp_dir / "nc_x8"
+        self._make_valid_x8_project(root)
+        sess_out = self.tmp_dir / "nc_sess"
+        rc, _, err = _run_cli_session(["session", "create", str(root), "-o", str(sess_out), "--yes", "--no-config"])
+        self.assertEqual(rc, 0, err)
+        archive = sess_out / "260924_0038.mka"
+        self.assertTrue(archive.is_file())
+        before = _file_sha256(archive)
+
+        # A legacy backup whose target path collides with the session archive refuses.
+        wav = generate_demo_tp7_wav(self.tmp_dir / "260924_0038.wav", duration_seconds=1.0, active_pairs=(1,))
+        rc, _, err = _run_cli_session(["backup", str(wav), "-o", str(sess_out), "--format", "mka", "--no-config"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Refusing to overwrite", err)
+        self.assertEqual(_file_sha256(archive), before)
+
+        # The session archive is untouched and still inspects as a session archive.
+        rc, out_txt, _ = _run_cli_session(["inspect", str(archive), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(json.loads(out_txt)["manifest"]["tracks"]), 3)
+
+    def test_restore_no_clobber_refusal_and_force(self) -> None:
+        """Issue #24: restore refuses to overwrite an existing output file unless --force."""
+        wav = generate_demo_tp7_wav(self.tmp_dir / "rs_wav.wav", duration_seconds=1.0, active_pairs=(1,))
+        out = self.tmp_dir / "rs_out"
+        # --include-silent archives every pair so the roundtrip stays whole-file bit-exact
+        # (with the default, non-active pairs are re-created as digital zeros on restore).
+        rc, out_txt, err = _run_cli_session(["backup", str(wav), "-o", str(out), "--no-config", "--include-silent", "--json"])
+        self.assertEqual(rc, 0, err)
+        backup_path = Path(json.loads(out_txt)["backup_path"])
+
+        # Fresh explicit target: succeeds, bit-identical to the source.
+        restored = self.tmp_dir / "rs_restored.wav"
+        rc, _, err = _run_cli_session(["restore", str(backup_path), "-o", str(restored)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(_file_sha256(wav), _file_sha256(restored))
+
+        # Existing explicit target: refused, file untouched.
+        before = _file_sha256(restored)
+        rc, _, err = _run_cli_session(["restore", str(backup_path), "-o", str(restored)])
+        self.assertEqual(rc, 1)
+        self.assertIn("Refusing to overwrite", err)
+        self.assertEqual(_file_sha256(restored), before)
+
+        # --force overrides.
+        rc, _, err = _run_cli_session(["restore", str(backup_path), "-o", str(restored), "--force"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(_file_sha256(wav), _file_sha256(restored))
+
+        # Default next-to-archive target: the first restore creates it, the second refuses.
+        rc, _, err = _run_cli_session(["restore", str(backup_path)])
+        self.assertEqual(rc, 0, err)
+        default_target = backup_path.parent / "rs_wav.wav"
+        self.assertTrue(default_target.is_file())
+        before = _file_sha256(default_target)
+        rc, _, err = _run_cli_session(["restore", str(backup_path)])
+        self.assertEqual(rc, 1)
+        self.assertIn("Refusing to overwrite", err)
+        self.assertEqual(_file_sha256(default_target), before)
+
+    def test_repack_no_clobber_refusal_and_force(self) -> None:
+        """Issue #24: repack skips valid targets, refuses invalid ones, --force overrides."""
+        wav = generate_demo_tp7_wav(self.tmp_dir / "rp_wav.wav", duration_seconds=1.0, active_pairs=(1,))
+        out = self.tmp_dir / "rp_out"
+        rc, out_txt, err = _run_cli_session(["backup", str(wav), "-o", str(out), "--no-config", "--json"])
+        self.assertEqual(rc, 0, err)
+        backed_up = json.loads(out_txt)
+        backup_path = Path(backed_up["backup_path"])
+        to_fmt = "flac" if backed_up["backup_format"] == "mka" else "mka"
+
+        repack_out = self.tmp_dir / "rp_repack"
+        rc, out_txt, err = _run_cli_session(["repack", str(backup_path), "--to", to_fmt, "-o", str(repack_out), "--json"])
+        self.assertEqual(rc, 0, err)
+        target = Path(json.loads(out_txt)["target_path"])
+        self.assertTrue(target.exists())
+
+        # Valid target: skip preserved.
+        rc, out_txt, err = _run_cli_session(["repack", str(backup_path), "--to", to_fmt, "-o", str(repack_out), "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out_txt)["skipped"])
+
+        # Foreign target: refused, untouched.
+        ext = target.suffix
+        foreign_dir = self.tmp_dir / "rp_foreign"
+        foreign_dir.mkdir()
+        foreign = foreign_dir / f"rp_wav{ext}"
+        if ext == ".tp7":
+            foreign.mkdir()
+            (foreign / "junk.bin").write_bytes(b"junk")
+        else:
+            foreign.write_bytes(b"NOT A REPACK")
+        rc, _, err = _run_cli_session(["repack", str(backup_path), "--to", to_fmt, "-o", str(foreign_dir)])
+        self.assertEqual(rc, 1)
+        self.assertIn("Refusing to overwrite", err)
+        self.assertTrue(foreign.exists())
+
+        # --force overrides and produces a valid target (a re-run then skips).
+        rc, _, err = _run_cli_session(["repack", str(backup_path), "--to", to_fmt, "-o", str(foreign_dir), "--force"])
+        self.assertEqual(rc, 0, err)
+        rc, out_txt, err = _run_cli_session(["repack", str(backup_path), "--to", to_fmt, "-o", str(foreign_dir), "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out_txt)["skipped"])
 
     def test_mka_backup_requires_mkvtoolnix(self) -> None:
         wav = generate_demo_tp7_wav(self.tmp_dir / "need_tools.wav", duration_seconds=0.5)
