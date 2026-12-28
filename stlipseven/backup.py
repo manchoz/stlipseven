@@ -1631,6 +1631,17 @@ def _decode_backup_stems(
 # ---------------------------------------------------------------------------
 
 
+def _is_session_archive_file(path: Path) -> bool:
+    """Content-sniff for a StlipSeven session archive (session.json attachment).
+
+    The import stays function-local: `stlipseven.session_archive` imports this
+    module, so a module-level import here would be circular.
+    """
+    from stlipseven.session_archive import is_session_archive
+
+    return is_session_archive(path)
+
+
 def resolve_repack_source(path: str | Path) -> tuple[Path, RepackFormat] | None:
     """Return `(resolved_path, format)` if `path` is a `.tp7/` bundle, `.mka`, `.wv`, or `.wav`."""
     resolved = resolve_backup_path(path)
@@ -1837,6 +1848,16 @@ def repack_backup(
             f"Unrecognized repack source '{source_path}'. Expected .tp7/ bundle, .mka, .wv, or .wav."
         )
     src_path, src_fmt = resolved
+    if _is_session_archive_file(src_path):
+        # Issue #10: a session archive has no repack target in v1 — refuse
+        # before any output directory or file is created, and never fall back
+        # to legacy repacking or another archive format.
+        raise BackupError(
+            f"'{src_path.name}' is a StlipSeven session archive; session repack is not "
+            "available in v1 (a session archive is already a single-file lossless .mka). "
+            "Use 'stlipseven inspect', 'stlipseven restore', or 'stlipseven extract' on "
+            "the archive, or re-run 'stlipseven session create' on the original sources."
+        )
     src_size = _path_size_bytes(src_path)
 
     dest_dir = Path(output_dir).expanduser().resolve() if output_dir is not None else src_path.parent
@@ -2029,5 +2050,11 @@ def collect_repack_sources(
                 ".wav": "wav",
             }.get(suffix)
             if fmt is not None and from_format in (None, fmt):
-                results.append(((root_p / fname).resolve(), fmt))
+                candidate = (root_p / fname).resolve()
+                if fmt == "mka" and _is_session_archive_file(candidate):
+                    # Issue #10: session archives have no repack target in v1;
+                    # prune them so a directory repack never attempts legacy
+                    # repacking of a session archive.
+                    continue
+                results.append((candidate, fmt))
     return results

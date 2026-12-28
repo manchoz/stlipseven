@@ -147,9 +147,11 @@ SESSION_ARCHIVE_SCHEMA = "stlipseven.session-archive"
 # derives active/inactive states under the current threshold from the cached
 # measurements without re-reading audio or rewriting the archive.
 SESSION_ARCHIVE_SCHEMA_VERSION = 3
-# Compatibility policy: a version bump is deliberate — archives created by a
-# newer release are rejected by older readers (readers accept v1..current).
-# The cross-version schema enforcement policy is owned by issue #10.
+# Compatibility policy (issue #10): a version bump is deliberate — readers
+# accept exactly the integers v1..current and reject anything else (including
+# bool/float lookalikes) with an actionable error. Session archives never
+# carry the legacy manifest.json; logical identity is the persistent track_id
+# bound to a container TrackUID, and an unresolved UID mapping fails closed.
 # First schema version carrying creation-time cached analysis; inspection keys
 # off the schema version (not mere key presence) so a foreign "analysis" object
 # on an older manifest can never crash the read-only derivation.
@@ -407,9 +409,13 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
         source,
     )
     version = data.get("schema_version")
+    # Membership alone is not enough: in Python True == 1 and 1.0 == 1, so
+    # JSON `true` / `1.0` would otherwise pass as a supported version.
     _require(
-        version in (1, 2, SESSION_ARCHIVE_SCHEMA_VERSION),
-        f"schema_version must be 1, 2, or {SESSION_ARCHIVE_SCHEMA_VERSION} "
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version in (1, 2, SESSION_ARCHIVE_SCHEMA_VERSION),
+        f"schema_version must be the integer 1, 2, or {SESSION_ARCHIVE_SCHEMA_VERSION} "
         f"(got {version!r})",
         source,
     )
@@ -449,7 +455,7 @@ def _validate_session_manifest(data: Any, source: str) -> dict[str, Any]:
     if version == 1:
         # Schema v1 always demonstrated alignment via a present time reference.
         _require(
-            isinstance(align_tr, int),
+            isinstance(align_tr, int) and not isinstance(align_tr, bool),
             "alignment.bwf_time_reference_samples must be an integer",
             source,
         )
@@ -848,10 +854,17 @@ def verify_session_archive(
                 container = by_uid.get(entry["container_track_uid"])
                 if container is None:
                     continue
+                raw_id = container.get("id")
+                if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id < 0:
+                    errors.append(
+                        f"track '{entry['track_id']}': container track matched by TrackUID "
+                        "has no valid track id"
+                    )
+                    continue
                 out_wav = Path(tmp_dir) / (
                     sanitize_path_component(entry["track_id"], fallback="track") + ".wav"
                 )
-                specs.append((int(container["id"]), out_wav, entry))
+                specs.append((raw_id, out_wav, entry))
             if specs:
                 cmd = [mkvextract, str(mka_path), "tracks"]
                 cmd += [f"{track_id}:{out}" for track_id, out, _ in specs]
@@ -1916,8 +1929,14 @@ def restore_session_archive(
                 )
             extracted = staging / f"extracted_{index}.wav"
             rebuilt = staging / f"restored_{index}.wav"
+            raw_id = container.get("id")
+            if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id < 0:
+                raise SessionArchiveError(
+                    f"track '{entry['track_id']}': container track matched by TrackUID "
+                    f"{entry['container_track_uid']} has no valid track id"
+                )
             plan.append((entry, extracted, rebuilt, target))
-            cmd.append(f"{int(container['id'])}:{extracted}")
+            cmd.append(f"{raw_id}:{extracted}")
         _backup._run_mkv_tool(cmd, "mkvextract (session restore)")
 
         for index, (entry, extracted, rebuilt, _target) in enumerate(plan):
