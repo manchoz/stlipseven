@@ -80,9 +80,10 @@ SUPPORTED_BIT_DEPTHS = (16, 24)
 VALID_STEREO_PAIRS = ((1, 2), (3, 4), (5, 6))
 MIN_TRACK_NUMBER = 1
 MAX_TRACK_NUMBER = 6
-# Numbered <NN>_<Name>.wav convention: one file = one logical track; the
-# number labels/orders the track. Two-digit numbering covers DAW stem exports.
-MAX_NUMBERED_TRACK_NUMBER = 99
+# Generic folder convention (folders with no X8 material): one folder = one
+# project ingesting every WAV. A leading <number>_ filename token claims that
+# track number — any positive integer, no upper cap; numberless files append
+# after the highest claimed number in sorted filename order.
 
 _FINGERPRINT_CHUNK_BYTES = 1024 * 1024
 
@@ -93,8 +94,10 @@ _X8_FILENAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Numbered: <NN>_<Name>.wav (DAW stem-export style). The number token never
-# contains an underscore and the name part may, so the split is unambiguous.
+# Generic folder convention: a leading <number>_ token claims that track
+# number (any digit count). The number token never contains an underscore and
+# the name part may, so the split is unambiguous. Files without a leading
+# number token are ingested too — see _attribute_wav_files.
 _NUMBERED_FILENAME_RE = re.compile(
     r"^(?P<number>\d+)_(?P<name>.+)\.wav$",
     re.IGNORECASE,
@@ -103,12 +106,12 @@ _NUMBERED_FILENAME_RE = re.compile(
 
 @dataclass
 class _SpecInfo:
-    """Parsed meaning of a filename spec token (X8) or numbered name.
+    """Parsed meaning of a filename spec token (X8) or generic-folder name.
 
-    For the numbered ``<NN>_<Name>.wav`` convention, ``track_name`` carries the
-    descriptive name and ``is_stereo`` is a placeholder: the filename implies
-    no channel count, so the logical layout derives from the file's header in
-    ``_read_numbered_source``.
+    For the generic folder convention, ``track_name`` carries the descriptive
+    name (humanized filename stem) and ``is_stereo`` is a placeholder: the
+    filename implies no channel count, so the logical layout derives from the
+    file's header in ``_read_numbered_source``.
     """
 
     role: Literal["track", "mix"]
@@ -182,9 +185,11 @@ class SessionProject:
     """One candidate session project (a parent folder + project prefix group).
 
     ``convention`` is the naming layout discovery detected for the project's
-    folder: ``"x8"`` (prefix-grouped recorder files) or ``"numbered"`` (one
-    folder-level project of ``<NN>_<Name>.wav`` files). It gates which
-    track-number/layout rules edited-plan revalidation applies.
+    folder: ``"x8"`` (prefix-grouped recorder files) or ``"numbered"`` (the
+    generic folder convention: one folder-level project ingesting every WAV —
+    leading-number files keep their track number, numberless files append in
+    sorted order). It gates which track-number/layout rules edited-plan
+    revalidation applies.
     """
 
     prefix: str
@@ -309,10 +314,11 @@ def _parse_spec(spec: str) -> _SpecInfo:
 
 
 def _parse_numbered_filename(name: str) -> tuple[int, str] | None:
-    """Split a numbered ``<NN>_<Name>.wav`` filename into (track number, name).
+    """Split a leading-``<number>_`` filename into (track number, name).
 
-    Returns None when the name does not match the numbered layout. The name
-    part is humanized (underscores become spaces) for logical-track display.
+    Returns None when the name has no leading number token (a numberless file,
+    which discovery still ingests — see _attribute_wav_files). The name part is
+    humanized (underscores become spaces) for logical-track display.
     """
     m = _NUMBERED_FILENAME_RE.match(name)
     if not m:
@@ -324,18 +330,18 @@ def _parse_numbered_filename(name: str) -> tuple[int, str] | None:
 
 
 def _parse_numbered_spec(number: int, track_name: str) -> _SpecInfo:
-    """Interpret a numbered-convention filename: one file = one logical track.
+    """Interpret a generic-convention filename: one file = one logical track.
 
     The layout placeholder stays mono; ``_read_numbered_source`` derives the
-    real mono/stereo layout from the file's header.
+    real mono/stereo layout from the file's header. Track numbers are any
+    positive integer (no upper cap); non-positive numbers fail closed.
     """
-    if not (MIN_TRACK_NUMBER <= number <= MAX_NUMBERED_TRACK_NUMBER):
+    if number < MIN_TRACK_NUMBER:
         return _SpecInfo(
             role="track", track_numbers=(number,), is_stereo=False,
             error=(
                 f"track number {number} out of range "
-                f"(expected {MIN_TRACK_NUMBER}..{MAX_NUMBERED_TRACK_NUMBER} "
-                "for the numbered <NN>_<Name>.wav convention)"
+                f"(expected a positive integer >= {MIN_TRACK_NUMBER})"
             ),
             track_name=track_name,
         )
@@ -470,7 +476,7 @@ def _read_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
 
 
 def _read_numbered_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
-    """Read one numbered-convention (``<NN>_<Name>.wav``) source WAV.
+    """Read one generic-convention source WAV.
 
     Unlike the X8 layout the filename implies no channel count: the logical
     layout (mono/stereo) derives from the file's actual header, and the
@@ -694,10 +700,12 @@ def _attribute_wav_files(
     The naming convention is detected per parent folder: when any WAV in the
     folder matches the X8 layout, the folder is X8-mode and files group by
     prefix (unparsed files sharing a known prefix are attributed as extra
-    non-single-pass material, the rest are unrecognized). Otherwise, when any
-    WAV matches the numbered ``<NN>_<Name>.wav`` layout, the whole folder forms
-    ONE group whose prefix is the folder name (one file = one logical track);
-    non-matching files are unrecognized.
+    non-single-pass material, the rest are unrecognized). Otherwise the folder
+    uses the generic convention: EVERY wav ingests into ONE group whose prefix
+    is the folder name (one file = one logical track). A leading ``<number>_``
+    token claims that track number (any positive integer); numberless files
+    append after the highest claimed number, assigned in sorted filename
+    order — nothing in a generic folder is unrecognized.
 
     Returns (groups, extra_material, unrecognized). Identical prefixes in
     different folders are never merged. Shared by discovery and edited-plan
@@ -738,15 +746,28 @@ def _attribute_wav_files(
                 else:
                     unrecognized.append(str(path))
             continue
-        # No X8 material in this folder: try the numbered convention.
+        # No X8 material in this folder: generic convention — ingest EVERY wav.
+        # Leading-<number>_ files keep their track number (any positive
+        # integer); numberless files append after the highest claimed number in
+        # sorted filename order (paths arrive sorted within each folder).
         members: list[tuple[Path, _SpecInfo]] = []
+        numberless: list[tuple[Path, str]] = []
+        highest = 0
         for path in paths:
             parsed = _parse_numbered_filename(path.name)
             if parsed is None:
-                unrecognized.append(str(path))
+                track_name = path.stem.replace("_", " ").strip() or path.stem
+                numberless.append((path, track_name))
                 continue
             number, track_name = parsed
-            members.append((path, _parse_numbered_spec(number, track_name)))
+            spec = _parse_numbered_spec(number, track_name)
+            members.append((path, spec))
+            if spec.error is None:
+                highest = max(highest, number)
+        next_number = highest + 1
+        for path, track_name in numberless:
+            members.append((path, _parse_numbered_spec(next_number, track_name)))
+            next_number += 1
         if members:
             prefix = folder.name or "session"
             groups[(folder, prefix)] = _DiscoveredGroup(
@@ -756,7 +777,8 @@ def _attribute_wav_files(
 
 
 def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
-    """Scan *root* recursively, group X8 material by (parent folder, prefix),
+    """Scan *root* recursively, group X8 material by (parent folder, prefix)
+    and ingest every WAV in X8-free folders as one folder-level project,
     validate each project, and return a reviewable SessionPlan. Writes nothing."""
     root = root.expanduser().resolve()
     output_dir = output_dir.expanduser().resolve()
@@ -930,10 +952,9 @@ def _parse_plan_source(
                 f"number (got {numbers})",
             )
             _plan_require(
-                all(MIN_TRACK_NUMBER <= n <= MAX_NUMBERED_TRACK_NUMBER for n in numbers),
-                f"{where}: track numbers must be within "
-                f"{MIN_TRACK_NUMBER}..{MAX_NUMBERED_TRACK_NUMBER} for the numbered "
-                f"convention (got {numbers})",
+                all(n >= MIN_TRACK_NUMBER for n in numbers),
+                f"{where}: track numbers must be positive integers "
+                f"(>= {MIN_TRACK_NUMBER}) for the numbered convention (got {numbers})",
             )
         else:
             _plan_require(

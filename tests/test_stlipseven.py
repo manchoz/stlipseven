@@ -762,16 +762,20 @@ class TestStlipSeven(unittest.TestCase):
         self.assertEqual(proj["excluded_sources"], [])
         self.assertEqual(list(root.rglob("*.mka")), [])
 
-        # Non-matching WAVs in a numbered folder are surfaced, never dropped silently.
+        # Numberless WAVs in a generic folder are ingested, never dropped:
+        # they append after the highest claimed track number in sorted order.
         _write_x8_wav(root / "bounce.wav", channels=2)
         rc, out, err = _run_cli_session(
             ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
         )
         plan = json.loads(out)
         self.assertEqual(plan["project_count"], 1)
-        self.assertEqual(len(plan["unrecognized_files"]), 1)
-        self.assertTrue(plan["unrecognized_files"][0].endswith("bounce.wav"))
-        self.assertIn("unrecognized WAV", err)
+        self.assertEqual(plan["unrecognized_files"], [])
+        tracks = plan["projects"][0]["selected_tracks"]
+        self.assertEqual([t["track_numbers"] for t in tracks], [[1], [2], [3], [10], [11]])
+        self.assertEqual(tracks[-1]["logical_name"], "Track 11 (bounce)")
+        self.assertEqual(tracks[-1]["track_id"], "track-11")
+        self.assertEqual(tracks[-1]["layout"], "stereo")
 
         # Mixed folder: any X8 match keeps the folder in X8 mode; numbered files
         # there are not reclassified into a folder-level project.
@@ -806,12 +810,27 @@ class TestStlipSeven(unittest.TestCase):
             any("duplicate assignment of track 1" in e for e in proj["errors"]), proj["errors"]
         )
 
-        # Out-of-range track number (numbered cap is 99; the X8 cap stays 6).
+        # The generic-convention cap is lifted: any positive integer is a valid
+        # track number (the X8 cap stays 6).
+        big_root = self.tmp_dir / "num_big"
+        _write_x8_wav(big_root / "100_Big.wav", channels=1)
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(big_root), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        big_proj = json.loads(out)["projects"][0]
+        self.assertTrue(big_proj["valid"], big_proj["errors"])
+        self.assertEqual(big_proj["selected_tracks"][0]["track_numbers"], [100])
+        self.assertEqual(big_proj["selected_tracks"][0]["logical_name"], "Track 100 (Big)")
+
+        # Non-positive track numbers still fail closed.
         proj = _session_invalid_plan(
-            self, lambda f: _write_x8_wav(f / "100_Big.wav", channels=1), "num_range"
+            self, lambda f: _write_x8_wav(f / "0_Zero.wav", channels=1), "num_zero"
         )
         self.assertFalse(proj["valid"])
-        self.assertTrue(any("out of range" in e for e in proj["errors"]), proj["errors"])
+        self.assertTrue(
+            any("positive integer" in e for e in proj["errors"]), proj["errors"]
+        )
 
         # More than two channels cannot form a logical track.
         proj = _session_invalid_plan(
@@ -820,6 +839,55 @@ class TestStlipSeven(unittest.TestCase):
         self.assertFalse(proj["valid"])
         self.assertTrue(
             any("4 channel(s) is not supported" in e for e in proj["errors"]), proj["errors"]
+        )
+
+    def test_session_create_generic_folder_ingests_numberless_wavs(self) -> None:
+        """Any WAV filename ingests in X8-free folders; numberless append in order."""
+        # Numberless-only folder: tracks number 1..N in sorted filename order.
+        root = self.tmp_dir / "generic" / "Plain_Folder"
+        _write_x8_wav(root / "Snare.wav", channels=1)
+        _write_x8_wav(root / "Kick.wav", channels=1)
+        _write_x8_wav(root / "Overheads.wav", channels=2)
+        out_dir = self.tmp_dir / "generic_out"
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        self.assertEqual(plan["project_count"], 1)
+        self.assertEqual(plan["unrecognized_files"], [])
+        proj = plan["projects"][0]
+        self.assertEqual(proj["convention"], "numbered")
+        self.assertEqual(proj["project_id"], "Plain_Folder")
+        self.assertTrue(proj["valid"], proj["errors"])
+        tracks = proj["selected_tracks"]
+        # Sorted filename order: Kick, Overheads, Snare -> tracks 1, 2, 3.
+        self.assertEqual([t["track_numbers"] for t in tracks], [[1], [2], [3]])
+        self.assertEqual(
+            [t["logical_name"] for t in tracks],
+            ["Track 1 (Kick)", "Track 2 (Overheads)", "Track 3 (Snare)"],
+        )
+        self.assertEqual([t["layout"] for t in tracks], ["mono", "stereo", "mono"])
+
+        # Mixed folder: numbered files keep their numbers; numberless files
+        # append after the highest claimed number in sorted order.
+        mixed = self.tmp_dir / "generic" / "Mixed_Folder"
+        _write_x8_wav(mixed / "02_Snare.wav", channels=1)
+        _write_x8_wav(mixed / "05_Room.wav", channels=1)
+        _write_x8_wav(mixed / "Ambience.wav", channels=2)
+        _write_x8_wav(mixed / "Kick.wav", channels=1)
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(mixed), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        proj = json.loads(out)["projects"][0]
+        self.assertTrue(proj["valid"], proj["errors"])
+        tracks = proj["selected_tracks"]
+        # Claimed {2, 5}; numberless sorted: Ambience.wav, Kick.wav -> 6, 7.
+        self.assertEqual([t["track_numbers"] for t in tracks], [[2], [5], [6], [7]])
+        self.assertEqual(
+            [t["logical_name"] for t in tracks],
+            ["Track 2 (Snare)", "Track 5 (Room)", "Track 6 (Ambience)", "Track 7 (Kick)"],
         )
 
     def test_session_create_numbered_plan_revalidation(self) -> None:
@@ -2511,6 +2579,54 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("matches no non-MIX logical track", err)
         self.assertNotIn("Traceback", err)
         self.assertFalse((out_missing / "260924_0038.mka").exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_tempo_track_widened_range(self) -> None:
+        """--tempo-track takes any positive integer (the argparse cap is lifted)."""
+        root = self.tmp_dir / "tempo_wide" / "Take"
+        _write_x8_synth_wav(root / "01_Click.wav", 1, mode="click", bpm=120.0)
+        _write_x8_synth_wav(root / "02_Click.wav", 1, mode="click", bpm=120.0)
+
+        # Explicit selection works in a generic (numbered-convention) project.
+        out_ok = self.tmp_dir / "tempo_wide_ok"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_ok), "--yes",
+             "--tempo-track", "2"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        rc, out, err = _run_cli_session(
+            ["inspect", str(out_ok / "Take.mka"), "--json"], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        analysis = json.loads(out)["manifest"]["analysis"]
+        self.assertEqual(analysis["tempo_track"], "track-2")
+        self.assertEqual(analysis["tempo_track_selection"], "explicit")
+
+        # Beyond the old 1..99 cap the value now parses and fails only at
+        # creation when it matches no logical track (no argparse "invalid choice").
+        out_big = self.tmp_dir / "tempo_wide_big"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_big), "--yes",
+             "--tempo-track", "150"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("--tempo-track 150", err)
+        self.assertIn("matches no non-MIX logical track", err)
+        self.assertNotIn("invalid choice", err)
+        self.assertFalse((out_big / "Take.mka").exists())
+
+        # Non-positive choices fail fast, before any archive write.
+        out_zero = self.tmp_dir / "tempo_wide_zero"
+        rc, _out, err = _run_cli_session(
+            ["session", "create", str(root), "-o", str(out_zero), "--yes",
+             "--tempo-track", "0"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("positive integer", err)
+        self.assertFalse((out_zero / "Take.mka").exists())
 
     @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
     def test_session_create_key_aggregates_active_non_mix(self) -> None:

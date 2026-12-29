@@ -1072,6 +1072,11 @@ def _select_tempo_source(
     """
     sources = project.sources
     if tempo_track is not None:
+        if tempo_track < 1:
+            raise SessionArchiveError(
+                f"project '{project.project_id}': --tempo-track must be a positive "
+                f"integer (got {tempo_track})"
+            )
         matches = [
             index
             for index, src in enumerate(sources)
