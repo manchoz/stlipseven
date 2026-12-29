@@ -525,6 +525,24 @@ elif mode == "flip-convention":
     # Edited convention contradicts the fresh per-folder discovery mode.
     proj = data["projects"][0]
     proj["convention"] = "x8" if proj.get("convention") == "numbered" else "numbered"
+elif mode == "dodge-folder-flip":
+    # C1 regression: flip the convention AND point folder at an unrelated empty
+    # directory — the check must still fire via the sources' real parent folders.
+    proj = data["projects"][0]
+    proj["convention"] = "x8" if proj.get("convention") == "numbered" else "numbered"
+    proj["folder"] = os.environ["STLIPSEVEN_TEST_DODGE_DIR"]
+elif mode == "drop-convention":
+    # C3 regression: a v3 plan without the convention key must be rejected.
+    del data["projects"][0]["convention"]
+elif mode == "change-root-folder":
+    # C2 regression: root_folder is pinned to the invocation's scan folder.
+    data["root_folder"] = os.environ["STLIPSEVEN_TEST_DODGE_DIR"]
+elif mode == "outside-root-source":
+    # C1/C2 regression: a byte-identical source outside the scan root (physical
+    # freshness checks pass) must fail the fresh-discovery gate.
+    data["projects"][0]["selected_tracks"][0]["source_path"] = os.environ[
+        "STLIPSEVEN_TEST_OUTSIDE_SOURCE"
+    ]
 elif mode == "numbered-two-numbers":
     # Numbered-convention track claiming two track numbers (X8 pair style).
     track = data["projects"][0]["selected_tracks"][0]
@@ -723,7 +741,7 @@ class TestStlipSeven(unittest.TestCase):
         self.assertEqual([t["track_numbers"] for t in proj["selected_tracks"]], [[1], [5]])
 
     def test_session_create_numbered_convention_discovery(self) -> None:
-        """<NN>_<Name>.wav folders form one folder-level project; layout from headers."""
+        """Generic folders ingest every WAV as one project; layout from headers."""
         root = self.tmp_dir / "numbered" / "My_Session"
         _write_x8_wav(root / "01_Kick.wav", channels=1)
         _write_x8_wav(root / "02_Snare.wav", channels=1)
@@ -890,6 +908,25 @@ class TestStlipSeven(unittest.TestCase):
             ["Track 2 (Snare)", "Track 5 (Room)", "Track 6 (Ambience)", "Track 7 (Kick)"],
         )
 
+        # A numberless file sorting BEFORE the numbered files still appends
+        # after the highest claimed number (sorted order only sequences the
+        # numberless files among themselves).
+        early = self.tmp_dir / "generic" / "Early_Folder"
+        _write_x8_wav(early / "!Intro.wav", channels=1)
+        _write_x8_wav(early / "02_Snare.wav", channels=1)
+        rc, out, err = _run_cli_session(
+            ["session", "create", str(early), "-o", str(out_dir)], stdin=io.StringIO("")
+        )
+        self.assertEqual(rc, 0, err)
+        proj = json.loads(out)["projects"][0]
+        self.assertTrue(proj["valid"], proj["errors"])
+        tracks = proj["selected_tracks"]
+        self.assertEqual([t["track_numbers"] for t in tracks], [[2], [3]])
+        self.assertEqual(
+            [t["logical_name"] for t in tracks],
+            ["Track 2 (Snare)", "Track 3 (!Intro)"],
+        )
+
     def test_session_create_generic_folder_rejects_invalid_number_claims(self) -> None:
         """Signed/empty number claims fail closed, not silent numberless ingest."""
         # Signed tokens are attempted number claims, not numberless names.
@@ -911,6 +948,60 @@ class TestStlipSeven(unittest.TestCase):
             self.assertTrue(
                 any("empty name" in e for e in proj["errors"]), proj["errors"]
             )
+
+    def test_session_edit_revalidation_hardening(self) -> None:
+        """C1-C3: root pin, required convention, per-source convention + confinement."""
+        root = self.tmp_dir / "harden" / "Take1"
+        _write_x8_wav(root / "01_Kick.wav", channels=1)
+        _write_x8_wav(root / "02_Snare.wav", channels=1)
+        out_dir = self.tmp_dir / "harden_out"
+        dodge = self.tmp_dir / "dodge_empty"
+        dodge.mkdir()
+        os.environ["STLIPSEVEN_TEST_DODGE_DIR"] = str(dodge)
+
+        # C2: root_folder is pinned to the invocation's scan folder.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "change-root-folder",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("differs from the invocation's scan folder", err)
+        self.assertNotIn("Traceback", err)
+
+        # C3: the convention key is required in v3 plans.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "drop-convention",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("missing required field 'convention'", err)
+
+        # C1: flipping the convention while dodging folder at an empty directory
+        # still fails — the check follows the sources' real parent folders.
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "dodge-folder-flip",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("does not match the fresh discovery mode", err)
+
+        # C1/C2: a byte-identical source outside the scan root fails closed.
+        outside = self.tmp_dir / "outside_copy.wav"
+        outside.write_bytes((root / "01_Kick.wav").read_bytes())
+        os.environ["STLIPSEVEN_TEST_OUTSIDE_SOURCE"] = str(outside)
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "outside-root-source",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("no fresh discovery group", err)
+        self.assertNotIn("Traceback", err)
+        for var in ("STLIPSEVEN_TEST_DODGE_DIR", "STLIPSEVEN_TEST_OUTSIDE_SOURCE"):
+            os.environ.pop(var, None)
 
     def test_session_create_numbered_plan_revalidation(self) -> None:
         """Numbered plans round-trip through --edit; convention flips fail closed."""
@@ -2640,15 +2731,33 @@ class TestStlipSeven(unittest.TestCase):
         self.assertFalse((out_big / "Take.mka").exists())
 
         # Non-positive choices fail fast, before any archive write.
-        out_zero = self.tmp_dir / "tempo_wide_zero"
-        rc, _out, err = _run_cli_session(
-            ["session", "create", str(root), "-o", str(out_zero), "--yes",
-             "--tempo-track", "0"],
-            stdin=io.StringIO(""),
-        )
-        self.assertEqual(rc, 2)
-        self.assertIn("positive integer", err)
-        self.assertFalse((out_zero / "Take.mka").exists())
+        for value in ("0", "-3"):
+            out_bad = self.tmp_dir / f"tempo_wide_bad_{value}"
+            rc, _out, err = _run_cli_session(
+                ["session", "create", str(root), "-o", str(out_bad), "--yes",
+                 "--tempo-track", value],
+                stdin=io.StringIO(""),
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("positive integer", err)
+            self.assertFalse((out_bad / "Take.mka").exists())
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_create_tempo_track_nonpositive_library_check(self) -> None:
+        """Creation-time check fails closed for library callers (CLI fast-fail bypass)."""
+        from stlipseven.session import discover_session_plan
+        from stlipseven.session_archive import SessionArchiveError, create_session_archive
+
+        root = self.tmp_dir / "tempo_lib" / "Take"
+        _write_x8_wav(root / "01_Kick.wav", channels=1)
+        plan = discover_session_plan(root, self.tmp_dir / "tempo_lib_out")
+        self.assertEqual(len(plan.projects), 1)
+        proj = plan.projects[0]
+        self.assertTrue(proj.is_valid, proj.errors)
+        with self.assertRaises(SessionArchiveError) as ctx:
+            create_session_archive(proj, tempo_track=0)
+        self.assertIn("positive integer", str(ctx.exception))
+        self.assertFalse(proj.output_path.exists())
 
     @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
     def test_session_create_key_aggregates_active_non_mix(self) -> None:
@@ -2965,6 +3074,69 @@ class TestStlipSeven(unittest.TestCase):
         self.assertIn("Restored session '260924_0038' (3 track(s))", out)
         self.assertIn("260924_0038_1.WAV", out)
         self.assertIn("260924_0038_3-4.WAV", out)
+
+    @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
+    def test_session_generic_project_create_restore_extract_e2e(self) -> None:
+        """Generic project end-to-end: create → restore → extract, bit-exact, Track N (Name) stems."""
+        root = self.tmp_dir / "e2e" / "My_Session"
+        _write_x8_wav(root / "01_Kick.wav", channels=1)
+        _write_x8_wav(root / "02_Overheads.wav", channels=2)
+        _write_x8_wav(root / "Room.wav", channels=1)  # numberless → appends as track 3
+        out_dir = self.tmp_dir / "e2e_out"
+        archive = self._create_session_archive(root, out_dir, prefix="My_Session")
+
+        # Restore: one WAV per logical track under the original source names,
+        # payloads sample-for-sample vs an independent test-side RIFF walk.
+        rc, out, err = _run_cli_session(
+            ["restore", str(archive), "-o", str(self.tmp_dir / "e2e_restored"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["project_id"], "My_Session")
+        self.assertEqual(result["track_count"], 3)
+        by_id = {t["track_id"]: t for t in result["tracks"]}
+        self.assertEqual(set(by_id), {"track-1", "track-2", "track-3"})
+        expected = {
+            "track-1": (root / "01_Kick.wav", 1, "01_Kick.wav"),
+            "track-2": (root / "02_Overheads.wav", 2, "02_Overheads.wav"),
+            "track-3": (root / "Room.wav", 1, "Room.wav"),
+        }
+        for tid, (src, channels, fname) in expected.items():
+            t = by_id[tid]
+            restored = Path(t["restored_path"])
+            self.assertTrue(restored.is_file(), tid)
+            self.assertEqual(restored.name, fname)
+            self.assertEqual(_wav_payload_bytes(restored), _wav_payload_bytes(src))
+            self.assertEqual(_wav_fmt_fields(restored), (channels, 44100, 24))
+
+        # Extract: stems named from logical names (Track N (Name).wav) + sidecar,
+        # payloads sample-for-sample vs the sources.
+        rc, out, err = _run_cli_session(
+            ["extract", str(archive), "-o", str(self.tmp_dir / "e2e_stems"), "--json"],
+            stdin=io.StringIO(""),
+        )
+        self.assertEqual(rc, 0, err)
+        result = json.loads(out)
+        dest = Path(result["output_dir"])
+        sidecar = json.loads((dest / "stems.json").read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["schema"], "stlipseven.stems")
+        self.assertEqual(sidecar["kind"], "session")
+        tracks = {t["logical_name"]: t for t in sidecar["tracks"]}
+        self.assertEqual(
+            set(tracks), {"Track 1 (Kick)", "Track 2 (Overheads)", "Track 3 (Room)"}
+        )
+        stem_sources = {
+            "Track 1 (Kick)": root / "01_Kick.wav",
+            "Track 2 (Overheads)": root / "02_Overheads.wav",
+            "Track 3 (Room)": root / "Room.wav",
+        }
+        for name, src in stem_sources.items():
+            t = tracks[name]
+            self.assertEqual(t["filename"], f"{name}.wav")
+            stem = dest / t["filename"]
+            self.assertTrue(stem.is_file(), name)
+            self.assertEqual(_wav_payload_bytes(stem), _wav_payload_bytes(src))
 
     @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
     def test_session_restore_destinations_and_no_clobber(self) -> None:
