@@ -112,7 +112,7 @@ def _bext_chunk(
     return b"bext" + struct.pack("<I", len(body)) + bytes(body)
 
 
-def _write_x8_wav(
+def _write_test_wav(
     path: Path,
     channels: int,
     *,
@@ -132,7 +132,7 @@ def _write_x8_wav(
     acid_root_midi: int = 48,
     extra_chunks: tuple[bytes, ...] = (),
 ) -> Path:
-    """Write a deterministic synthetic recorder WAV (optionally BWF/RF64/float).
+    """Write a deterministic synthetic test WAV (optionally BWF/RF64/float).
 
     `cue_markers` is a list of (cue_id, sample_offset, label); `bpm` adds an
     ACID tempo chunk; `extra_chunks` appends raw pre-built RIFF chunks before
@@ -473,6 +473,9 @@ if mode == "utf16-json":
 
 if mode == "bump-schema":
     data["schema_version"] = 99
+elif mode == "float-schema":
+    # Float lookalike of the current schema version must be rejected.
+    data["schema_version"] = float(data["schema_version"])
 elif mode == "strip-fingerprint":
     del data["projects"][0]["selected_tracks"][0]["fingerprint_sha256"]
 elif mode == "rename":
@@ -656,8 +659,8 @@ class TestStlipSeven(unittest.TestCase):
     def _make_valid_x8_project(self, folder: Path, prefix: str = "260924_0038") -> Path:
         """Three aligned stereo pairs + an excluded MIX, all sharing BWF timing."""
         for pair in ("1-2", "3-4", "5-6"):
-            _write_x8_wav(folder / f"{prefix}_{pair}.WAV", channels=2)
-        _write_x8_wav(folder / f"{prefix}_MIX.WAV", channels=2)
+            _write_test_wav(folder / f"{prefix}_{pair}.WAV", channels=2)
+        _write_test_wav(folder / f"{prefix}_MIX.WAV", channels=2)
         return folder
 
     def test_session_create_discovery_and_plan_review(self) -> None:
@@ -665,7 +668,7 @@ class TestStlipSeven(unittest.TestCase):
         root = self.tmp_dir / "x8root"
         self._make_valid_x8_project(root / "takeA", prefix="260924_0038")
         # A different take (different prefix) in the same folder stays separate.
-        _write_x8_wav(root / "takeA" / "260924_0039_1.WAV", channels=1)
+        _write_test_wav(root / "takeA" / "260924_0039_1.WAV", channels=1)
         # Identical prefix in a different folder is NOT merged across the boundary.
         self._make_valid_x8_project(root / "takeB", prefix="260924_0038")
 
@@ -721,9 +724,9 @@ class TestStlipSeven(unittest.TestCase):
 
         # Mixed mono/stereo: mono channels are never paired or duplicated.
         mixed = self.tmp_dir / "mixed"
-        _write_x8_wav(mixed / "TASCAM_0001_1.WAV", channels=1)
-        _write_x8_wav(mixed / "TASCAM_0001_2.WAV", channels=1)
-        _write_x8_wav(mixed / "TASCAM_0001_3-4.WAV", channels=2)
+        _write_test_wav(mixed / "TASCAM_0001_1.WAV", channels=1)
+        _write_test_wav(mixed / "TASCAM_0001_2.WAV", channels=1)
+        _write_test_wav(mixed / "TASCAM_0001_3-4.WAV", channels=2)
         rc, out, _ = _run_cli_session(["session", "create", str(mixed)], stdin=io.StringIO(""))
         proj = json.loads(out)["projects"][0]
         self.assertTrue(proj["valid"], proj["errors"])
@@ -733,8 +736,8 @@ class TestStlipSeven(unittest.TestCase):
 
         # Numbering gaps and silent tracks are retained.
         gaps = self.tmp_dir / "gaps"
-        _write_x8_wav(gaps / "TASCAM_0007_1.WAV", channels=1)
-        _write_x8_wav(gaps / "TASCAM_0007_5.WAV", channels=1, silent=True)
+        _write_test_wav(gaps / "TASCAM_0007_1.WAV", channels=1)
+        _write_test_wav(gaps / "TASCAM_0007_5.WAV", channels=1, silent=True)
         rc, out, _ = _run_cli_session(["session", "create", str(gaps)], stdin=io.StringIO(""))
         proj = json.loads(out)["projects"][0]
         self.assertTrue(proj["valid"], proj["errors"])
@@ -743,10 +746,10 @@ class TestStlipSeven(unittest.TestCase):
     def test_session_create_numbered_convention_discovery(self) -> None:
         """Generic folders ingest every WAV as one project; layout from headers."""
         root = self.tmp_dir / "numbered" / "My_Session"
-        _write_x8_wav(root / "01_Kick.wav", channels=1)
-        _write_x8_wav(root / "02_Snare.wav", channels=1)
-        _write_x8_wav(root / "03_Overheads.wav", channels=2)
-        _write_x8_wav(root / "10_Room_Mic.wav", channels=1)
+        _write_test_wav(root / "01_Kick.wav", channels=1)
+        _write_test_wav(root / "02_Snare.wav", channels=1)
+        _write_test_wav(root / "03_Overheads.wav", channels=2)
+        _write_test_wav(root / "10_Room_Mic.wav", channels=1)
         out_dir = self.tmp_dir / "numbered_out"
         rc, out, err = _run_cli_session(
             ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
@@ -782,7 +785,7 @@ class TestStlipSeven(unittest.TestCase):
 
         # Numberless WAVs in a generic folder are ingested, never dropped:
         # they append after the highest claimed track number in sorted order.
-        _write_x8_wav(root / "bounce.wav", channels=2)
+        _write_test_wav(root / "bounce.wav", channels=2)
         rc, out, err = _run_cli_session(
             ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
         )
@@ -798,8 +801,8 @@ class TestStlipSeven(unittest.TestCase):
         # Mixed folder: any X8 match keeps the folder in X8 mode; numbered files
         # there are not reclassified into a folder-level project.
         mixed = self.tmp_dir / "mixed_conv"
-        _write_x8_wav(mixed / "TASCAM_0001_1.WAV", channels=1)
-        _write_x8_wav(mixed / "01_Kick.wav", channels=1)
+        _write_test_wav(mixed / "TASCAM_0001_1.WAV", channels=1)
+        _write_test_wav(mixed / "01_Kick.wav", channels=1)
         rc, out, err = _run_cli_session(
             ["session", "create", str(mixed), "-o", str(out_dir)], stdin=io.StringIO("")
         )
@@ -818,8 +821,8 @@ class TestStlipSeven(unittest.TestCase):
         proj = _session_invalid_plan(
             self,
             lambda f: (
-                _write_x8_wav(f / "01_Kick.wav", channels=1),
-                _write_x8_wav(f / "01_Snare.wav", channels=1),
+                _write_test_wav(f / "01_Kick.wav", channels=1),
+                _write_test_wav(f / "01_Snare.wav", channels=1),
             ),
             "num_dup",
         )
@@ -831,7 +834,7 @@ class TestStlipSeven(unittest.TestCase):
         # The generic-convention cap is lifted: any positive integer is a valid
         # track number (the X8 cap stays 6).
         big_root = self.tmp_dir / "num_big"
-        _write_x8_wav(big_root / "100_Big.wav", channels=1)
+        _write_test_wav(big_root / "100_Big.wav", channels=1)
         rc, out, err = _run_cli_session(
             ["session", "create", str(big_root), "-o", str(out_dir)], stdin=io.StringIO("")
         )
@@ -843,7 +846,7 @@ class TestStlipSeven(unittest.TestCase):
 
         # Non-positive track numbers still fail closed.
         proj = _session_invalid_plan(
-            self, lambda f: _write_x8_wav(f / "0_Zero.wav", channels=1), "num_zero"
+            self, lambda f: _write_test_wav(f / "0_Zero.wav", channels=1), "num_zero"
         )
         self.assertFalse(proj["valid"])
         self.assertTrue(
@@ -852,7 +855,7 @@ class TestStlipSeven(unittest.TestCase):
 
         # More than two channels cannot form a logical track.
         proj = _session_invalid_plan(
-            self, lambda f: _write_x8_wav(f / "01_Quad.wav", channels=4), "num_ch"
+            self, lambda f: _write_test_wav(f / "01_Quad.wav", channels=4), "num_ch"
         )
         self.assertFalse(proj["valid"])
         self.assertTrue(
@@ -863,9 +866,9 @@ class TestStlipSeven(unittest.TestCase):
         """Any WAV filename ingests in X8-free folders; numberless append in order."""
         # Numberless-only folder: tracks number 1..N in sorted filename order.
         root = self.tmp_dir / "generic" / "Plain_Folder"
-        _write_x8_wav(root / "Snare.wav", channels=1)
-        _write_x8_wav(root / "Kick.wav", channels=1)
-        _write_x8_wav(root / "Overheads.wav", channels=2)
+        _write_test_wav(root / "Snare.wav", channels=1)
+        _write_test_wav(root / "Kick.wav", channels=1)
+        _write_test_wav(root / "Overheads.wav", channels=2)
         out_dir = self.tmp_dir / "generic_out"
         rc, out, err = _run_cli_session(
             ["session", "create", str(root), "-o", str(out_dir)], stdin=io.StringIO("")
@@ -890,10 +893,10 @@ class TestStlipSeven(unittest.TestCase):
         # Mixed folder: numbered files keep their numbers; numberless files
         # append after the highest claimed number in sorted order.
         mixed = self.tmp_dir / "generic" / "Mixed_Folder"
-        _write_x8_wav(mixed / "02_Snare.wav", channels=1)
-        _write_x8_wav(mixed / "05_Room.wav", channels=1)
-        _write_x8_wav(mixed / "Ambience.wav", channels=2)
-        _write_x8_wav(mixed / "Kick.wav", channels=1)
+        _write_test_wav(mixed / "02_Snare.wav", channels=1)
+        _write_test_wav(mixed / "05_Room.wav", channels=1)
+        _write_test_wav(mixed / "Ambience.wav", channels=2)
+        _write_test_wav(mixed / "Kick.wav", channels=1)
         rc, out, err = _run_cli_session(
             ["session", "create", str(mixed), "-o", str(out_dir)], stdin=io.StringIO("")
         )
@@ -912,8 +915,8 @@ class TestStlipSeven(unittest.TestCase):
         # after the highest claimed number (sorted order only sequences the
         # numberless files among themselves).
         early = self.tmp_dir / "generic" / "Early_Folder"
-        _write_x8_wav(early / "!Intro.wav", channels=1)
-        _write_x8_wav(early / "02_Snare.wav", channels=1)
+        _write_test_wav(early / "!Intro.wav", channels=1)
+        _write_test_wav(early / "02_Snare.wav", channels=1)
         rc, out, err = _run_cli_session(
             ["session", "create", str(early), "-o", str(out_dir)], stdin=io.StringIO("")
         )
@@ -932,7 +935,7 @@ class TestStlipSeven(unittest.TestCase):
         # Signed tokens are attempted number claims, not numberless names.
         for name in ("-1_Kick.wav", "+5_Kick.wav"):
             proj = _session_invalid_plan(
-                self, lambda f, n=name: _write_x8_wav(f / n, channels=1), "num_signed"
+                self, lambda f, n=name: _write_test_wav(f / n, channels=1), "num_signed"
             )
             self.assertFalse(proj["valid"])
             self.assertTrue(
@@ -942,18 +945,30 @@ class TestStlipSeven(unittest.TestCase):
         # Empty name parts fail closed instead of silently losing the claim.
         for name in ("05_.wav", "05___.wav"):
             proj = _session_invalid_plan(
-                self, lambda f, n=name: _write_x8_wav(f / n, channels=1), "num_empty_name"
+                self, lambda f, n=name: _write_test_wav(f / n, channels=1), "num_empty_name"
             )
             self.assertFalse(proj["valid"])
             self.assertTrue(
                 any("empty name" in e for e in proj["errors"]), proj["errors"]
             )
 
+        # An invalid claim mixed with numberless files still fails the project
+        # closed — the numberless append never launders the invalid claim.
+        def mixed(f: Path) -> None:
+            _write_test_wav(f / "0_Zero.wav", channels=1)
+            _write_test_wav(f / "bounce.wav", channels=2)
+
+        proj = _session_invalid_plan(self, mixed, "num_mixed_invalid")
+        self.assertFalse(proj["valid"])
+        self.assertTrue(
+            any("positive integer" in e for e in proj["errors"]), proj["errors"]
+        )
+
     def test_session_edit_revalidation_hardening(self) -> None:
         """C1-C3: root pin, required convention, per-source convention + confinement."""
         root = self.tmp_dir / "harden" / "Take1"
-        _write_x8_wav(root / "01_Kick.wav", channels=1)
-        _write_x8_wav(root / "02_Snare.wav", channels=1)
+        _write_test_wav(root / "01_Kick.wav", channels=1)
+        _write_test_wav(root / "02_Snare.wav", channels=1)
         out_dir = self.tmp_dir / "harden_out"
         dodge = self.tmp_dir / "dodge_empty"
         dodge.mkdir()
@@ -1006,9 +1021,9 @@ class TestStlipSeven(unittest.TestCase):
     def test_session_create_numbered_plan_revalidation(self) -> None:
         """Numbered plans round-trip through --edit; convention flips fail closed."""
         root = self.tmp_dir / "num_edit" / "Take1"
-        _write_x8_wav(root / "01_Kick.wav", channels=1)
-        _write_x8_wav(root / "02_Snare.wav", channels=1)
-        _write_x8_wav(root / "03_Overheads.wav", channels=2)
+        _write_test_wav(root / "01_Kick.wav", channels=1)
+        _write_test_wav(root / "02_Snare.wav", channels=1)
+        _write_test_wav(root / "03_Overheads.wav", channels=2)
         out_dir = self.tmp_dir / "num_edit_out"
         plan_out = self.tmp_dir / "num_approved_plan.json"
 
@@ -1031,8 +1046,8 @@ class TestStlipSeven(unittest.TestCase):
         # Flipping the declared convention fails closed against fresh discovery
         # (mono-only folder, so the X8 parse rules alone would not catch it).
         mono_root = self.tmp_dir / "num_flip" / "Take2"
-        _write_x8_wav(mono_root / "01_Kick.wav", channels=1)
-        _write_x8_wav(mono_root / "02_Snare.wav", channels=1)
+        _write_test_wav(mono_root / "01_Kick.wav", channels=1)
+        _write_test_wav(mono_root / "02_Snare.wav", channels=1)
         flip_out = self.tmp_dir / "num_flip_out"
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(mono_root), "-o", str(flip_out), "--edit"],
@@ -1065,29 +1080,29 @@ class TestStlipSeven(unittest.TestCase):
 
         # Duplicate track assignment (mono 1 + pair 1-2 both claim track 1).
         proj = plan_for(lambda f: (
-            _write_x8_wav(f / "P_1.WAV", channels=1),
-            _write_x8_wav(f / "P_1-2.WAV", channels=2),
+            _write_test_wav(f / "P_1.WAV", channels=1),
+            _write_test_wav(f / "P_1-2.WAV", channels=2),
         ))
         self.assertFalse(proj["valid"])
         self.assertTrue(any("duplicate assignment of track 1" in e for e in proj["errors"]), proj["errors"])
 
         # Invalid pairing (2-3 is not an allowed stereo link).
-        proj = plan_for(lambda f: _write_x8_wav(f / "P_2-3.WAV", channels=2))
+        proj = plan_for(lambda f: _write_test_wav(f / "P_2-3.WAV", channels=2))
         self.assertFalse(proj["valid"])
         self.assertTrue(any("invalid stereo pairing" in e for e in proj["errors"]), proj["errors"])
 
         # Out-of-range track number.
-        proj = plan_for(lambda f: _write_x8_wav(f / "P_7.WAV", channels=1))
+        proj = plan_for(lambda f: _write_test_wav(f / "P_7.WAV", channels=1))
         self.assertFalse(proj["valid"])
         self.assertTrue(any("out of range" in e for e in proj["errors"]), proj["errors"])
 
         # Filename/channel-count mismatch (mono name, stereo file).
-        proj = plan_for(lambda f: _write_x8_wav(f / "P_1.WAV", channels=2))
+        proj = plan_for(lambda f: _write_test_wav(f / "P_1.WAV", channels=2))
         self.assertFalse(proj["valid"])
         self.assertTrue(any("channel" in e for e in proj["errors"]), proj["errors"])
 
         # MIX-only project (no non-MIX input track).
-        proj = plan_for(lambda f: _write_x8_wav(f / "P_MIX.WAV", channels=2))
+        proj = plan_for(lambda f: _write_test_wav(f / "P_MIX.WAV", channels=2))
         self.assertFalse(proj["valid"])
         self.assertTrue(any("no non-MIX input track" in e for e in proj["errors"]), proj["errors"])
 
@@ -1098,27 +1113,27 @@ class TestStlipSeven(unittest.TestCase):
             return _session_invalid_plan(self, setup, "align")
 
         def two_mono(f: Path, **kw) -> None:
-            _write_x8_wav(f / "P_1.WAV", channels=1, **kw)
-            _write_x8_wav(f / "P_2.WAV", channels=1, **kw)
+            _write_test_wav(f / "P_1.WAV", channels=1, **kw)
+            _write_test_wav(f / "P_2.WAV", channels=1, **kw)
 
         # Conflicting BWF time references.
         proj = plan_for(lambda f: (
-            _write_x8_wav(f / "P_1.WAV", channels=1, time_ref=100),
-            _write_x8_wav(f / "P_2.WAV", channels=1, time_ref=200),
+            _write_test_wav(f / "P_1.WAV", channels=1, time_ref=100),
+            _write_test_wav(f / "P_2.WAV", channels=1, time_ref=200),
         ))
         self.assertTrue(any("conflicting BWF time references" in e for e in proj["errors"]), proj["errors"])
 
         # Unequal frame counts.
         proj = plan_for(lambda f: (
-            _write_x8_wav(f / "P_1.WAV", channels=1, frames=1000),
-            _write_x8_wav(f / "P_2.WAV", channels=1, frames=2000),
+            _write_test_wav(f / "P_1.WAV", channels=1, frames=1000),
+            _write_test_wav(f / "P_2.WAV", channels=1, frames=2000),
         ))
         self.assertTrue(any("unequal frame counts" in e for e in proj["errors"]), proj["errors"])
 
         # Sample-rate mismatch.
         proj = plan_for(lambda f: (
-            _write_x8_wav(f / "P_1.WAV", channels=1, sample_rate=44100),
-            _write_x8_wav(f / "P_2.WAV", channels=1, sample_rate=48000),
+            _write_test_wav(f / "P_1.WAV", channels=1, sample_rate=44100),
+            _write_test_wav(f / "P_2.WAV", channels=1, sample_rate=48000),
         ))
         self.assertTrue(any("conflicting sample rates" in e for e in proj["errors"]), proj["errors"])
 
@@ -1150,16 +1165,16 @@ class TestStlipSeven(unittest.TestCase):
 
         # Conflicting originators fail closed.
         proj = plan_for(lambda f: (
-            _write_x8_wav(f / "P_1.WAV", channels=1, originator="TASCAM X8"),
-            _write_x8_wav(f / "P_2.WAV", channels=1, originator="Other Recorder"),
+            _write_test_wav(f / "P_1.WAV", channels=1, originator="TASCAM X8"),
+            _write_test_wav(f / "P_2.WAV", channels=1, originator="Other Recorder"),
         ))
         self.assertTrue(any("conflicting BWF originators" in e for e in proj["errors"]), proj["errors"])
 
         # Extra non-single-pass material sharing the prefix fails closed.
         proj = plan_for(lambda f: (
-            _write_x8_wav(f / "P_1.WAV", channels=1),
-            _write_x8_wav(f / "P_2.WAV", channels=1),
-            _write_x8_wav(f / "P_1_take2.WAV", channels=1),
+            _write_test_wav(f / "P_1.WAV", channels=1),
+            _write_test_wav(f / "P_2.WAV", channels=1),
+            _write_test_wav(f / "P_1_take2.WAV", channels=1),
         ))
         self.assertTrue(any("non-single-pass material" in e for e in proj["errors"]), proj["errors"])
 
@@ -1199,7 +1214,7 @@ class TestStlipSeven(unittest.TestCase):
         # silently dropped, and are listed in the plan.
         mixed_root = self.tmp_dir / "with_extra"
         self._make_valid_x8_project(mixed_root)
-        _write_x8_wav(mixed_root / "random_field_note.wav", channels=1)
+        _write_test_wav(mixed_root / "random_field_note.wav", channels=1)
         rc, out, err = _run_cli_session(["session", "create", str(mixed_root)], stdin=io.StringIO(""))
         plan = json.loads(out)
         self.assertEqual(
@@ -1401,6 +1416,15 @@ class TestStlipSeven(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("schema_version", err)
 
+        # A float lookalike of the current version is rejected too (strict int).
+        rc, _, err = self._run_cli_session_edit(
+            ["session", "create", str(root), "-o", str(out_dir), "--edit"],
+            "float-schema",
+            _TtyInput("y\n"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("schema_version", err)
+
         # A stripped fingerprint is a structural error, not a silent re-accept.
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root), "-o", str(out_dir), "--edit"],
@@ -1489,9 +1513,9 @@ class TestStlipSeven(unittest.TestCase):
         # errors does not make extra non-single-pass material approvable.
         root4 = self.tmp_dir / "edit_recstate"
         root4.mkdir()
-        _write_x8_wav(root4 / "P_1.WAV", channels=1)
-        _write_x8_wav(root4 / "P_2.WAV", channels=1)
-        _write_x8_wav(root4 / "P_1_take2.WAV", channels=1)
+        _write_test_wav(root4 / "P_1.WAV", channels=1)
+        _write_test_wav(root4 / "P_2.WAV", channels=1)
+        _write_test_wav(root4 / "P_1_take2.WAV", channels=1)
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root4), "-o", str(out_dir), "--edit"],
             "clear-errors",
@@ -1524,7 +1548,7 @@ class TestStlipSeven(unittest.TestCase):
         # Channel counts: an edited layout contradicting the file's real channels.
         root2 = self.tmp_dir / "gate_channels"
         root2.mkdir()
-        _write_x8_wav(root2 / "P_1-2.WAV", channels=2)
+        _write_test_wav(root2 / "P_1-2.WAV", channels=2)
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root2), "-o", str(out_dir), "--edit"],
             "misdeclare-layout",
@@ -1689,10 +1713,10 @@ class TestStlipSeven(unittest.TestCase):
         # completed by moving the discovered entries. Discovery alone never
         # merges the identical prefix across the folder boundary.
         root4 = self.tmp_dir / "edit_xfolder"
-        _write_x8_wav(root4 / "takeA" / "P_1-2.WAV", channels=2)
-        _write_x8_wav(root4 / "takeA" / "P_3-4.WAV", channels=2)
-        _write_x8_wav(root4 / "takeA" / "P_MIX.WAV", channels=2)
-        _write_x8_wav(root4 / "takeB" / "P_5-6.WAV", channels=2)
+        _write_test_wav(root4 / "takeA" / "P_1-2.WAV", channels=2)
+        _write_test_wav(root4 / "takeA" / "P_3-4.WAV", channels=2)
+        _write_test_wav(root4 / "takeA" / "P_MIX.WAV", channels=2)
+        _write_test_wav(root4 / "takeB" / "P_5-6.WAV", channels=2)
         out4 = self.tmp_dir / "edit_xfolder_out"
         rc, out, _ = _run_cli_session(
             ["session", "create", str(root4), "-o", str(out4)], stdin=io.StringIO("")
@@ -1737,8 +1761,8 @@ class TestStlipSeven(unittest.TestCase):
 
         def two_mono(folder: Path, **kw) -> None:
             folder.mkdir(parents=True, exist_ok=True)
-            _write_x8_wav(folder / "P_1.WAV", channels=1, **kw)
-            _write_x8_wav(folder / "P_2.WAV", channels=1, **kw)
+            _write_test_wav(folder / "P_1.WAV", channels=1, **kw)
+            _write_test_wav(folder / "P_2.WAV", channels=1, **kw)
 
         # Missing BWF timing (zeroed time reference) with equal frame counts is
         # not approvable as detected...
@@ -1775,8 +1799,8 @@ class TestStlipSeven(unittest.TestCase):
         # The override cannot excuse unequal frame counts.
         root2 = self.tmp_dir / "ov_unequal"
         root2.mkdir()
-        _write_x8_wav(root2 / "P_1.WAV", channels=1, time_ref=0, frames=1000)
-        _write_x8_wav(root2 / "P_2.WAV", channels=1, time_ref=0, frames=2000)
+        _write_test_wav(root2 / "P_1.WAV", channels=1, time_ref=0, frames=1000)
+        _write_test_wav(root2 / "P_2.WAV", channels=1, time_ref=0, frames=2000)
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root2), "-o", str(self.tmp_dir / "ov_unequal_out"), "--edit"],
             "common-start-override",
@@ -1788,8 +1812,8 @@ class TestStlipSeven(unittest.TestCase):
         # The override cannot excuse conflicting timestamps.
         root3 = self.tmp_dir / "ov_conflicting"
         root3.mkdir()
-        _write_x8_wav(root3 / "P_1.WAV", channels=1, time_ref=100)
-        _write_x8_wav(root3 / "P_2.WAV", channels=1, time_ref=200)
+        _write_test_wav(root3 / "P_1.WAV", channels=1, time_ref=100)
+        _write_test_wav(root3 / "P_2.WAV", channels=1, time_ref=200)
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root3), "-o", str(self.tmp_dir / "ov_conflicting_out"), "--edit"],
             "common-start-override",
@@ -1801,8 +1825,8 @@ class TestStlipSeven(unittest.TestCase):
         # Conflicting originators require explicit manual reclassification.
         root4 = self.tmp_dir / "ov_originator"
         root4.mkdir()
-        _write_x8_wav(root4 / "P_1.WAV", channels=1, originator="TASCAM X8")
-        _write_x8_wav(root4 / "P_2.WAV", channels=1, originator="Other Recorder")
+        _write_test_wav(root4 / "P_1.WAV", channels=1, originator="TASCAM X8")
+        _write_test_wav(root4 / "P_2.WAV", channels=1, originator="Other Recorder")
         out4 = self.tmp_dir / "ov_originator_out"
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root4), "-o", str(out4), "--edit"],
@@ -1849,8 +1873,8 @@ class TestStlipSeven(unittest.TestCase):
         # The override cannot excuse sample-rate mismatches (a1).
         root6 = self.tmp_dir / "ov_rate"
         root6.mkdir()
-        _write_x8_wav(root6 / "P_1.WAV", channels=1, time_ref=0, sample_rate=44100)
-        _write_x8_wav(root6 / "P_2.WAV", channels=1, time_ref=0, sample_rate=48000)
+        _write_test_wav(root6 / "P_1.WAV", channels=1, time_ref=0, sample_rate=44100)
+        _write_test_wav(root6 / "P_2.WAV", channels=1, time_ref=0, sample_rate=48000)
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root6), "-o", str(self.tmp_dir / "ov_rate_out"), "--edit"],
             "common-start-override",
@@ -1862,8 +1886,8 @@ class TestStlipSeven(unittest.TestCase):
         # The override cannot excuse sample-format/bit-depth mismatches (a1).
         root7 = self.tmp_dir / "ov_format"
         root7.mkdir()
-        _write_x8_wav(root7 / "P_1.WAV", channels=1, time_ref=0, bit_depth=16)
-        _write_x8_wav(root7 / "P_2.WAV", channels=1, time_ref=0, bit_depth=24)
+        _write_test_wav(root7 / "P_1.WAV", channels=1, time_ref=0, bit_depth=16)
+        _write_test_wav(root7 / "P_2.WAV", channels=1, time_ref=0, bit_depth=24)
         rc, _, err = self._run_cli_session_edit(
             ["session", "create", str(root7), "-o", str(self.tmp_dir / "ov_format_out"), "--edit"],
             "common-start-override",
@@ -1953,7 +1977,7 @@ class TestStlipSeven(unittest.TestCase):
         """Mixed mono/stereo project carrying UMID, coding history, cues, and tempo."""
         umid = bytes(range(64))
         coding = "A=PCM,F=44100,W=24,M=mono\r\n"
-        _write_x8_wav(
+        _write_test_wav(
             folder / f"{prefix}_1.WAV",
             channels=1,
             umid=umid,
@@ -1961,8 +1985,8 @@ class TestStlipSeven(unittest.TestCase):
             cue_markers=[(1, 100, "Hit"), (2, 500, "")],
             bpm=123.5,
         )
-        _write_x8_wav(folder / f"{prefix}_3-4.WAV", channels=2)
-        _write_x8_wav(folder / f"{prefix}_MIX.WAV", channels=2)
+        _write_test_wav(folder / f"{prefix}_3-4.WAV", channels=2)
+        _write_test_wav(folder / f"{prefix}_MIX.WAV", channels=2)
         return {"umid": umid, "coding": coding}
 
     @unittest.skipUnless(is_mka_supported(), "MKVToolNix (mkvmerge/mkvextract) not installed")
@@ -2131,8 +2155,8 @@ class TestStlipSeven(unittest.TestCase):
 
         # Validation failure writes nothing even with --yes.
         bad = self.tmp_dir / "yes_bad"
-        _write_x8_wav(bad / "B_1.WAV", channels=1, time_ref=100)
-        _write_x8_wav(bad / "B_2.WAV", channels=1, time_ref=200)
+        _write_test_wav(bad / "B_1.WAV", channels=1, time_ref=100)
+        _write_test_wav(bad / "B_2.WAV", channels=1, time_ref=200)
         out4 = self.tmp_dir / "yes_out4"
         rc, out, err = _run_cli_session(
             ["session", "create", str(bad), "-o", str(out4), "--yes"], stdin=io.StringIO("")
@@ -2185,8 +2209,8 @@ class TestStlipSeven(unittest.TestCase):
         """Exceeding the documented per-track metadata limit fails creation."""
         root = self.tmp_dir / "bigmeta"
         giant_cue = struct.pack("<4sI", b"cue ", 300_000) + b"\x00" * 300_000
-        _write_x8_wav(root / "B_1.WAV", channels=1, extra_chunks=(giant_cue,))
-        _write_x8_wav(root / "B_2.WAV", channels=1)
+        _write_test_wav(root / "B_1.WAV", channels=1, extra_chunks=(giant_cue,))
+        _write_test_wav(root / "B_2.WAV", channels=1)
         out_dir = self.tmp_dir / "bigmeta_out"
         rc, out, err = _run_cli_session(
             ["session", "create", str(root), "-o", str(out_dir), "--yes"], stdin=io.StringIO("")
@@ -2749,7 +2773,7 @@ class TestStlipSeven(unittest.TestCase):
         from stlipseven.session_archive import SessionArchiveError, create_session_archive
 
         root = self.tmp_dir / "tempo_lib" / "Take"
-        _write_x8_wav(root / "01_Kick.wav", channels=1)
+        _write_test_wav(root / "01_Kick.wav", channels=1)
         plan = discover_session_plan(root, self.tmp_dir / "tempo_lib_out")
         self.assertEqual(len(plan.projects), 1)
         proj = plan.projects[0]
@@ -2906,7 +2930,7 @@ class TestStlipSeven(unittest.TestCase):
         """Mono (rich metadata) + silent mono + stereo project for restore tests."""
         umid = bytes(range(64))
         coding = "A=PCM,F=44100,W=24,M=mono\r\n"
-        _write_x8_wav(
+        _write_test_wav(
             folder / f"{prefix}_1.WAV",
             channels=1,
             umid=umid,
@@ -2914,8 +2938,8 @@ class TestStlipSeven(unittest.TestCase):
             cue_markers=[(1, 100, "Hit"), (2, 500, "")],
             bpm=123.5,
         )
-        _write_x8_wav(folder / f"{prefix}_2.WAV", channels=1, silent=True)
-        _write_x8_wav(folder / f"{prefix}_3-4.WAV", channels=2)
+        _write_test_wav(folder / f"{prefix}_2.WAV", channels=1, silent=True)
+        _write_test_wav(folder / f"{prefix}_3-4.WAV", channels=2)
         return {"umid": umid, "coding": coding}
 
     def _create_session_archive(self, root: Path, out_dir: Path, prefix: str = "260924_0038") -> Path:
@@ -3079,9 +3103,9 @@ class TestStlipSeven(unittest.TestCase):
     def test_session_generic_project_create_restore_extract_e2e(self) -> None:
         """Generic project end-to-end: create → restore → extract, bit-exact, Track N (Name) stems."""
         root = self.tmp_dir / "e2e" / "My_Session"
-        _write_x8_wav(root / "01_Kick.wav", channels=1)
-        _write_x8_wav(root / "02_Overheads.wav", channels=2)
-        _write_x8_wav(root / "Room.wav", channels=1)  # numberless → appends as track 3
+        _write_test_wav(root / "01_Kick.wav", channels=1)
+        _write_test_wav(root / "02_Overheads.wav", channels=2)
+        _write_test_wav(root / "Room.wav", channels=1)  # numberless → appends as track 3
         out_dir = self.tmp_dir / "e2e_out"
         archive = self._create_session_archive(root, out_dir, prefix="My_Session")
 
@@ -3530,8 +3554,8 @@ class TestStlipSeven(unittest.TestCase):
         """Default extraction preserves an all-silent session; active-only fails cleanly."""
         root = self.tmp_dir / "silent_src"
         root.mkdir()
-        _write_x8_wav(root / "260924_0099_1.WAV", channels=1, silent=True)
-        _write_x8_wav(root / "260924_0099_2.WAV", channels=1, silent=True)
+        _write_test_wav(root / "260924_0099_1.WAV", channels=1, silent=True)
+        _write_test_wav(root / "260924_0099_2.WAV", channels=1, silent=True)
         archive = self._create_session_archive(
             root, self.tmp_dir / "silent_archives", prefix="260924_0099"
         )
@@ -3705,14 +3729,14 @@ class TestStlipSeven(unittest.TestCase):
                     root = self.tmp_dir / f"matrix_{tag}"
                     root.mkdir()
                     # One mono track + one stereo pair: both layouts per combo.
-                    _write_x8_wav(
+                    _write_test_wav(
                         root / "P_1.WAV",
                         channels=1,
                         sample_rate=rate,
                         bit_depth=bit_depth,
                         frames=frames,
                     )
-                    _write_x8_wav(
+                    _write_test_wav(
                         root / "P_3-4.WAV",
                         channels=2,
                         sample_rate=rate,
@@ -3835,8 +3859,8 @@ class TestStlipSeven(unittest.TestCase):
         # Sparse numbering (tracks 1 and 5) + a silent track, end to end.
         root = self.tmp_dir / "sparse_src"
         root.mkdir()
-        _write_x8_wav(root / "S_1.WAV", channels=1)
-        _write_x8_wav(root / "S_5.WAV", channels=1, silent=True)
+        _write_test_wav(root / "S_1.WAV", channels=1)
+        _write_test_wav(root / "S_5.WAV", channels=1, silent=True)
         archive = self._create_session_archive(root, self.tmp_dir / "sparse_out", prefix="S")
 
         rc, out, err = _run_cli_session(
@@ -3882,8 +3906,8 @@ class TestStlipSeven(unittest.TestCase):
         # All-silent session: restore preserves every track as digital zero.
         root2 = self.tmp_dir / "allsilent_src"
         root2.mkdir()
-        _write_x8_wav(root2 / "Z_1.WAV", channels=1, silent=True)
-        _write_x8_wav(root2 / "Z_2.WAV", channels=1, silent=True)
+        _write_test_wav(root2 / "Z_1.WAV", channels=1, silent=True)
+        _write_test_wav(root2 / "Z_2.WAV", channels=1, silent=True)
         archive2 = self._create_session_archive(root2, self.tmp_dir / "allsilent_out", prefix="Z")
         rc, out, err = _run_cli_session(
             ["restore", str(archive2), "-o", str(self.tmp_dir / "allsilent_restore"), "--json"],
@@ -3976,8 +4000,8 @@ class TestStlipSeven(unittest.TestCase):
         override (present references must still agree with each other)."""
         root = self.tmp_dir / "mixed_tr"
         root.mkdir()
-        _write_x8_wav(root / "P_1.WAV", channels=1, time_ref=0)  # recorder left unset
-        _write_x8_wav(root / "P_2.WAV", channels=1, time_ref=100)  # present
+        _write_test_wav(root / "P_1.WAV", channels=1, time_ref=0)  # recorder left unset
+        _write_test_wav(root / "P_2.WAV", channels=1, time_ref=100)  # present
         out_dir = self.tmp_dir / "mixed_tr_out"
 
         # Without the override: fail closed, no archives, no raw traceback.

@@ -119,14 +119,19 @@ _SIGNED_NUMBERED_FILENAME_RE = re.compile(
 )
 
 
+# Naming conventions discovery detects per parent folder.
+Convention = Literal["x8", "numbered"]
+CONVENTIONS: tuple[Convention, ...] = ("x8", "numbered")
+
+
 @dataclass
 class _SpecInfo:
     """Parsed meaning of a filename spec token (X8) or generic-folder name.
 
     For the generic folder convention, ``track_name`` carries the descriptive
-    name (humanized filename stem) and ``is_stereo`` is a placeholder: the
+    name (humanized filename stem) and ``layout_from_header`` marks that the
     filename implies no channel count, so the logical layout derives from the
-    file's header in ``_read_numbered_source``.
+    file's header in ``_read_source``.
     """
 
     role: Literal["track", "mix"]
@@ -134,13 +139,14 @@ class _SpecInfo:
     is_stereo: bool
     error: str | None = None
     track_name: str = ""
+    layout_from_header: bool = False
 
 
 @dataclass
 class _DiscoveredGroup:
     """One (parent folder, prefix) group of WAVs under a naming convention."""
 
-    convention: Literal["x8", "numbered"]
+    convention: Convention
     members: list[tuple[Path, _SpecInfo]] = field(default_factory=list)
 
 
@@ -210,7 +216,7 @@ class SessionProject:
     prefix: str
     folder: Path
     output_path: Path
-    convention: Literal["x8", "numbered"] = "x8"
+    convention: Convention = "x8"
     sources: list[SessionSource] = field(default_factory=list)  # selected (non-MIX)
     excluded_sources: list[SessionSource] = field(default_factory=list)  # MIX etc.
     errors: list[str] = field(default_factory=list)
@@ -328,6 +334,11 @@ def _parse_spec(spec: str) -> _SpecInfo:
     return _SpecInfo(role="track", track_numbers=(number,), is_stereo=False)
 
 
+def _humanize_name(raw: str) -> str:
+    """Humanize a filename name part for logical-track display."""
+    return raw.replace("_", " ").strip()
+
+
 def _parse_numbered_filename(name: str) -> _SpecInfo | None:
     """Classify a generic-convention filename into a _SpecInfo.
 
@@ -342,7 +353,7 @@ def _parse_numbered_filename(name: str) -> _SpecInfo | None:
     m = _NUMBERED_FILENAME_RE.match(name)
     if m:
         number = int(m.group("number"))
-        track_name = m.group("name").replace("_", " ").strip()
+        track_name = _humanize_name(m.group("name"))
         if not track_name:
             return _SpecInfo(
                 role="track", track_numbers=(number,), is_stereo=False,
@@ -351,12 +362,13 @@ def _parse_numbered_filename(name: str) -> _SpecInfo | None:
                     "(expected <number>_<Name>.wav, e.g. 05_Kick.wav)"
                 ),
                 track_name=m.group("name"),
+                layout_from_header=True,
             )
         return _parse_numbered_spec(number, track_name)
     sm = _SIGNED_NUMBERED_FILENAME_RE.match(name)
     if sm:
         token = sm.group("token")
-        track_name = sm.group("name").replace("_", " ").strip() or sm.group("name")
+        track_name = _humanize_name(sm.group("name")) or sm.group("name")
         return _SpecInfo(
             role="track", track_numbers=(int(token),), is_stereo=False,
             error=(
@@ -364,6 +376,7 @@ def _parse_numbered_filename(name: str) -> _SpecInfo | None:
                 "(track numbers are unsigned positive integers, e.g. 05_Kick.wav)"
             ),
             track_name=track_name,
+            layout_from_header=True,
         )
     return None
 
@@ -371,21 +384,24 @@ def _parse_numbered_filename(name: str) -> _SpecInfo | None:
 def _parse_numbered_spec(number: int, track_name: str) -> _SpecInfo:
     """Interpret a generic-convention filename: one file = one logical track.
 
-    The layout placeholder stays mono; ``_read_numbered_source`` derives the
-    real mono/stereo layout from the file's header. Track numbers are any
-    positive integer (no upper cap); non-positive numbers fail closed.
+    The layout placeholder stays mono with ``layout_from_header`` set:
+    ``_read_source`` derives the real mono/stereo layout from the file's
+    header. Track numbers are any positive integer (no upper cap);
+    non-positive numbers fail closed.
     """
     if number < MIN_TRACK_NUMBER:
         return _SpecInfo(
             role="track", track_numbers=(number,), is_stereo=False,
             error=(
-                f"track number {number} out of range "
-                f"(expected a positive integer >= {MIN_TRACK_NUMBER})"
+                f"track number {number} is not a positive integer "
+                f"(expected >= {MIN_TRACK_NUMBER})"
             ),
             track_name=track_name,
+            layout_from_header=True,
         )
     return _SpecInfo(
-        role="track", track_numbers=(number,), is_stereo=False, track_name=track_name
+        role="track", track_numbers=(number,), is_stereo=False, track_name=track_name,
+        layout_from_header=True,
     )
 
 
@@ -394,6 +410,9 @@ def _logical_identity(spec: _SpecInfo) -> tuple[str, str]:
     if spec.role == "mix":
         return "mix", "MIX"
     nums = spec.track_numbers
+    if spec.layout_from_header and nums:
+        # Generic convention: one number per file, descriptive name labels it.
+        return f"track-{nums[0]}", f"Track {nums[0]} ({spec.track_name})"
     if spec.is_stereo and len(nums) == 2:
         return f"track-{nums[0]}-{nums[1]}", f"Track {nums[0]}-{nums[1]}"
     if nums:
@@ -495,7 +514,14 @@ def _apply_physical(src: SessionSource, phys: _PhysicalRead) -> None:
 
 
 def _read_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
-    """Read one source WAV's header + fingerprint into a SessionSource."""
+    """Read one source WAV's header + fingerprint into a SessionSource.
+
+    X8 specs carry the filename-implied layout; generic-convention specs
+    (``layout_from_header``) derive mono/stereo from the file's actual header
+    and reject channel counts beyond stereo, with the descriptive name
+    labeling the logical track. One file = one logical track with exactly one
+    track number in the generic convention.
+    """
     track_id, logical_name = _logical_identity(spec)
     src = SessionSource(
         path=path,
@@ -510,35 +536,9 @@ def _read_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
     if spec.error:
         src.errors.append(spec.error)
         return src
-    _apply_physical(src, _read_source_physical(path))
-    return src
-
-
-def _read_numbered_source(path: Path, prefix: str, spec: _SpecInfo) -> SessionSource:
-    """Read one generic-convention source WAV.
-
-    Unlike the X8 layout the filename implies no channel count: the logical
-    layout (mono/stereo) derives from the file's actual header, and the
-    descriptive name labels the logical track. One file = one logical track
-    with exactly one track number.
-    """
-    number = spec.track_numbers[0] if spec.track_numbers else 0
-    src = SessionSource(
-        path=path,
-        filename=path.name,
-        prefix=prefix,
-        role=spec.role,
-        track_numbers=spec.track_numbers,
-        is_stereo=spec.is_stereo,
-        logical_name=f"Track {number} ({spec.track_name})",
-        track_id=f"track-{number}",
-    )
-    if spec.error:
-        src.errors.append(spec.error)
-        return src
     phys = _read_source_physical(path)
     _apply_physical(src, phys)
-    if phys.errors:
+    if phys.errors or not spec.layout_from_header:
         return src
     channels = phys.num_channels
     if channels == 2:
@@ -793,17 +793,17 @@ def _attribute_wav_files(
         # filename order (paths arrive sorted within each folder).
         members: list[tuple[Path, _SpecInfo]] = []
         numberless: list[tuple[Path, str]] = []
-        highest = 0
+        highest_claimed = 0
         for path in paths:
             spec = _parse_numbered_filename(path.name)
             if spec is None:
-                track_name = path.stem.replace("_", " ").strip() or path.stem
+                track_name = _humanize_name(path.stem) or path.stem
                 numberless.append((path, track_name))
                 continue
             members.append((path, spec))
             if spec.error is None and spec.track_numbers:
-                highest = max(highest, spec.track_numbers[0])
-        next_number = highest + 1
+                highest_claimed = max(highest_claimed, spec.track_numbers[0])
+        next_number = highest_claimed + 1
         for path, track_name in numberless:
             members.append((path, _parse_numbered_spec(next_number, track_name)))
             next_number += 1
@@ -841,7 +841,7 @@ def discover_session_plan(root: Path, output_dir: Path) -> SessionPlan:
             for path, spec in sorted(
                 group.members, key=lambda m: (m[1].track_numbers, m[0].name)
             ):
-                project.sources.append(_read_numbered_source(path, prefix, spec))
+                project.sources.append(_read_source(path, prefix, spec))
         else:
             for path, spec in sorted(group.members, key=lambda m: m[0].name):
                 src = _read_source(path, prefix, spec)
@@ -1089,10 +1089,13 @@ def revalidate_session_plan(
         f"edited plan schema must be {SESSION_PLAN_SCHEMA!r} "
         f"(got {data.get('schema')!r}); re-run 'session create'",
     )
+    version = data.get("schema_version")
     _plan_require(
-        data.get("schema_version") == SESSION_SCHEMA_VERSION,
-        f"edited plan schema_version must be {SESSION_SCHEMA_VERSION} "
-        f"(got {data.get('schema_version')!r}); re-run 'session create' to review a fresh plan",
+        isinstance(version, int)
+        and not isinstance(version, bool)
+        and version == SESSION_SCHEMA_VERSION,
+        f"edited plan schema_version must be the integer {SESSION_SCHEMA_VERSION} "
+        f"(got {version!r}); re-run 'session create' to review a fresh plan",
     )
     root_folder = _plan_absolute_path(data, "root_folder", "plan")
     _plan_require(root_folder.is_dir(), f"plan: root folder is not a directory: {root_folder}")
@@ -1124,7 +1127,7 @@ def revalidate_session_plan(
         )
         convention = proj_data.get("convention")
         _plan_require(
-            convention in ("x8", "numbered"),
+            convention in CONVENTIONS,
             f"{where}: 'convention' must be 'x8' or 'numbered' (got {convention!r})",
         )
         folder = _plan_absolute_path(proj_data, "folder", where)
@@ -1218,7 +1221,7 @@ def revalidate_session_plan(
     # Cross-folder assembly stays legal when every source folder shares the declared
     # convention. A source whose parent fresh-discovers no group (outside the scan
     # root, or unattributed material) fails closed as well.
-    folder_conventions: dict[Path, str] = {}
+    folder_conventions: dict[Path, Convention] = {}
     for (folder, _prefix), group in groups.items():
         folder_conventions.setdefault(folder, group.convention)
     for project in plan.projects:
