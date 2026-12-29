@@ -25,3 +25,6 @@ _tp7_downloads/
 *.wv
 *.mka
 *.flac
+
+# Agent tooling
+.impeccable/config.local.json
