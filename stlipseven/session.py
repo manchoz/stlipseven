@@ -96,10 +96,20 @@ _X8_FILENAME_RE = re.compile(
 
 # Generic folder convention: a leading <number>_ token claims that track
 # number (any digit count). The number token never contains an underscore and
-# the name part may, so the split is unambiguous. Files without a leading
-# number token are ingested too — see _attribute_wav_files.
+# the name part may, so the split is unambiguous. The name part allows empty
+# so empty claims (`05_.wav`) match and fail closed instead of ingesting as
+# numberless. Files without any leading number token ingest as numberless —
+# see _attribute_wav_files.
 _NUMBERED_FILENAME_RE = re.compile(
-    r"^(?P<number>\d+)_(?P<name>.+)\.wav$",
+    r"^(?P<number>\d+)_(?P<name>.*)\.wav$",
+    re.IGNORECASE,
+)
+
+# Attempted number claims with a sign (`-1_Kick.wav`, `+5_Kick.wav`) — these
+# would otherwise silently ingest as numberless; they fail closed instead
+# (owner decision from code-review finding C-1).
+_SIGNED_NUMBERED_FILENAME_RE = re.compile(
+    r"^(?P<token>[+-]\d+)_(?P<name>.*)\.wav$",
     re.IGNORECASE,
 )
 
@@ -313,20 +323,44 @@ def _parse_spec(spec: str) -> _SpecInfo:
     return _SpecInfo(role="track", track_numbers=(number,), is_stereo=False)
 
 
-def _parse_numbered_filename(name: str) -> tuple[int, str] | None:
-    """Split a leading-``<number>_`` filename into (track number, name).
+def _parse_numbered_filename(name: str) -> _SpecInfo | None:
+    """Classify a generic-convention filename into a _SpecInfo.
 
-    Returns None when the name has no leading number token (a numberless file,
-    which discovery still ingests — see _attribute_wav_files). The name part is
-    humanized (underscores become spaces) for logical-track display.
+    Returns None for numberless files (no leading number token — these ingest
+    with an appended number, see _attribute_wav_files). Returns an error
+    _SpecInfo for attempted-but-invalid number claims, which fail closed
+    instead of silently ingesting as numberless: signed tokens
+    (``-1_Kick.wav``, ``+5_Kick.wav``) and empty name parts (``05_.wav``,
+    ``05___.wav``). Valid claims delegate to _parse_numbered_spec; the name
+    part is humanized (underscores become spaces) for logical-track display.
     """
     m = _NUMBERED_FILENAME_RE.match(name)
-    if not m:
-        return None
-    track_name = m.group("name").replace("_", " ").strip()
-    if not track_name:
-        return None
-    return int(m.group("number")), track_name
+    if m:
+        number = int(m.group("number"))
+        track_name = m.group("name").replace("_", " ").strip()
+        if not track_name:
+            return _SpecInfo(
+                role="track", track_numbers=(number,), is_stereo=False,
+                error=(
+                    f"track number {number} has an empty name "
+                    "(expected <number>_<Name>.wav, e.g. 05_Kick.wav)"
+                ),
+                track_name=m.group("name"),
+            )
+        return _parse_numbered_spec(number, track_name)
+    sm = _SIGNED_NUMBERED_FILENAME_RE.match(name)
+    if sm:
+        token = sm.group("token")
+        track_name = sm.group("name").replace("_", " ").strip() or sm.group("name")
+        return _SpecInfo(
+            role="track", track_numbers=(int(token),), is_stereo=False,
+            error=(
+                f"signed track number '{token}' is not supported "
+                "(track numbers are unsigned positive integers, e.g. 05_Kick.wav)"
+            ),
+            track_name=track_name,
+        )
+    return None
 
 
 def _parse_numbered_spec(number: int, track_name: str) -> _SpecInfo:
@@ -703,9 +737,10 @@ def _attribute_wav_files(
     non-single-pass material, the rest are unrecognized). Otherwise the folder
     uses the generic convention: EVERY wav ingests into ONE group whose prefix
     is the folder name (one file = one logical track). A leading ``<number>_``
-    token claims that track number (any positive integer); numberless files
-    append after the highest claimed number, assigned in sorted filename
-    order — nothing in a generic folder is unrecognized.
+    token claims that track number (any positive integer; signed or empty
+    claims fail closed); numberless files append after the highest claimed
+    number, assigned in sorted filename order — nothing in a generic folder
+    is unrecognized.
 
     Returns (groups, extra_material, unrecognized). Identical prefixes in
     different folders are never merged. Shared by discovery and edited-plan
@@ -748,22 +783,21 @@ def _attribute_wav_files(
             continue
         # No X8 material in this folder: generic convention — ingest EVERY wav.
         # Leading-<number>_ files keep their track number (any positive
-        # integer); numberless files append after the highest claimed number in
-        # sorted filename order (paths arrive sorted within each folder).
+        # integer); signed/empty number claims fail closed with an error spec;
+        # numberless files append after the highest claimed number in sorted
+        # filename order (paths arrive sorted within each folder).
         members: list[tuple[Path, _SpecInfo]] = []
         numberless: list[tuple[Path, str]] = []
         highest = 0
         for path in paths:
-            parsed = _parse_numbered_filename(path.name)
-            if parsed is None:
+            spec = _parse_numbered_filename(path.name)
+            if spec is None:
                 track_name = path.stem.replace("_", " ").strip() or path.stem
                 numberless.append((path, track_name))
                 continue
-            number, track_name = parsed
-            spec = _parse_numbered_spec(number, track_name)
             members.append((path, spec))
-            if spec.error is None:
-                highest = max(highest, number)
+            if spec.error is None and spec.track_numbers:
+                highest = max(highest, spec.track_numbers[0])
         next_number = highest + 1
         for path, track_name in numberless:
             members.append((path, _parse_numbered_spec(next_number, track_name)))

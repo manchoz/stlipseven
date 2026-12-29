@@ -890,6 +890,28 @@ class TestStlipSeven(unittest.TestCase):
             ["Track 2 (Snare)", "Track 5 (Room)", "Track 6 (Ambience)", "Track 7 (Kick)"],
         )
 
+    def test_session_create_generic_folder_rejects_invalid_number_claims(self) -> None:
+        """Signed/empty number claims fail closed, not silent numberless ingest."""
+        # Signed tokens are attempted number claims, not numberless names.
+        for name in ("-1_Kick.wav", "+5_Kick.wav"):
+            proj = _session_invalid_plan(
+                self, lambda f, n=name: _write_x8_wav(f / n, channels=1), "num_signed"
+            )
+            self.assertFalse(proj["valid"])
+            self.assertTrue(
+                any("signed track number" in e for e in proj["errors"]), proj["errors"]
+            )
+
+        # Empty name parts fail closed instead of silently losing the claim.
+        for name in ("05_.wav", "05___.wav"):
+            proj = _session_invalid_plan(
+                self, lambda f, n=name: _write_x8_wav(f / n, channels=1), "num_empty_name"
+            )
+            self.assertFalse(proj["valid"])
+            self.assertTrue(
+                any("empty name" in e for e in proj["errors"]), proj["errors"]
+            )
+
     def test_session_create_numbered_plan_revalidation(self) -> None:
         """Numbered plans round-trip through --edit; convention flips fail closed."""
         root = self.tmp_dir / "num_edit" / "Take1"
