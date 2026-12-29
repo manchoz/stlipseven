@@ -2143,7 +2143,7 @@ _EXAMPLE_SECTIONS: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
         ),
     ),
     "session": (
-        "Session Archives for Independent Field-Recorder WAVs (e.g. Tascam X8)",
+        "Session Archives for Independent Field-Recorder WAVs (X8 or any WAV folder)",
         (
             ("Discover recorder projects and review the session plan (writes nothing without approval)", "stlipseven session create ./recordings"),
             ("Review the plan with an explicit output directory", "stlipseven session create ./recordings -o ./backups"),
@@ -2446,7 +2446,9 @@ def _handle_session_create(args: argparse.Namespace) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         try:
-            plan = revalidate_session_plan(edited, invocation_output_dir=output_dir)
+            plan = revalidate_session_plan(
+                edited, invocation_output_dir=output_dir, invocation_root_folder=folder
+            )
         except (SessionPlanError, OSError) as exc:
             print(f"Error: invalid edited plan: {exc}", file=sys.stderr)
             return 1
@@ -2460,8 +2462,8 @@ def _handle_session_create(args: argparse.Namespace) -> int:
             return 1
         if plan.unrecognized_files:
             print(
-                f"Warning: {len(plan.unrecognized_files)} unrecognized WAV file(s) "
-                "were not included in any session project:",
+                f"Warning: {len(plan.unrecognized_files)} unrecognized WAV file(s) were not "
+                "included in any session project (no X8 prefix group matched):",
                 file=sys.stderr,
             )
             for name in plan.unrecognized_files:

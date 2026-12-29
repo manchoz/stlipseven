@@ -4,8 +4,8 @@
 
 Implements the review half of the `session create <folder>` workflow (issue #2,
 parent #1). A field recordist can discover session projects (Tascam Portacapture
-X8 prefix layouts, or numbered `<NN>_<Name>.wav` stem-export folders), validate
-their topology / formats / alignment, and review a
+X8 prefix layouts, or any X8-free folder of WAVs under the generic folder
+convention), validate their topology / formats / alignment, and review a
 JSON session plan. **This module writes nothing** — archive creation on approval
 (interactive or `--yes`) lives in `stlipseven/session_archive.py` (issue #3);
 this module fails closed instead of silently dropping unsupported material.
@@ -27,20 +27,25 @@ fixture ``260924_0038`` groups files such as ``260924_0038_1-2.WAV`` under the
 prefix ``260924_0038``. Grouping key is (parent folder, prefix): identical
 prefixes in different folders are never merged automatically.
 
-Numbered descriptive-name convention (``<NN>_<Name>.wav``)
-----------------------------------------------------------
-DAW stem-export style folders name one file per logical track::
+Generic folder convention (any WAV filename)
+--------------------------------------------
+X8-free folders ingest EVERY WAV as ONE folder-level project whose prefix is
+the folder name — DAW stem exports, plain names, anything::
 
-    01_Kick.wav                 mono track 1 named "Kick"
-    03_Overheads.wav            stereo track 3 named "Overheads"
+    01_Kick.wav                 claims track number 1, named "Kick"
+    150_Room.wav                claims track number 150 (any positive integer)
+    Overheads.wav               numberless: appended after the highest claim
 
 The convention is detected **per parent folder**: when any WAV in the folder
-matches the X8 layout the folder is X8-mode (numbered files there stay
-unrecognized); otherwise numbered matches form ONE folder-level project whose
-prefix is the folder name. One file = one logical track with exactly one track
-number (1..99); the filename implies no channel count, so the mono/stereo
-layout derives from the file's actual header and the descriptive name labels
-the logical track (``Track <N> (<Name>)``).
+matches the X8 layout the folder is X8-mode (other files there stay
+unrecognized); otherwise every WAV ingests. A leading ``<number>_`` token
+claims that track number (any positive integer, no cap; signed tokens like
+``-1_Kick.wav`` and empty name parts like ``05_.wav`` fail closed with an
+error); numberless files append after the highest claimed number in sorted
+filename order. One file = one logical track with exactly one track number;
+the filename implies no channel count, so the mono/stereo layout derives from
+the file's actual header and the descriptive name labels the logical track
+(``Track <N> (<Name>)``).
 
 Implementation-selectable decisions (documented per the parent spec)
 -------------------------------------------------------------------
@@ -1053,7 +1058,9 @@ def _revalidate_source(src: SessionSource, claimed: dict[str, Any], project: Ses
     src.fingerprint_sha256 = phys.fingerprint_sha256
 
 
-def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> SessionPlan:
+def revalidate_session_plan(
+    data: Any, *, invocation_output_dir: Path, invocation_root_folder: Path
+) -> SessionPlan:
     """Revalidate an edited session-plan document (issue #6).
 
     Parses the edited JSON plan, fresh-reads every referenced source, and
@@ -1066,7 +1073,9 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
     invocation's -o/config value, issue #6 review decision): output choices
     are edited per project via output_path, while the directory itself
     changes only through -o, so the confinement anchor cannot be moved by an
-    edit.
+    edit. Likewise root_folder must equal *invocation_root_folder* (the
+    invocation's scan folder): fresh discovery and material accounting run
+    under it, so an edit cannot point them at an empty or foreign directory.
 
     Raises SessionPlanError for structural problems (bad schema/schema_version,
     malformed entries, output_dir mismatch). Returns a plan whose
@@ -1087,6 +1096,12 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
     )
     root_folder = _plan_absolute_path(data, "root_folder", "plan")
     _plan_require(root_folder.is_dir(), f"plan: root folder is not a directory: {root_folder}")
+    invocation_root = invocation_root_folder.expanduser().resolve()
+    if root_folder != invocation_root:
+        raise SessionPlanError(
+            f"edited plan root_folder {root_folder} differs from the invocation's scan "
+            f"folder {invocation_root}; re-run 'session create' on that folder to change it"
+        )
     output_dir = _plan_absolute_path(data, "output_dir", "plan")
     invocation_dir = invocation_output_dir.resolve()
     if output_dir != invocation_dir:
@@ -1104,7 +1119,10 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
         where = f"projects[{index}]"
         _plan_require(isinstance(proj_data, dict), f"{where}: project must be a JSON object")
         prefix = _plan_nonempty_str(proj_data, "prefix", where)
-        convention = proj_data.get("convention", "x8")
+        _plan_require(
+            "convention" in proj_data, f"{where}: missing required field 'convention'"
+        )
+        convention = proj_data.get("convention")
         _plan_require(
             convention in ("x8", "numbered"),
             f"{where}: 'convention' must be 'x8' or 'numbered' (got {convention!r})",
@@ -1146,6 +1164,20 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
                     )
                 accounted.add(src.path)
 
+        # The project folder must be a real source parent (it is recorded in the
+        # archive manifest as source_folder and used for recorder-state matching),
+        # so an edit cannot attach a project to an unrelated directory. Cross-folder
+        # assembly stays legal: the folder need only be ONE of the source parents.
+        source_parents = {
+            src.path.parent.resolve() for src in (*project.sources, *project.excluded_sources)
+        }
+        if source_parents and folder not in source_parents:
+            project.errors.append(
+                f"project folder {folder} is not a parent of any source in the project "
+                f"(source folders: {sorted(str(p) for p in source_parents)}); re-run "
+                "'session create' to review a fresh plan"
+            )
+
         # Output-path safety: .mka, confined to the plan output directory,
         # never an existing file (session archives are never overwritten).
         if output_path.suffix.lower() != ".mka":
@@ -1179,20 +1211,34 @@ def revalidate_session_plan(data: Any, *, invocation_output_dir: Path) -> Sessio
                     f"{resolved} (prefix '{prefix}' in {folder}); keep it in a project "
                     "(selected or excluded) or re-run 'session create'"
                 )
-    # Convention consistency: an edited project's declared convention must match
-    # the fresh per-folder discovery mode, so edits cannot flip a project
-    # between layouts to bypass the other convention's track-number rules.
+    # Convention consistency: every source's REAL parent folder must fresh-discover
+    # with the project's declared convention, so edits cannot flip a project between
+    # layouts to bypass the other convention's track-number rules — and cannot dodge
+    # the check by pointing the plan's folder field at an unrelated directory.
+    # Cross-folder assembly stays legal when every source folder shares the declared
+    # convention. A source whose parent fresh-discovers no group (outside the scan
+    # root, or unattributed material) fails closed as well.
     folder_conventions: dict[Path, str] = {}
     for (folder, _prefix), group in groups.items():
         folder_conventions.setdefault(folder, group.convention)
     for project in plan.projects:
-        fresh = folder_conventions.get(project.folder)
-        if fresh is not None and fresh != project.convention:
-            plan.errors.append(
-                f"project '{project.project_id}': convention '{project.convention}' "
-                f"does not match the fresh discovery mode '{fresh}' for "
-                f"{project.folder}; re-run 'session create' to review a fresh plan"
-            )
+        for src in (*project.sources, *project.excluded_sources):
+            parent = src.path.parent.resolve()
+            fresh = folder_conventions.get(parent)
+            if fresh is None:
+                plan.errors.append(
+                    f"project '{project.project_id}': source {src.path} has no fresh "
+                    f"discovery group in {parent} (outside the scan root or not "
+                    "attributed by discovery); re-run 'session create' to review a "
+                    "fresh plan"
+                )
+            elif fresh != project.convention:
+                plan.errors.append(
+                    f"project '{project.project_id}': source {src.path} in {parent} — "
+                    f"convention '{project.convention}' does not match the fresh "
+                    f"discovery mode '{fresh}'; re-run 'session create' to review a "
+                    "fresh plan"
+                )
     # Recorder-state exclusions remain enforced: extra non-single-pass
     # material can never be edited away.
     for (folder, prefix), names in sorted(extra_material.items()):
