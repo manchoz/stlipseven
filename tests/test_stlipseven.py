@@ -7346,7 +7346,10 @@ File ID: 105
         import os
 
         if importlib.util.find_spec("PyQt6") is None:
-            self.skipTest("PyQt6 not installed in this Python interpreter")
+            message = "PyQt6 not installed in this Python interpreter"
+            if os.environ.get("STLIPSEVEN_REQUIRE_UI_TESTS") == "1":
+                self.fail(f"{message}; STLIPSEVEN_REQUIRE_UI_TESTS=1 requires live UI tests")
+            self.skipTest(message)
 
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
