@@ -53,7 +53,7 @@ uv tool install -e ".[ui]"
 # Or CLI-only:
 # uv tool install -e .
 
-# Optional: enable the repo pre-commit hook (blocks .wav/.als/.logicx commits & runs ruff)
+# Enable the repo pre-commit hook (blocks .wav/.als/.logicx commits & runs ruff)
 git config core.hooksPath .githooks
 ```
 
@@ -62,14 +62,11 @@ git config core.hooksPath .githooks
 `uv run` automatically uses the project's `.venv/` without manual activation.
 
 ```zsh
-# Run the full test suite (stdlib unittest, including headless QT_QPA_PLATFORM=offscreen PyQt6 tests)
-uv run --no-sync python3 -m unittest discover -s tests -v
+# Run tracked-artifact, lint, and full test checks (including headless PyQt6 tests)
+STLIPSEVEN_REQUIRE_UI_TESTS=1 sh scripts/check.sh all
 
-# Or via pytest
+# Or run the tests via pytest after `uv sync --extra ui`:
 uv run --no-sync pytest
-
-# Lint (rules configured in pyproject.toml)
-uv run --no-sync ruff check .
 
 # Smoke-test the CLI and Field Desktop UI directly
 uv run stlipseven examples
@@ -102,7 +99,7 @@ uv run stlipseven install-app --help
 
 1. **Zero external core dependencies**: `dependencies = []` in `pyproject.toml`. All core CLI/library runtime features must use only the Python standard library (plus optional macOS system frameworks/`libmtp` via `ctypes`). Desktop UI dependencies stay strictly isolated under `[project.optional-dependencies] ui = ["PyQt6>=6.6"]` with bundled SIL OFL 1.1 fonts under `[tool.setuptools.package-data]`.
 2. **Never commit generated audio or DAW projects**: Keep `.wav`, `.als`, `.logicx/`, `* Project/`, and `* Logic Project/` untracked (enforced by `.gitignore`).
-3. **Verify before committing**: Inside the `uv sync --extra ui` environment, both `uv run --no-sync ruff check .` and `uv run --no-sync python3 -m unittest discover -s tests -v` must pass (with live offscreen `PyQt6` tests running unskipped; `TestStlipSeven.setUp` isolates `STLIPSEVEN_CONFIG` to a temp file per test so host preferences never affect test runs).
+3. **Verify before committing**: Inside the `uv sync --extra ui` environment, `STLIPSEVEN_REQUIRE_UI_TESTS=1 sh scripts/check.sh all` must pass (with live offscreen `PyQt6` tests running unskipped; `TestStlipSeven.setUp` isolates `STLIPSEVEN_CONFIG` to a temp file per test so host preferences never affect test runs).
 
 ## macOS-Specific Implementation
 
@@ -127,7 +124,7 @@ StlipSeven runs anywhere with Python 3.10+, and uses optional macOS system integ
   - **DAWs**: Ableton Live 11/12 and/or Apple Logic Pro in `/Applications/` to verify template discovery (`DefaultLiveSet.als`, `05 Multi-Track Stereo Production.logicx`) and real DAW loading.
 - **AI Coding Agents & Harnesses (Pi.dev, Codex, Claude Code, etc.)**:
   - [`AGENTS.md`](AGENTS.md) at the repo root and `.agents/skills/` ([`logicx-binary-editing`](.agents/skills/logicx-binary-editing/SKILL.md), [`tp7-mtp-protocol`](.agents/skills/tp7-mtp-protocol/SKILL.md), [`mka-backup-format`](.agents/skills/mka-backup-format/SKILL.md), [`macos-native-packaging`](.agents/skills/macos-native-packaging/SKILL.md)) are the single source of truth — avoid duplicating instructions into harness-specific files.
-  - **Recommended harness workflow (e.g. Pi.dev)**: Start in the repo root so [`AGENTS.md`](AGENTS.md) is loaded, have the agent read the relevant `.agents/skills/*/SKILL.md` before editing `logic.py`, `mtp.py`, `backup.py`, or `packaging/`, sync `uv sync --extra ui` once, write scratch `.wav`/DAW outputs to `/tmp` (never commit them), and verify every change with `uv run --no-sync ruff check .` and `uv run --no-sync python3 -m unittest discover -s tests -v`.
+  - **Recommended harness workflow (e.g. Pi.dev)**: Start in the repo root so [`AGENTS.md`](AGENTS.md) is loaded, have the agent read the relevant `.agents/skills/*/SKILL.md` before editing `logic.py`, `mtp.py`, `backup.py`, or `packaging/`, sync `uv sync --extra ui` once, write scratch `.wav`/DAW outputs to `/tmp` (never commit them), and verify every change with `STLIPSEVEN_REQUIRE_UI_TESTS=1 sh scripts/check.sh all`.
   - **Context & token efficiency**: Scope each agent session to one milestone (use `/compact` or a new session after committing), use `rg -n` (or `ast-grep` / IDE LSP go-to-references for structural Python queries) before reading large modules ([`stlipseven/audio.py`](stlipseven/audio.py), [`stlipseven/mtp.py`](stlipseven/mtp.py)), and run targeted `unittest` cases while iterating before running the full suite.
 
 ## Hardware & DAW Smoke-Test Checklist

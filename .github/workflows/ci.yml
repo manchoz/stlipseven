@@ -18,13 +18,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check tracked artifacts
+        run: sh scripts/check.sh artifacts --tracked
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install dev dependencies
-        run: uv sync
+      - name: Install dev and UI dependencies
+        run: uv sync --extra ui
 
       # MKVToolNix so the session-archive create/verify/restore/stems tests
       # (skipUnless(is_mka_supported)) actually run in CI instead of skipping.
@@ -32,15 +35,19 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: brew install mkvtoolnix
 
-      - name: Install MKVToolNix (Ubuntu)
+      # PyQt6 Linux wheels load system GUI libraries even with offscreen Qt.
+      - name: Install Linux test dependencies
         if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y mkvtoolnix
+        run: sudo apt-get update && sudo apt-get install -y mkvtoolnix libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 fonts-ibm-plex
 
       - name: Lint with Ruff
-        run: uv run ruff check .
+        run: sh scripts/check.sh lint
 
       - name: Run unit tests
-        run: uv run python -m unittest discover -s tests -v
+        run: sh scripts/check.sh test
+        env:
+          QT_QPA_PLATFORM: offscreen
+          STLIPSEVEN_REQUIRE_UI_TESTS: "1"
 
       - name: Verify package build
         if: matrix.python-version == '3.12'

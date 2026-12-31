@@ -27,8 +27,7 @@ Always suppress verbose logs when iterating; run full verification only before f
 - **Targeted Test:** `uv run --no-sync python3 -m unittest tests.test_stlipseven.TestStlipSeven.<test_name>`
 - **Final Lint & Full Suite** (requires `uv sync --extra ui` so headless `QT_QPA_PLATFORM=offscreen` `PyQt6` tests run):
   ```bash
-  uv run --no-sync ruff check . --output-format=concise
-  uv run --no-sync python3 -m unittest discover -s tests
+  STLIPSEVEN_REQUIRE_UI_TESTS=1 sh scripts/check.sh all
   ```
 - **Log truncation:** Pipe verbose outputs through `| tail -n 30` so long tracebacks do not flood the context window.
 
@@ -77,6 +76,7 @@ When executing `/learn` or updating docs at task completion, obey strict token-b
 - `stlipseven/launcher.py` — Unified PyInstaller entry point (`should_dispatch_cli`, `_strip_psn_args`, `STLIPSEVEN_CLI_MODE=1` pop, `_STLIPSEVEN_COREMIDI_SUBPROC=1` `-c` dispatch, absolute imports only).
 - `stlipseven/updates.py` — Stdlib-only GitHub Releases update checker (`check_for_updates`, `parse_release_payload`).
 - `packaging/` — PyInstaller spec (`stlipseven.spec`), Hardened Runtime entitlements, and macOS build/relocate/sign/DMG pipeline (`build_macos.py`); paired with `Casks/stlipseven.rb` and `.github/workflows/release.yml`.
+- `scripts/check.sh` — Shared tracked/cached artifact guard, Ruff lint, and unittest entry point used by CI, pre-commit, and developer docs.
 - `stlipseven/ui/` — Optional PyQt6 Field desktop UI (`__init__.py`, `__main__.py`, `contract.py`, `controller.py`, `theme.py`, `icons.py`, `widgets.py`, `app.py`, `fonts/`, `assets/`).
 - `tests/test_stlipseven.py` — Unit, CLI, binary invariant, and headless `PyQt6` test suite.
 - `README.md` — User-facing quick start and system tool prerequisites (`libmtp`, `mkvtoolnix`, `wavpack`); keep internal UI pixel dimensions and widget class names strictly in `ARCHITECTURE.md`.
