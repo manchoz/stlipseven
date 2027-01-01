@@ -1,0 +1,273 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-30T15:54:57.335Z",
+  "title": "Design System: StlipSeven Field",
+  "extensions": {
+    "colorMeta": {
+      "field-orange": {
+        "role": "primary",
+        "displayName": "Field Orange",
+        "canonical": "#FF3B00",
+        "tonalRamp": [
+          "#1F0B02",
+          "#451504",
+          "#712400",
+          "#9E3200",
+          "#D93800",
+          "#FF3B00",
+          "#FF8A5C",
+          "#FFE0D1"
+        ]
+      },
+      "field-blue": {
+        "role": "information",
+        "displayName": "Field Blue",
+        "canonical": "#1A5CFF",
+        "tonalRamp": [
+          "#050B1F",
+          "#0A1742",
+          "#103A9E",
+          "#1449D6",
+          "#1A5CFF",
+          "#3370FF",
+          "#8FB3FF",
+          "#E4EDFF"
+        ]
+      },
+      "field-success": {
+        "role": "success",
+        "displayName": "Field Success",
+        "canonical": "#067A38",
+        "tonalRamp": [
+          "#03150C",
+          "#063018",
+          "#0A4A25",
+          "#067A38",
+          "#00A846",
+          "#10B981",
+          "#7ED9AE",
+          "#E0F5EB"
+        ]
+      },
+      "field-warning": {
+        "role": "warning",
+        "displayName": "Field Warning",
+        "canonical": "#92400E",
+        "tonalRamp": [
+          "#1F1202",
+          "#3D2503",
+          "#5C3A04",
+          "#92400E",
+          "#B45309",
+          "#F59E0B",
+          "#FBD38D",
+          "#FFF4D6"
+        ]
+      },
+      "field-orange-black": {
+        "role": "primary",
+        "displayName": "Field Orange Black",
+        "canonical": "#FF4500",
+        "tonalRamp": [
+          "#1F0B02",
+          "#451504",
+          "#712400",
+          "#9E3200",
+          "#D93800",
+          "#FF4500",
+          "#FF8A5C",
+          "#FFE0D1"
+        ]
+      },
+      "field-blue-black": {
+        "role": "information",
+        "displayName": "Field Blue Black",
+        "canonical": "#3B82F6",
+        "tonalRamp": [
+          "#050B1F",
+          "#0A1742",
+          "#103A9E",
+          "#1449D6",
+          "#1A5CFF",
+          "#3B82F6",
+          "#8FB3FF",
+          "#E4EDFF"
+        ]
+      },
+      "field-success-black": {
+        "role": "success",
+        "displayName": "Field Success Black",
+        "canonical": "#10B981",
+        "tonalRamp": [
+          "#03150C",
+          "#063018",
+          "#0A4A25",
+          "#067A38",
+          "#00A846",
+          "#10B981",
+          "#7ED9AE",
+          "#E0F5EB"
+        ]
+      },
+      "field-warning-black": {
+        "role": "warning",
+        "displayName": "Field Warning Black",
+        "canonical": "#F59E0B",
+        "tonalRamp": [
+          "#1F1202",
+          "#3D2503",
+          "#5C3A04",
+          "#92400E",
+          "#B45309",
+          "#F59E0B",
+          "#FBD38D",
+          "#FFF4D6"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "body": {
+        "displayName": "Body Mono",
+        "purpose": "Primary controls, values, and recording metadata."
+      },
+      "label": {
+        "displayName": "Label Mono",
+        "purpose": "Buttons, pills, and secondary labels."
+      },
+      "micro": {
+        "displayName": "Micro Mono",
+        "purpose": "Table headers and dense hardware readouts."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "reduce-motion-static",
+        "value": "static",
+        "purpose": "When Reduce Motion is enabled, preserve progress and state with static text and fills instead of spinning, pulsing, or blinking."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "compact",
+        "value": "500px"
+      },
+      {
+        "name": "console",
+        "value": "1120px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Orange Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary hardware action with dark text on the Field Orange fill.",
+      "html": "<button class=\"ds-btn-primary\">EXTRACT STEMS</button>",
+      "css": ".ds-btn-primary { background-color: #FF3B00; color: #141414; border: 1px solid #FF3B00; border-radius: 2px; padding: 4px 11px; font: 700 10px Menlo, monospace; letter-spacing: 0.5px; } .ds-btn-primary:hover { background-color: #FF521A; border-color: #FF521A; } .ds-btn-primary:focus-visible { outline: 2px solid #1A5CFF; outline-offset: 2px; } .ds-btn-primary:active { background-color: #F03700; border-color: #F03700; } .ds-btn-primary:disabled { background-color: #EAEAE6; color: #5C5C58; border-color: #C4C4BF; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Neutral hardware key for secondary actions.",
+      "html": "<button class=\"ds-btn-secondary\">FOLDER...</button>",
+      "css": ".ds-btn-secondary { background-color: #F4F4F1; color: #141414; border: 1px solid #C4C4BF; border-radius: 2px; padding: 4px 9px; font: 600 10px Menlo, monospace; letter-spacing: 0.4px; } .ds-btn-secondary:hover { background-color: #E2E2DD; border-color: #5C5C58; } .ds-btn-secondary:focus-visible { outline: 2px solid #1A5CFF; outline-offset: 2px; } .ds-btn-secondary:active { background-color: #DCDCD7; border-color: #141414; } .ds-btn-secondary:disabled { color: #5C5C58; border-color: #C4C4BF; }"
+    },
+    {
+      "name": "Blue Button",
+      "kind": "button",
+      "refersTo": "button-info",
+      "description": "Information action using the theme-specific readable foreground.",
+      "html": "<button class=\"ds-btn-blue\">SCAN</button>",
+      "css": ".ds-btn-blue { background-color: #1A5CFF; color: #FFFFFF; border: 1px solid #1A5CFF; border-radius: 2px; padding: 4px 10px; font: 700 10px Menlo, monospace; letter-spacing: 0.5px; } .ds-btn-blue:hover { background-color: #1449D6; border-color: #1449D6; } .ds-btn-blue:focus-visible { outline: 2px solid #1A5CFF; outline-offset: 2px; } .ds-btn-blue:active { background-color: #103A9E; border-color: #103A9E; } .ds-btn-blue:disabled { background-color: #EAEAE6; color: #5C5C58; border-color: #C4C4BF; }"
+    },
+    {
+      "name": "Blue Button Black",
+      "kind": "button",
+      "refersTo": "button-info-black",
+      "description": "Black-theme information action with dark text on Field Blue.",
+      "html": "<button class=\"ds-btn-blue-black\">SCAN</button>",
+      "css": ".ds-btn-blue-black { background-color: #3B82F6; color: #141414; border: 1px solid #3B82F6; border-radius: 2px; padding: 4px 10px; font: 700 10px Menlo, monospace; letter-spacing: 0.5px; } .ds-btn-blue-black:hover { background-color: #5492FF; border-color: #5492FF; } .ds-btn-blue-black:focus-visible { outline: 2px solid #93B4FE; outline-offset: 2px; } .ds-btn-blue-black:active { background-color: #93B4FE; border-color: #93B4FE; } .ds-btn-blue-black:disabled { background-color: #232327; color: #8E8E93; border-color: #2E2E33; }"
+    },
+    {
+      "name": "Pill Chip",
+      "kind": "chip",
+      "refersTo": "pill",
+      "description": "Compact checkable hardware pill for modes and options.",
+      "html": "<button class=\"ds-pill\" aria-pressed=\"true\">LIBRARY</button>",
+      "css": ".ds-pill { background-color: #EAEAE6; color: #5C5C58; border: 1px solid #C4C4BF; border-radius: 9px; padding: 2px 8px; font: 600 10px Menlo, monospace; letter-spacing: 0.4px; } .ds-pill:hover { color: #141414; border-color: #5C5C58; } .ds-pill:focus-visible { outline: 2px solid #1A5CFF; outline-offset: 2px; } .ds-pill[aria-pressed=\"true\"] { background-color: #141414; color: #F4F4F1; border-color: #141414; }"
+    },
+    {
+      "name": "Field Input",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Monospace text input with an explicit focus border.",
+      "html": "<label class=\"ds-field\"><span>Library folder</span><input class=\"ds-input\" type=\"text\" value=\"/Recordings\"></label>",
+      "css": ".ds-field { display: grid; gap: 4px; color: #141414; font: 600 10px Menlo, monospace; } .ds-input { background-color: #EAEAE6; color: #141414; border: 1px solid #C4C4BF; border-radius: 2px; padding: 3px 6px; font: 400 11px Menlo, monospace; } .ds-input:focus { border-color: #1A5CFF; outline: none; } .ds-input::selection { background-color: #1A5CFF; color: #FFFFFF; }"
+    },
+    {
+      "name": "Native Navigation",
+      "kind": "nav",
+      "refersTo": "button-secondary",
+      "description": "Compact native-style navigation actions for File, Edit, Actions, View, Window, and Help.",
+      "html": "<nav class=\"ds-nav\" aria-label=\"Application\"><button>File</button><button>Edit</button><button>Actions</button><button>View</button><button>Window</button><button>Help</button></nav>",
+      "css": ".ds-nav { display: flex; gap: 6px; background-color: #F4F4F1; border-bottom: 1px solid #C4C4BF; padding: 4px 8px; } .ds-nav button { background: transparent; color: #141414; border: 0; border-radius: 2px; padding: 4px 8px; font: 600 10px Menlo, monospace; } .ds-nav button:hover { background-color: #E2E2DD; } .ds-nav button:focus-visible { outline: 2px solid #1A5CFF; outline-offset: 1px; }"
+    },
+    {
+      "name": "OLED Status",
+      "kind": "custom",
+      "refersTo": "input-black",
+      "description": "Recessed operation readout with stage, percentage, and segmented progress.",
+      "html": "<section class=\"ds-oled\" aria-label=\"Operation status\"><div class=\"ds-oled-head\"><strong>DOWNLOADING JAM.WAV</strong><span>50%</span></div><div class=\"ds-oled-stage\">Downloading jam.wav...</div><div class=\"ds-oled-bar\" aria-hidden=\"true\"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></section>",
+      "css": ".ds-oled { background-color: #0E1012; color: #F4F4F0; border: 1px solid #C4C4BF; border-radius: 3px; padding: 10px; font: 400 10px Menlo, monospace; } .ds-oled-head { display: flex; justify-content: space-between; gap: 8px; } .ds-oled-head strong { color: #F4F4F0; } .ds-oled-head span, .ds-oled-stage { color: #8E9299; } .ds-oled-bar { display: flex; gap: 2px; margin-top: 8px; } .ds-oled-bar i { display: block; width: 12px; height: 6px; background-color: #FF3B00; } .ds-oled-bar i:nth-child(n+5) { background-color: #1E2126; }"
+    },
+    {
+      "name": "Stereo Meter",
+      "kind": "custom",
+      "refersTo": "input",
+      "description": "Segmented stereo level meter with a visible threshold marker.",
+      "html": "<div class=\"ds-meter\" role=\"img\" aria-label=\"Left -6 dBFS, right -9 dBFS\"><span></span><span></span><span></span><span></span><span></span><span></span><i></i></div>",
+      "css": ".ds-meter { position: relative; display: flex; align-items: flex-end; gap: 2px; height: 64px; padding: 4px; background-color: #DCDCD7; border: 1px solid #C4C4BF; } .ds-meter span { display: block; width: 10px; height: 42px; background-color: #067A38; } .ds-meter span:nth-child(3), .ds-meter span:nth-child(4) { height: 52px; background-color: #92400E; } .ds-meter span:nth-child(5), .ds-meter span:nth-child(6) { height: 58px; background-color: #B91C1C; } .ds-meter i { position: absolute; left: 38px; top: 2px; bottom: 2px; border-left: 1px dashed #B83200; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Anodized Field Console",
+    "overview": "StlipSeven Field is a precision instrument for multitrack archives, not a generic dashboard. Anodized chassis panels, recessed readouts, hardware keys, and signal colors make recording state legible at a glance.\n\nThe interface favors flat hardware construction and explicit measurement over decoration. It rejects soft lifted cards, glass effects, decorative gradients, and web-style navigation.",
+    "keyCharacteristics": [
+      "Flat anodized panels with hairline separation.",
+      "Recessed OLED status and segmented LED meters.",
+      "Monospace measurement typography and compact hardware keys.",
+      "Field White and Field Black as composed themes, not simple inversions, with a System Appearance option."
+    ],
+    "rules": [
+      {
+        "name": "The Two Palette Rule",
+        "body": "`FieldPalette` drives interface tokens. `icons.py` intentionally keeps separate brand-asset tokens for the split-T app icon; do not derive or replace them automatically.",
+        "section": "colors"
+      },
+      {
+        "name": "The Contrast Rule",
+        "body": "Normal text requires at least 4.5:1 and essential graphical objects at least 3:1 against their actual background in every state.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "**Do** use `FieldPalette` semantic roles for interface colors and verify actual foreground/background pairs.",
+      "**Do** preserve flat recessed hardware construction and monospace measurement typography.",
+      "**Do** honor Reduce Motion with static progress and status alternatives.",
+      "**Do** keep the split-T icon's separate brand-asset tokens intentional and documented."
+    ],
+    "donts": [
+      "**Don't** place small text on a brand accent without checking its semantic foreground token.",
+      "**Don't** replace the hardware language with soft shadows, glass, decorative gradients, or generic dashboard cards.",
+      "**Don't** treat `icons.py` brand tokens as automatic interface palette inputs."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "fde21b95c6f3d67f3423fd7109915d58ff420bd14cbceab0f529d6ccb070efdb"
+  }
+}

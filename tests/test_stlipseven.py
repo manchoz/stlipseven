@@ -55,6 +55,7 @@ from stlipseven.models import (
     BackupResult,
     ProjectConfig,
     TP7DeviceFile,
+    cancellation_requested,
     sanitize_path_component,
     sanitize_xml_text,
 )
@@ -5228,6 +5229,16 @@ File ID: 105
             self.assertTrue(res.logic_bundle_path.is_dir())  # type: ignore[union-attr]
             self.assertTrue(res.logic_fcpxml_path.is_file())  # type: ignore[union-attr]
 
+    def test_cancellation_token_protocol(self) -> None:
+        """Shared cancellation predicates accept absent, unset, and set tokens."""
+        import threading
+
+        self.assertFalse(cancellation_requested(None))
+        cancel_token = threading.Event()
+        self.assertFalse(cancellation_requested(cancel_token))
+        cancel_token.set()
+        self.assertTrue(cancellation_requested(cancel_token))
+
     def test_security_path_traversal_and_input_sanitization(self) -> None:
         """Verify path traversal sanitization, XML escaping, MTP filename confinement, and BPM bounds."""
         self.assertEqual(sanitize_path_component(".."), "TP7_Recording")
@@ -5271,6 +5282,11 @@ File ID: 105
             )
         self.assertEqual(dl_path.parent, mtp_dest)
         self.assertEqual(dl_path.name, "evil.wav")
+        self.assertEqual(dl_path.read_bytes(), b"RIFF")
+        mode_reference = mtp_dest / "mode-reference"
+        mode_reference.write_bytes(b"")
+        self.assertEqual(dl_path.stat().st_mode & 0o777, mode_reference.stat().st_mode & 0o777)
+        self.assertEqual(list(mtp_dest.glob(".*.partial")), [])
 
         # MTP download timeout must raise TP7MtpError cleanly
         with (
@@ -5644,9 +5660,9 @@ File ID: 105
 
         partial_file = self.tmp_dir / "partial_dl" / "2026-01-29_232837_solo_sto0beat.wav"
 
-        def _fake_mtp_interrupt(*_args, **_kwargs):
+        def _fake_mtp_interrupt(cmd: list[str], **_kwargs: object) -> None:
             partial_file.parent.mkdir(parents=True, exist_ok=True)
-            partial_file.write_bytes(b"RIFFPARTIAL")
+            Path(cmd[2]).write_bytes(b"RIFFPARTIAL")
             raise KeyboardInterrupt
 
         with (
@@ -5657,6 +5673,7 @@ File ID: 105
             with self.assertRaises(KeyboardInterrupt):
                 download_tp7_wav(partial_file.parent, device_file=sample_files[0])
         self.assertFalse(partial_file.exists())
+        self.assertEqual(list(partial_file.parent.glob(".*.partial")), [])
 
         # Invalid CLI BPM values must exit with status 2
         self.assertEqual(cli_main(["extract", str(wav_path), "--bpm", "-10"]), 2)
@@ -6839,14 +6856,15 @@ File ID: 105
                 self.assertIn("POWERED OFF", oled_off)
                 self.assertIn("STANDBY", banner_off)
                 oled_gen, banner_gen = fmt_impl("MTP_ERROR", "Line one\nLine two")  # type: ignore[operator]
-                self.assertEqual(oled_gen, "MTP_ERROR: Line one — Line two")
-                self.assertEqual(banner_gen, "Line one\nLine two")
+                self.assertEqual(oled_gen, "TP-7 CONNECTION FAILED")
+                self.assertIn("Check TP-7 power and USB", banner_gen)
+                self.assertIn("Details: Line one Line two", banner_gen)
                 self.assertIn("EXTRACT STEMS", source_text)
                 self.assertIn("DAW Exporter", source_text)
                 self.assertIn("tp7_notice_label", source_text)
                 self.assertIn("_usb_poll_timer", source_text)
                 self.assertIn("font_cycle_btn", source_text)
-                self.assertIn("tp7_view_btn", source_text)
+                self.assertIn("tp7_details_btn", source_text)
 
                 win_ast = next(
                     (
@@ -6860,7 +6878,7 @@ File ID: 105
                 assert win_ast is not None
                 self.assertTrue(
                     any(
-                        isinstance(n, ast.FunctionDef) and n.name == "toggle_tp7_extended_view"
+                        isinstance(n, ast.FunctionDef) and n.name == "toggle_details_view"
                         for n in win_ast.body
                     )
                 )
@@ -7044,6 +7062,17 @@ File ID: 105
         self.assertEqual(win._active_operation, "tp7_list")
         self.assertFalse(win._quiet_status_poll)
         self.assertEqual(started_workers[1].command["operation"], "tp7_list")  # type: ignore[attr-defined]
+
+        # Batch state, direct progress, and quit callbacks remain optional in the AST namespace.
+        win._on_worker_finished()  # type: ignore[attr-defined]
+        win._dispatch_async("batch_repack", {"paths": ["take.wav"]})  # type: ignore[attr-defined]
+        self.assertEqual(started_workers[-1].command["operation"], "batch_repack")  # type: ignore[attr-defined]
+        win._on_worker_event({"event": "progress", "operation": "batch_repack", "overall_fraction": 0.5})  # type: ignore[attr-defined]
+        win._quit_after_worker = True
+        worker_count = len(started_workers)
+        win._on_worker_finished()  # type: ignore[attr-defined]
+        self.assertFalse(win._quit_after_worker)
+        self.assertEqual(len(started_workers), worker_count)
 
     def test_coremidi_subprocess_helpers_and_mtp_open_retries(self) -> None:
         """Verify CoreMIDI subprocess probing/handshake wrappers and _open_libmtp_device MTP retry logic."""
@@ -7502,7 +7531,7 @@ File ID: 105
 
             win.tp7_table.selectRow(0)
             self.assertEqual(win._selected_tp7_file_id(), 101)
-            win.toggle_tp7_extended_view()
+            win.toggle_details_view()
             app.processEvents()
 
             self.assertTrue(win._tp7_extended_view)
@@ -7574,10 +7603,12 @@ File ID: 105
             self.assertEqual(win.browser_table.item(0, 0).text(), "MKA")
             self.assertEqual(win.browser_table.item(1, 0).text(), "TP7")
             win.library_filter_edit.setText("b.tp7")
+            win._populate_library_table()  # flush the debounced filter update
             app.processEvents()
             self.assertEqual(win.browser_table.rowCount(), 1)
             self.assertEqual(win.browser_table.item(0, 1).text(), "b.tp7")
             win.library_filter_edit.clear()
+            win._populate_library_table()
 
             # Library scan button: SCAN -> STOP (enabled while scanning) -> RESCAN (when items loaded)
             self.assertEqual(win.library_scan_btn.text(), "SCAN")
@@ -7585,7 +7616,7 @@ File ID: 105
             win._set_busy(True)
             self.assertEqual(win.library_scan_btn.text(), "STOP")
             self.assertTrue(win.library_scan_btn.isEnabled())
-            win.stop_library_scan()
+            win.stop_current_operation()
             self.assertTrue(win._controller._cancel_event.is_set())
             win._active_operation = None
             win._set_busy(False)
@@ -7629,47 +7660,93 @@ File ID: 105
                     "bytes_total": 100 * 1024 * 1024,
                 }
             )
-            self.assertIn("50.0 / 100.0 MB", win.oled._stage_text)
+            win._flush_progress_update()
+            self.assertIn("50.0 MB / 100.0 MB", win.oled._stage_text)
             win._active_operation = None
             win._set_busy(False)
             self.assertFalse(win.tp7_mini_reel.is_spinning())
             self.assertFalse(win._led_blink_timer.isActive())
             self.assertFalse(win.oled._busy)
 
+            # Format selection is distinct from command execution; repack format sits beside REPACK.
+            from PyQt6.QtWidgets import QComboBox
+
+            win.set_compact(False)
+            win._set_source_mode("library", trigger_scan=False)
+            app.processEvents()
+            self.assertTrue(win.repack_format_label.isVisible())
+            self.assertTrue(win.batch_repack_format_selector.isVisible())
+            self.assertFalse(win._backup_output_format_row.isVisible())
+            library_rows = {
+                win._library_actions_grid.getItemPosition(win._library_actions_grid.indexOf(btn))[0]
+                for btn in (win.batch_repack_btn, win.delete_source_btn, win.batch_extract_btn, win.library_reveal_btn)
+            }
+            self.assertEqual(library_rows, {0})
+            repack_positions = [
+                win._library_actions_grid.getItemPosition(win._library_actions_grid.indexOf(widget))[:2]
+                for widget in (win.repack_format_label, win.batch_repack_format_selector, win.batch_repack_btn)
+            ]
+            self.assertEqual(repack_positions, [(0, 0), (0, 1), (0, 2)])
+            win._set_source_mode("tp7", trigger_scan=False)
+            app.processEvents()
+            tp7_rows = {
+                win._tp7_actions_grid.getItemPosition(win._tp7_actions_grid.indexOf(btn))[0]
+                for btn in (win.tp7_inspect_btn, win.tp7_backup_btn, win.tp7_backup_all_btn, win.tp7_pull_btn)
+            }
+            self.assertEqual(tp7_rows, {0})
+            self.assertFalse(win.repack_format_label.isVisible())
+            self.assertFalse(win.batch_repack_format_selector.isVisible())
+            self.assertTrue(win._backup_output_format_row.isVisible())
+            self.assertTrue(win.backup_format_label.isVisible())
+            self.assertTrue(win.tp7_backup_format_selector.isVisible())
+            win._set_source_mode("library", trigger_scan=False)
+            app.processEvents()
+            self.assertIsInstance(win.batch_repack_format_selector, QComboBox)
+            self.assertIsInstance(win.tp7_backup_format_selector, QComboBox)
+            self.assertGreaterEqual(win._library_actions_grid.indexOf(win.batch_repack_format_selector), 0)
+            self.assertEqual(win._tp7_actions_grid.indexOf(win.tp7_backup_format_selector), -1)
+            self.assertIs(win.batch_repack_format_selector.parentWidget(), win.batch_repack_btn.parentWidget())
+            self.assertIsNot(win.batch_repack_format_selector.parentWidget(), win._output_box)
+            self.assertIs(win.tp7_backup_format_selector.parentWidget(), win._backup_output_format_row)
+            self.assertIs(win._backup_output_format_row.parentWidget(), win._output_box)
+            self.assertEqual(win.repack_format_label.text(), "FORMAT")
+            self.assertEqual(win.backup_format_label.text(), "BACKUP FORMAT")
+
             with mock.patch("stlipseven.ui.app.is_mka_supported", return_value=True):
-                win._repack_format = "mka"
-                win._sync_repack_format_buttons()
-                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: MKA")
-                win._cycle_repack_format()
-                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: TP7")
-                win._cycle_repack_format()
-                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: WV")
-                win._cycle_repack_format()
-                self.assertEqual(win.batch_repack_fmt_btn.text(), "REPACK TO: WAV")
+                win._sync_repack_format_selector()
+                win._sync_backup_format_selector()
+                with mock.patch.object(win, "repack_selected_library_items") as repack_command:
+                    for fmt, label in (("mka", "MKA"), ("flac", "TP7 (FLAC)"), ("wv", "WV"), ("wav", "WAV")):
+                        win.batch_repack_format_selector.activated.emit(win.batch_repack_format_selector.findData(fmt))
+                        self.assertEqual(win.batch_repack_format_selector.currentData(), fmt)
+                        self.assertEqual(win.batch_repack_format_selector.currentText(), label)
+                        if fmt == "flac":
+                            self.assertGreater(win.batch_repack_format_selector.width(), win._scale_metric(72))
+                        else:
+                            self.assertEqual(win.batch_repack_format_selector.width(), win._scale_metric(72))
+                        repack_command.assert_not_called()
 
                 from stlipseven.config import load_config
 
-                win._backup_format = "mka"
-                win._sync_backup_format_button()
-                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: MKA")
-                win._cycle_backup_format()
-                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: TP7")
-                self.assertEqual(load_config().backup_format, "flac")
-                win._cycle_backup_format()
-                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: WV")
-                self.assertEqual(load_config().backup_format, "wv")
-                win._cycle_backup_format()
-                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: MKA")
-                self.assertEqual(load_config().backup_format, "mka")
+                with (
+                    mock.patch.object(win, "backup_selected_tp7") as backup_command,
+                    mock.patch.object(win, "backup_all_tp7") as backup_all_command,
+                ):
+                    for fmt, label in (("mka", "MKA"), ("flac", "TP7 (FLAC)"), ("wv", "WV")):
+                        win.tp7_backup_format_selector.activated.emit(win.tp7_backup_format_selector.findData(fmt))
+                        self.assertEqual(win.tp7_backup_format_selector.currentData(), fmt)
+                        self.assertEqual(win.tp7_backup_format_selector.currentText(), label)
+                        self.assertEqual(load_config().backup_format, fmt)
+                        backup_command.assert_not_called()
+                        backup_all_command.assert_not_called()
 
             with mock.patch("stlipseven.ui.app.is_mka_supported", return_value=False):
-                win._backup_format = "mka"
-                win._cycle_backup_format()
-                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: TP7")
-                win._cycle_backup_format()
-                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: WV")
-                win._cycle_backup_format()
-                self.assertEqual(win.tp7_backup_fmt_btn.text(), "PACK: TP7")
+                win._backup_format = "wv"
+                win._set_backup_format("mka")
+                self.assertEqual(win._backup_format, "wv")
+                win._set_backup_format("flac")
+                self.assertEqual(win.tp7_backup_format_selector.currentText(), "TP7 (FLAC)")
+                self.assertEqual(win.tp7_backup_format_selector.currentData(), "flac")
 
             # macOS native menu bar & QFileOpenEvent filter wiring
             from PyQt6.QtCore import QEvent, QUrl
@@ -7723,6 +7800,7 @@ File ID: 105
 
                 win.show()
                 QCoreApplication.sendEvent(app, QEvent(QEvent.Type.Quit))
+                app.processEvents()
                 win.close()
                 self.assertTrue(win._quitting)
             finally:
@@ -7769,18 +7847,20 @@ File ID: 105
             app.processEvents()
             self.assertEqual(win._source_mode, "tp7")
 
-            # Failed inspect_wav clears stale filename & disables EXTRACT STEMS
+            # Failed inspect_wav preserves the last valid inspector context.
             win._current_wav_path = Path("ui")
+            win._analysis_data = {"source_path": "ui"}
             win._reveal_target = (drop_wv, True)
             win.wav_path_edit.setText("ui")
             win.extract_btn.setEnabled(True)
             win._on_worker_event(
                 {"event": "error", "operation": "inspect_wav", "code": "NOT_FOUND", "message": "File not found: ui"}
             )
-            self.assertIsNone(win._current_wav_path)
-            self.assertIsNone(win._reveal_target)
-            self.assertEqual(win.wav_path_edit.text(), "")
-            self.assertFalse(win.extract_btn.isEnabled())
+            self.assertEqual(win._current_wav_path, Path("ui"))
+            self.assertEqual(win._analysis_data, {"source_path": "ui"})
+            self.assertEqual(win._reveal_target, (drop_wv, True))
+            self.assertEqual(win.wav_path_edit.text(), "ui")
+            self.assertTrue(win.extract_btn.isEnabled())
 
             # Remote TP-7 inspect clears prior local file state and keeps local export/reveal disabled
             win._current_wav_path = drop_wv
@@ -7865,6 +7945,30 @@ File ID: 105
             win._busy = False
             win._active_operation = None
 
+            # New scan/load work clears stale inspection errors without clearing inspector context.
+            for operation in ("scan_library", "inspect_wav"):
+                with self.subTest(operation=operation):
+                    win._on_worker_event(
+                        {"event": "error", "operation": "inspect_wav", "code": "NOT_FOUND", "message": "File not found: ui"}
+                    )
+                    self.assertFalse(win.library_status_label.isHidden())
+                    with mock.patch.object(app_mod, "ControllerWorker"):
+                        try:
+                            if operation == "scan_library":
+                                win.scan_library()
+                                result_data = {"library_dir": win._resolved_library_dir(), "items": [], "cancelled": False}
+                            else:
+                                win.load_wav(drop_wv)
+                                result_data = {"source_path": str(drop_wv.resolve()), "stereo_pairs": []}
+                            self.assertTrue(win.library_status_label.isHidden())
+                            win._on_worker_event({"event": "result", "operation": operation, "data": result_data})
+                            self.assertNotEqual(win.library_status_label.property("statusKind"), "error")
+                            self.assertNotIn("File not found", win.library_status_label.text())
+                        finally:
+                            win._worker = None
+                            win._active_operation = None
+                            win._set_busy(False)
+
             # #7: _reveal_target follows latest extraction or newly loaded recording
             ext_folder = self.tmp_dir / "ext_reveal_dir"
             ext_folder.mkdir(exist_ok=True)
@@ -7878,6 +7982,14 @@ File ID: 105
             self.assertEqual(win._reveal_target, (ext_folder, False))
             with mock.patch.object(win, "_dispatch_async"):
                 win.load_wav(drop_wv)
+            self.assertEqual(win._reveal_target, (ext_folder, False))
+            win._on_worker_event(
+                {
+                    "event": "result",
+                    "operation": "inspect_wav",
+                    "data": {"source_path": str(drop_wv.resolve()), "stereo_pairs": []},
+                }
+            )
             self.assertEqual(win._reveal_target, (drop_wv.resolve(), True))
         finally:
             try:
@@ -7901,6 +8013,34 @@ File ID: 105
             sigint_rc = app_mod.run_ui_app(theme="white", compact=False)
         self.assertEqual(sigint_rc, 130)
 
+        # Cocoa turns launch arguments into FileOpen events unless Qt can see them in QApplication.arguments().
+        cocoa_argv_script = """
+import sys
+sys.argv = ["stlipseven", "ui"]
+from stlipseven.ui import app as app_mod
+class _StopLaunch(Exception):
+    pass
+captured = []
+def _stop_launch(**kwargs):
+    captured.append(app_mod.QApplication.instance().arguments())
+    raise _StopLaunch
+app_mod.StlipSevenFieldWindow = _stop_launch
+try:
+    app_mod.run_ui_app()
+except _StopLaunch:
+    pass
+assert captured == [sys.argv], (captured, sys.argv)
+"""
+        cocoa_argv = subprocess.run(
+            [sys.executable, "-c", cocoa_argv_script],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "STLIPSEVEN_NO_CONFIG": "1"},
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(cocoa_argv.returncode, 0, cocoa_argv.stderr)
+
         # Persistent UI configuration across window close & re-creation + last_browse_dir fallback
         ui_cfg_path = self.tmp_dir / "ui_persist_config.json"
         browse_sub = self.tmp_dir / "browsed_recordings"
@@ -7920,7 +8060,7 @@ File ID: 105
             w1.toggle_theme()  # white -> black
             w1.output_dir_edit.setText(str(persisted_out))
             w1.library_dir_edit.setText(str(persisted_bkp))
-            w1.toggle_tp7_extended_view()  # False -> True
+            w1.toggle_details_view()  # False -> True
             w1.delete_source_btn.setChecked(True)  # transient — must NOT persist
             w1._align_grid = False
             w1._warp_clips = True
@@ -8014,6 +8154,589 @@ File ID: 105
         self.assertEqual(len(list(stems_dir.glob("*.wav"))), 2)
         self.assertTrue(res_second.ableton_als_path and res_second.ableton_als_path.is_file())
         self.assertTrue(res_second.logic_bundle_path and res_second.logic_bundle_path.is_dir())
+
+    def test_ui_semantic_tokens_contrast_and_preferences(self) -> None:
+        """Semantic Field colors meet WCAG pairs and new preferences validate strictly."""
+        from stlipseven.config import StlipSevenConfig
+        from stlipseven.ui.icons import build_inspect_icon_svg
+        from stlipseven.ui.theme import (
+            FIELD_BLACK,
+            FIELD_WHITE,
+            build_stylesheet,
+            contrast_ratio,
+            readable_text_color,
+        )
+
+        for palette in (FIELD_WHITE, FIELD_BLACK):
+            pairs = (
+                (palette.ink, palette.surface, 4.5),
+                (palette.blue, palette.surface, 3.0),
+                (palette.muted_ink, palette.surface, 3.0),
+                (palette.on_orange, palette.orange, 4.5),
+                (palette.on_orange, palette.orange_button_hover, 4.5),
+                (palette.on_orange, palette.orange_button_pressed, 4.5),
+                (palette.on_green, palette.green, 4.5),
+                (palette.on_blue, palette.blue, 4.5),
+                (palette.on_blue, palette.blue_button_hover, 4.5),
+                (palette.on_blue, palette.blue_button_pressed, 4.5),
+                (palette.info_ink, palette.surface, 4.5),
+                (palette.success_ink, palette.surface, 4.5),
+                (palette.warning_ink, palette.surface, 4.5),
+                (palette.archive_ink, palette.surface, 4.5),
+                (palette.error_ink, palette.surface, 4.5),
+                (palette.success_ink, palette.meter_well, 3.0),
+                (palette.warning_ink, palette.meter_well, 3.0),
+                (palette.archive_ink, palette.meter_well, 3.0),
+                (palette.error_ink, palette.meter_well, 3.0),
+                (palette.oled_info, palette.oled_bg, 4.5),
+                (palette.oled_error, palette.oled_bg, 4.5),
+            )
+            for foreground, background, minimum in pairs:
+                self.assertGreaterEqual(
+                    contrast_ratio(foreground, background),
+                    minimum,
+                    f"{palette.name}: {foreground} on {background}",
+                )
+            self.assertEqual(readable_text_color(palette.orange), palette.on_orange)
+            self.assertEqual(readable_text_color(palette.green), palette.on_green)
+            self.assertEqual(readable_text_color(palette.blue), palette.on_blue)
+            scaled_qss = build_stylesheet(palette, font_scale=2.0)
+            self.assertIn("font-size: 22px", scaled_qss)
+            self.assertIn("font-size: 20px", scaled_qss)
+            self.assertIn("width: 24px", scaled_qss)
+            self.assertIn("QPushButton#FieldInlineInspect", scaled_qss)
+            svg = build_inspect_icon_svg(palette)
+            self.assertEqual(svg.count("<path"), 5)
+            self.assertNotIn("<circle", svg)
+            self.assertIn('stroke-linecap="square"', svg)
+            self.assertIn('d="M12 3 V21"', svg)
+            self.assertEqual(svg.count(f'stroke="{palette.ink}"'), 2)
+            self.assertEqual(svg.count(f'stroke="{palette.blue}"'), 3)
+            self.assertNotIn("<text", svg)
+            disabled_svg = build_inspect_icon_svg(
+                palette, ink=palette.muted_ink, accent=palette.muted_ink
+            )
+            self.assertEqual(disabled_svg.count(f'stroke="{palette.muted_ink}"'), 5)
+
+        cfg = StlipSevenConfig.from_dict(
+            {"text_scale": 1.5, "window_width": 1200, "window_height": 800}
+        )
+        self.assertEqual(cfg.text_scale, 1.5)
+        self.assertEqual((cfg.window_width, cfg.window_height), (1200, 800))
+        self.assertEqual(StlipSevenConfig.from_dict(cfg.to_dict()), cfg)
+        for invalid in (True, 1.3, "2.0", None):
+            self.assertEqual(StlipSevenConfig.from_dict({"text_scale": invalid}).text_scale, 1.0)
+        for invalid in (True, 1200.5, -1, 20000, "1200", None):
+            cfg = StlipSevenConfig.from_dict({"window_width": invalid, "window_height": invalid})
+            self.assertEqual((cfg.window_width, cfg.window_height), (0, 0))
+
+    def test_ui_zz_accessibility_motion_scaling_and_debounce_regressions(self) -> None:
+        """Live Qt regressions for accessible names, motion, scaling, and coalesced updates."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+
+        from stlipseven.ui import app as app_mod, widgets as widgets_mod
+        from stlipseven.ui.widgets import get_field_font_scale, set_field_font_scale
+
+        app = QApplication.instance() or QApplication([])
+        app.setStyle("Fusion")
+        previous_quit_on_last_window = app.quitOnLastWindowClosed()
+        app.setQuitOnLastWindowClosed(False)
+
+        class _LegacyStyleHints:
+            pass
+
+        class _LegacyApplication:
+            def styleHints(self) -> _LegacyStyleHints:
+                return _LegacyStyleHints()
+
+        with mock.patch.object(widgets_mod.QApplication, "instance", return_value=_LegacyApplication()):
+            self.assertIsNone(widgets_mod.get_motion_preference_hints())
+            self.assertFalse(widgets_mod.reduce_motion_enabled())
+
+        cfg_path = self.tmp_dir / "ui-regression-config.json"
+        with (
+            mock.patch.dict(os.environ, {"STLIPSEVEN_CONFIG": str(cfg_path)}, clear=False),
+            mock.patch.object(app_mod.StlipSevenFieldWindow, "_run_startup_tasks", lambda _self: None),
+            mock.patch.object(app_mod.StlipSevenFieldWindow, "_poll_tp7_status_if_idle", lambda _self: None),
+        ):
+            win = app_mod.StlipSevenFieldWindow(theme="white", compact=True)
+            win._usb_poll_timer.stop()
+            try:
+                win.show()
+                app.processEvents()
+                self.assertTrue(win.font_cycle_btn.isVisible())
+                self.assertTrue(win.theme_toggle_btn.isVisible())
+                self.assertTrue(win.text_scale_selector.isVisible())
+                self.assertEqual(len(win._fallback_shortcuts), 3)
+                self.assertTrue(all(shortcut.isEnabled() for shortcut in win._fallback_shortcuts))
+
+                try:
+                    content_minimum = (
+                        win._mixer_deck.layout().minimumSize().height()
+                        + 2 * win._mixer_deck.frameWidth()
+                    )
+                    self.assertGreaterEqual(win._mixer_deck.minimumHeight(), content_minimum)
+                finally:
+                    win.set_compact(False)
+                    app.processEvents()
+
+                self.assertEqual(win.library_filter_edit.accessibleName(), "Filter recordings and archives")
+                self.assertEqual(win.threshold_slider.accessibleName(), "Silence gate threshold in dBFS")
+                self.assertIs(win.threshold_title.buddy(), win.threshold_slider)
+                self.assertEqual(win.browser_table.accessibleName(), "Recordings and archives")
+                tempo = win.meter_strips[0].tempo_button
+                self.assertEqual(tempo.accessibleName(), "Tempo anchor Track 1")
+                self.assertGreaterEqual(tempo.width(), 24)
+                self.assertGreaterEqual(tempo.height(), 24)
+                win.oled.set_stage("ACCESSIBLE TEST STATUS")
+                win.oled.grab()
+                self.assertEqual(win.oled.stage_label.text(), "ACCESSIBLE TEST STATUS")
+                self.assertIn("ACCESSIBLE TEST STATUS", win.oled.accessibleDescription())
+                win.meter_strips[0].meter_canvas.set_levels(-6.0, -9.0, -70.0)
+                self.assertIn("Left -6.0 dBFS", win.meter_strips[0].meter_canvas.accessibleDescription())
+
+                win._source_mode = "library"
+                win.usb_status_label.setText("USB: NO TP-7")
+                win._usb_poll_timer.start()
+                for expected_interval in (6000, 12000, 24000, 30000, 30000):
+                    win._sync_usb_poll_interval(after_poll=True)
+                    self.assertEqual(win._usb_poll_timer.interval(), expected_interval)
+                win.usb_status_label.setText("TP-7 MIDI")
+                win._sync_usb_poll_interval(after_poll=True)
+                self.assertFalse(win._usb_poll_timer.isActive())
+                self.assertEqual(win._usb_absent_poll_count, 0)
+                win._source_mode = "tp7"
+                win._usb_poll_timer.start()
+                win._sync_usb_poll_interval(after_poll=True)
+                self.assertEqual(win._usb_poll_timer.interval(), 3000)
+                self.assertEqual(win._usb_absent_poll_count, 0)
+                win._source_mode = "library"
+                win._usb_poll_timer.stop()
+
+                from PyQt6.QtGui import QResizeEvent
+
+                win._tp7_files = [{"file_id": 1}]
+                with mock.patch.object(win, "_resize_browser_table_columns") as resize_columns:
+                    win.resizeEvent(QResizeEvent(win.size(), win.size()))
+                    resize_columns.assert_not_called()
+                    win._tp7_resize_timer.timeout.emit()
+                    resize_columns.assert_called_once()
+                win._tp7_files = []
+
+                with (
+                    mock.patch("stlipseven.ui.widgets.reduce_motion_enabled", return_value=True),
+                    mock.patch("stlipseven.ui.app.reduce_motion_enabled", return_value=True),
+                ):
+                    win._active_operation = "tp7_backup"
+                    win._set_busy(True)
+                    self.assertFalse(win.tp7_mini_reel._timer.isActive())
+                    self.assertFalse(win.oled._pulse_timer.isActive())
+                    self.assertFalse(win._led_blink_timer.isActive())
+                    win._set_busy(False)
+
+                with (
+                    mock.patch.object(win, "_reapply_in_memory") as reapply,
+                    mock.patch.object(win, "_save_preferences") as save,
+                ):
+                    win._on_threshold_changed(-60)
+                    win._on_threshold_changed(-55)
+                    reapply.assert_not_called()
+                    save.assert_not_called()
+                    win._threshold_apply_timer.stop()
+                    win._threshold_apply_timer.timeout.emit()
+                    reapply.assert_called_once()
+                    save.assert_called_once()
+
+                win._library_items = [
+                    {"path": "/tmp/a.mka", "name": "a.mka", "format": "mka"},
+                    {"path": "/tmp/b.tp7", "name": "b.tp7", "format": "flac"},
+                ]
+                win._set_source_mode("library", trigger_scan=False)
+                win.library_filter_edit.setText("b.tp7")
+                self.assertEqual(win.browser_table.rowCount(), 2)  # debounce pending
+                win._library_filter_timer.timeout.emit()
+                self.assertEqual(win.browser_table.rowCount(), 1)
+                win.browser_table.setFocus()
+                win.browser_table.selectRow(0)
+                win._edit_command("copy")
+                self.assertIn("b.tp7", QApplication.clipboard().text())
+
+                with mock.patch.object(win.oled, "set_progress", wraps=win.oled.set_progress) as progress:
+                    win._on_worker_event({"event": "progress", "operation": "tp7_pull", "overall_fraction": 0.1})
+                    win._on_worker_event({"event": "progress", "operation": "tp7_pull", "overall_fraction": 0.2})
+                    progress.assert_not_called()
+                    win._progress_update_timer.timeout.emit()
+                    progress.assert_called_once_with(0.2)
+                    win._on_worker_event({"event": "progress", "operation": "tp7_pull", "overall_fraction": 1.0})
+                    self.assertEqual(progress.call_count, 2)
+                    progress.assert_called_with(1.0)
+
+                with mock.patch.object(win, "_progress_update_timer") as timer:
+                    timer.isActive.side_effect = [False, True]
+                    win._on_worker_event({"event": "progress", "operation": "tp7_pull", "overall_fraction": 0.1})
+                    win._on_worker_event({"event": "progress", "operation": "tp7_pull", "overall_fraction": 0.2})
+                    timer.start.assert_called_once()
+                win._progress_update_timer.stop()
+                win._pending_progress_payload = None
+
+                win.batch_repack_format_selector.activated.emit(win.batch_repack_format_selector.findData("wv"))
+                win.text_scale_selector.activated.emit(win.text_scale_selector.findData(2.0))
+                self.assertEqual(get_field_font_scale(), 2.0)
+                self.assertEqual(win.text_scale_selector.currentData(), 2.0)
+                self.assertEqual(win.batch_repack_format_selector.width(), win._scale_metric(72))
+                self.assertEqual(win.oled.minimumHeight(), 124)
+                self.assertGreaterEqual(win.meter_strips[0].tempo_button.height(), 48)
+                self.assertIn("font-size: 22px", win.styleSheet())
+                self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["text_scale"], 2.0)
+                win.set_text_scale(1.0)
+                self.assertEqual(win.text_scale_selector.currentData(), 1.0)
+
+                win._setup_macos_menubar(force=True)
+                self.assertTrue(win.text_scale_selector.isHidden())
+                self.assertTrue(all(not shortcut.isEnabled() for shortcut in win._fallback_shortcuts))
+                menu_titles = [action.text() for action in win.menuBar().actions()]
+                self.assertIn("Edit", menu_titles)
+                self.assertIn("Actions", menu_titles)
+                self.assertIn("Help", menu_titles)
+                view_action = next(action for action in win.menuBar().actions() if action.text() == "View")
+                self.assertIn("Appearance", [action.text() for action in view_action.menu().actions()])
+                win.apply_theme("system")
+                self.assertEqual(win._theme_preference, "system")
+                self.assertTrue(win._theme_actions["system"].isChecked())
+                family, badge = win._font_choices[0]
+                win.apply_font_family(family, label=badge)
+                saved_appearance = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_appearance["theme"], "system")
+                self.assertEqual(saved_appearance["font_family"], family)
+                win.apply_theme("white")
+                win.activateWindow()
+                win.library_filter_edit.setFocus()
+                app.processEvents()
+                win.library_filter_edit.setText("abc")
+                win._edit_command("selectAll")
+                self.assertEqual(win.library_filter_edit.selectedText(), "abc")
+                win._edit_command("cut")
+                self.assertEqual(win.library_filter_edit.text(), "")
+                win.library_filter_edit.setText("abc")
+                win.library_filter_edit.selectAll()
+                win._sync_edit_actions()
+                self.assertTrue(win._edit_actions["copy"].isEnabled())
+
+                path_a = str(self.tmp_dir / "critique_a.wav")
+                path_b = str(self.tmp_dir / "critique_b.wav")
+                win._library_items = [
+                    {"path": path_a, "name": "critique_a.wav", "format": "wav"},
+                    {"path": path_b, "name": "critique_b.wav", "format": "wav"},
+                ]
+                win._set_source_mode("library", trigger_scan=False)
+                win.library_filter_edit.clear()
+                win._populate_library_table()
+                from PyQt6.QtCore import Qt
+
+                with mock.patch.object(win, "load_wav") as load:
+                    win.browser_table.selectRow(0)
+                    app.processEvents()
+                    load.assert_not_called()
+                    inline_inspect = win.browser_inline_inspect_btn
+                    self.assertFalse(inline_inspect.isHidden())
+                    self.assertTrue(inline_inspect.isEnabled())
+                    self.assertEqual(inline_inspect.focusPolicy(), Qt.FocusPolicy.NoFocus)
+                    self.assertEqual(inline_inspect.text(), "")
+                    self.assertFalse(inline_inspect.icon().isNull())
+                    self.assertEqual(inline_inspect.accessibleName(), "Inspect selected recording")
+                    self.assertIn("Library", inline_inspect.accessibleDescription())
+                    self.assertEqual(inline_inspect.width(), win._scale_metric(18))
+                    self.assertEqual(inline_inspect.height(), win._scale_metric(18))
+                    self.assertEqual(inline_inspect.iconSize().width(), win._scale_metric(14))
+                    self.assertEqual(inline_inspect.iconSize().height(), win._scale_metric(14))
+                    row_rect = win.browser_table.visualRect(win.browser_table.model().index(0, 0))
+                    self.assertLessEqual(abs(inline_inspect.geometry().center().y() - row_rect.center().y()), 1)
+                    self.assertTrue(win.browser_table.viewport().rect().contains(inline_inspect.geometry()))
+                    recording_left = win.browser_table.columnViewportPosition(1)
+                    recording_right = recording_left + win.browser_table.columnWidth(1)
+                    self.assertGreaterEqual(inline_inspect.x(), recording_left)
+                    self.assertLessEqual(inline_inspect.x() + inline_inspect.width(), recording_right)
+                    win._set_busy(True)
+                    self.assertFalse(inline_inspect.isEnabled())
+                    inline_inspect.click()
+                    win._on_browser_inline_inspect_clicked()
+                    win._on_browser_double_clicked(win.browser_table.model().index(0, 0))
+                    load.assert_not_called()
+                    win._quiet_status_poll = True
+                    win._set_busy(True)
+                    self.assertTrue(inline_inspect.isEnabled())
+                    win._on_browser_inline_inspect_clicked()
+                    load.assert_called_once_with(path_a)
+                    load.reset_mock()
+                    win._quiet_status_poll = False
+                    win._set_busy(False)
+                    self.assertTrue(inline_inspect.isEnabled())
+                    inline_inspect.click()
+                    load.assert_called_once_with(path_a)
+                    load.reset_mock()
+                    win._on_browser_double_clicked(win.browser_table.model().index(0, 0))
+                    load.assert_called_once_with(path_a)
+                win._set_busy(True)
+                with (
+                    mock.patch.object(app_mod, "resolve_backup_path") as resolve,
+                    mock.patch.object(win, "_dispatch_async") as dispatch,
+                    mock.patch.object(win.oled, "set_stage") as set_stage,
+                ):
+                    win.load_wav(path_a)
+                    resolve.assert_not_called()
+                    dispatch.assert_not_called()
+                    set_stage.assert_not_called()
+                win._set_busy(False)
+                win.browser_table.clearSelection()
+                app.processEvents()
+                self.assertTrue(inline_inspect.isHidden())
+                win.browser_table.selectRow(0)
+                from PyQt6.QtCore import QItemSelectionModel
+
+                selection_model = win.browser_table.selectionModel()
+                selection_model.select(
+                    win.browser_table.model().index(1, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+                )
+                app.processEvents()
+                self.assertTrue(inline_inspect.isHidden())
+                win.browser_table.setFocus()
+                app.processEvents()
+                self.assertTrue(win._edit_actions["copy"].isEnabled())
+                win._edit_actions["copy"].trigger()
+                self.assertIn("critique_a.wav", QApplication.clipboard().text())
+                self.assertIn("critique_b.wav", QApplication.clipboard().text())
+                win.browser_table.clearSelection()
+                app.processEvents()
+                self.assertFalse(win._edit_actions["copy"].isEnabled())
+                win.browser_table.selectRow(0)
+
+                previous_mode = win._source_mode
+                previous_tp7_files = list(win._tp7_files)
+                previous_extended = win._tp7_extended_view
+                try:
+                    win._tp7_files = [
+                        {
+                            "file_id": 42,
+                            "display_path": "remote_take.wav",
+                            "filename": "remote_take.wav",
+                            "size_bytes": 128,
+                        }
+                    ]
+                    win._tp7_extended_view = True
+                    win._set_source_mode("tp7", trigger_scan=False)
+                    win.browser_table.selectRow(0)
+                    app.processEvents()
+                    self.assertFalse(inline_inspect.isHidden())
+                    recording_col = 2 if win._tp7_extended_view else 1
+                    recording_left = win.browser_table.columnViewportPosition(recording_col)
+                    recording_right = recording_left + win.browser_table.columnWidth(recording_col)
+                    self.assertGreaterEqual(inline_inspect.x(), recording_left)
+                    self.assertLessEqual(inline_inspect.x() + inline_inspect.width(), recording_right)
+                    with mock.patch.object(win, "_dispatch_async") as dispatch:
+                        inline_inspect.click()
+                        self.assertEqual(dispatch.call_args[0][0], "tp7_inspect")
+                        self.assertEqual(dispatch.call_args[0][1]["selector"], "42")
+                        dispatch.reset_mock()
+                        preview_action = win._primary_actions["preview"]
+                        self.assertTrue(preview_action.isEnabled())
+                        preview_action.trigger()
+                        self.assertEqual(dispatch.call_args[0][0], "tp7_inspect")
+                        self.assertEqual(dispatch.call_args[0][1]["selector"], "42")
+                finally:
+                    win._tp7_files = previous_tp7_files
+                    win._tp7_extended_view = previous_extended
+                    win._set_source_mode(previous_mode, trigger_scan=False)
+                    win.browser_table.selectRow(0)
+                    app.processEvents()
+
+                win._analysis_data = {"source_path": path_a}
+                with (
+                    mock.patch.object(win, "_dispatch_async") as dispatch,
+                    mock.patch.object(win._controller, "dispatch") as sync_dispatch,
+                ):
+                    win._reapply_in_memory()
+                    self.assertEqual(dispatch.call_args[0][0], "reapply_analysis")
+                    sync_dispatch.assert_not_called()
+                win._busy = True
+                win._active_operation = "extract_stems"
+                win._queued_reapply = None
+                win._dispatch_async("reapply_analysis", {"threshold_db": -60.0})
+                self.assertIsNotNone(win._queued_reapply)
+                win._queued_reapply = None
+                win._active_operation = None
+                win._busy = False
+                win._set_busy(False)
+
+                win._busy = True
+                win._active_operation = "tp7_backup"
+                win._cancel_requested = False
+                with mock.patch.object(win._controller, "cancel_current") as cancel:
+                    win.stop_current_operation()
+                    cancel.assert_called_once()
+                self.assertTrue(win._cancel_requested)
+                self.assertEqual(win.library_scan_btn.text(), "STOPPING…")
+                self.assertEqual(win.scan_tp7_btn.text(), "STOPPING…")
+                win._active_operation = None
+                win._set_busy(False)
+                self.assertFalse(win._cancel_requested)
+
+                class _FinishedWorker:
+                    def isRunning(self) -> bool:
+                        return False
+
+                win._busy = True
+                win._worker = _FinishedWorker()  # type: ignore[assignment]
+                with mock.patch.object(win._controller, "cancel_current") as cancel:
+                    win.stop_current_operation()
+                    cancel.assert_not_called()
+                self.assertFalse(win._cancel_requested)
+                win._worker = None
+                win._controller._cancel_event.set()
+                win._queued_command = None
+                win._queued_reapply = None
+                win._quit_after_worker = False
+                win._on_worker_finished()
+                self.assertFalse(win._controller._cancel_event.is_set())
+
+                win.delete_source_btn.setChecked(True)
+                with (
+                    mock.patch.object(win, "_confirm_delete_originals", return_value=False),
+                    mock.patch.object(win, "_dispatch_async") as dispatch,
+                ):
+                    win.repack_selected_library_items()
+                    dispatch.assert_not_called()
+                with (
+                    mock.patch.object(win, "_confirm_delete_originals", return_value=True),
+                    mock.patch.object(win, "_dispatch_async") as dispatch,
+                ):
+                    win.repack_selected_library_items()
+                    self.assertTrue(dispatch.call_args[0][1]["delete_source"])
+                win.delete_source_btn.setChecked(False)
+                win._on_delete_source_toggled()
+
+                self.assertIsInstance(win._batch_retry, app_mod.BatchRetryState)
+                errors = [
+                    {"path": path_a, "error": "bad source"},
+                    {"path": path_b, "error": "tool missing"},
+                ]
+                win._remember_batch_errors("batch_repack", {"errors": errors, "error_count": 2})
+                self.assertTrue(win.review_failures_btn.isVisible())
+                self.assertIn("REVIEW FAILURES (2)", win.review_failures_btn.text())
+                win._batch_retry.params["batch_repack"] = {
+                    "paths": [path_a, path_b, str(self.tmp_dir / "success.wav")],
+                    "to_format": "wv",
+                    "delete_source": False,
+                }
+                with mock.patch.object(win, "_dispatch_async") as dispatch:
+                    win._retry_failed_batch()
+                    self.assertEqual(dispatch.call_args[0][1]["paths"], [path_a, path_b])
+                    self.assertEqual(dispatch.call_args[0][1]["to_format"], "wv")
+                win._batch_retry.operation = None
+                win._batch_retry.errors.clear()
+                win.review_failures_btn.setVisible(False)
+
+                with mock.patch.object(win, "load_wav") as load:
+                    win._busy = True
+                    win._quiet_status_poll = False
+                    win._worker = None
+                    win._quit_after_worker = False
+                    win._queued_command = None
+                    win._queued_reapply = None
+                    win._pending_load_wav = None
+                    win._handle_operation_result("tp7_pull", {"local_path": path_a})
+                    load.assert_not_called()
+                    self.assertEqual(win._pending_load_wav, Path(path_a))
+                    win._on_worker_finished()
+                    load.assert_called_once_with(path_a)
+                    self.assertFalse(win._busy)
+                    self.assertIsNone(win._pending_load_wav)
+
+                win._busy = True
+                win._active_operation = "tp7_backup"
+                win._worker = object()  # type: ignore[assignment]
+                win._quitting = False
+                win._quit_after_worker = False
+                with (
+                    mock.patch.object(win, "_confirm_write_quit", return_value=True),
+                    mock.patch.object(win, "stop_current_operation") as stop,
+                    mock.patch.object(app, "quit") as quit_app,
+                ):
+                    win._request_quit()
+                    stop.assert_called_once()
+                    quit_app.assert_not_called()
+                self.assertTrue(win._quitting)
+                self.assertTrue(win._quit_after_worker)
+                win._worker = None
+                win._active_operation = None
+                win._busy = False
+                win._quitting = False
+                win._quit_after_worker = False
+                win._set_busy(False)
+
+                from PyQt6.QtCore import Qt
+
+                win.set_compact(True)
+                app.processEvents()
+                self.assertEqual(win._body_splitter.orientation(), Qt.Orientation.Vertical)
+                self.assertIs(win._body_splitter.widget(0), win._source_deck)
+                self.assertIs(win._body_splitter.widget(1), win._mixer_scroll)
+                self.assertGreater(win._body_splitter.handleWidth(), 0)
+                self.assertIn("Drag", win._body_splitter.accessibleDescription())
+                split_sizes = win._body_splitter.sizes()
+                self.assertGreaterEqual(split_sizes[0], split_sizes[1])
+                self.assertGreaterEqual(win._mixer_deck.height(), win._mixer_deck.minimumSizeHint().height())
+                self.assertGreater(win._mixer_scroll.verticalScrollBar().maximum(), 0)
+                win.set_compact(False)
+                app.processEvents()
+                self.assertEqual(win._body_splitter.orientation(), Qt.Orientation.Horizontal)
+                self.assertEqual(win._body_splitter.handleWidth(), 0)
+                self.assertIn("fixed-width", win._body_splitter.accessibleDescription())
+                self.assertEqual(win._mixer_deck.minimumWidth(), win._mixer_deck.maximumWidth())
+
+                win._set_reveal_target(self.tmp_dir, False)
+                self.assertTrue(win.destination_label.isVisible())
+                self.assertIn("OUT:", win.destination_label.text())
+                win._library_items = []
+                win.library_filter_edit.clear()
+                win._populate_library_table()
+                self.assertIn("No recordings yet", win.library_status_label.text())
+                win._library_items = [{"path": path_a, "name": "critique_a.wav", "format": "wav"}]
+                win.library_filter_edit.setText("no-match")
+                win._populate_library_table()
+                self.assertIn("No recordings match", win.library_status_label.text())
+                self.assertTrue(win.library_filter_clear_btn.isEnabled())
+                win._source_deck._set_drag_active(True)
+                self.assertTrue(win._source_deck.property("dragActive"))
+                win._source_deck._set_drag_active(False)
+                self.assertEqual(app_mod._format_size_compact(512), "512 B")
+                self.assertEqual(app_mod._format_size_compact(2048), "2.0 KB")
+                self.assertEqual(app_mod._format_size_compact(3 * 1024**3), "3.0 GB")
+                self.assertEqual(app_mod._format_size_compact(5 * 1024**4), "5.0 TB")
+                self.assertEqual(app_mod._format_size_compact(int(3468.5 * 1024**2)), "3.4 GB")
+                win._apply_tp7_list({
+                    "files": [],
+                    "storage": {"total_bytes": 1024**3, "free_bytes": 512 * 1024**2},
+                })
+                self.assertIn("(512.0 MB FREE)", win.tp7_device_label.text())
+
+                win._user_resized = True
+                win.resize(1234, 700)
+                app.processEvents()
+                expected_size = win.size()
+                win._set_source_mode("tp7", trigger_scan=False)
+                app.processEvents()
+                self.assertEqual(win.size(), expected_size)
+                win._save_preferences()
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual((saved["window_width"], saved["window_height"]), (expected_size.width(), expected_size.height()))
+            finally:
+                win._shutdown_worker()
+                win.close()
+                app.processEvents()
+                app.setQuitOnLastWindowClosed(previous_quit_on_last_window)
+                set_field_font_scale(1.0)
 
     def test_publish_no_clobber_link_fallback_and_rename_failure(self) -> None:
         """Existing target fires the caller's factory; hard-link fallback publishes;
@@ -8311,11 +9034,11 @@ File ID: 105
             state["opens"] += 1
             return object()
 
-        def _fake_dl(_lib: object, _dev: object, tp7_file: TP7DeviceFile, dl_dir: Path, **_kw: object) -> tuple[Path, bool]:
+        def _fake_dl(_lib: object, _dev: object, tp7_file: TP7DeviceFile, dl_dir: Path, **_kw: object) -> Path:
             state["downloads"] += 1
             dst = dl_dir / tp7_file.filename
             dst.write_bytes(payloads[tp7_file.file_id])
-            return dst, False
+            return dst
 
         dest = self.tmp_dir / "tp7_archives"
         with (
@@ -8909,6 +9632,7 @@ File ID: 105
         """Primary imports exclude legacy DAW modules; scan_library, extract_stems, and batch ops work."""
         import subprocess
         import sys
+        import time
 
         from stlipseven.core import scan_library_folder
         from stlipseven.ui.controller import UIController
@@ -9083,6 +9807,194 @@ File ID: 105
         self.assertEqual(c_ext["event"], "result", c_ext)
         self.assertTrue(c_ext["data"]["cancelled"])
         self.assertEqual(len(extract_calls), 1)
+
+        # Pre-cancelled work fails closed and cannot leak into the next dispatch.
+        ctrl._cancel_event.set()
+        pre_cancel = ctrl.dispatch({"operation": "inspect_wav", "params": {}})
+        self.assertEqual(pre_cancel["event"], "error")
+        self.assertEqual(pre_cancel["code"], "OPERATION_CANCELLED")
+        self.assertFalse(ctrl._cancel_event.is_set())
+
+        # Read-only analysis honors cancellation from its progress callback.
+        def _cancel_during_analysis(**kwargs: object) -> object:
+            ctrl._cancel_event.set()
+            progress = kwargs["on_progress"]
+            assert callable(progress)
+            progress(0.5)  # type: ignore[operator]
+            raise AssertionError("cancelled analysis should not return")
+
+        with mock.patch("stlipseven.ui.controller.analyze_tp7_wav", side_effect=_cancel_during_analysis):
+            cancelled_inspect = ctrl.dispatch(
+                {"operation": "inspect_wav", "params": {"wav_path": str(wav)}}
+            )
+        self.assertEqual(cancelled_inspect["event"], "error")
+        self.assertEqual(cancelled_inspect["code"], "OPERATION_CANCELLED")
+
+        # Cancellation during target verification preserves the original WAV.
+        from stlipseven.backup import repack_backup
+
+        delete_cancel = threading.Event()
+
+        def _verify_then_cancel(_target: Path, _fmt: str) -> bool:
+            delete_cancel.set()
+            return True
+
+        with mock.patch("stlipseven.backup._verify_repack_target", side_effect=_verify_then_cancel):
+            guarded = repack_backup(
+                wav,
+                "flac",
+                output_dir=self.tmp_dir / "cancel_verified_repack",
+                delete_source=True,
+                cancel_event=delete_cancel,
+            )
+        self.assertTrue(wav.exists())
+        self.assertFalse(guarded.deleted_source)
+        self.assertTrue(Path(guarded.target_path).exists())
+
+        # Staged TP-7 downloads preserve a completed destination on cancel/read failure.
+        from stlipseven.mtp import _download_tp7_file_in_session, download_tp7_wav
+
+        class _ChunkLib:
+            LIBMTP_GetPartialObject = object()
+
+        staged_dir = self.tmp_dir / "staged_download"
+        staged_file = staged_dir / "take.wav"
+        staged_dir.mkdir()
+        staged_file.write_bytes(b"COMPLETE")
+        staged_file.chmod(0o640)
+        staged_target = TP7DeviceFile(file_id=99, filename="take.wav", size_bytes=8)
+
+        def _read_chunks(_lib: object, _dev: object, _file_id: int, offset: int, _req_len: int) -> bytes:
+            return b"RIFF" if offset == 0 else b"DATA"
+
+        with mock.patch("stlipseven.mtp._read_mtp_partial_bytes", side_effect=_read_chunks):
+            downloaded = _download_tp7_file_in_session(_ChunkLib(), object(), staged_target, staged_dir)
+        self.assertEqual(downloaded, staged_file.resolve())
+        self.assertEqual(staged_file.read_bytes(), b"RIFFDATA")
+        self.assertEqual(staged_file.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(list(staged_dir.glob(".*.partial")), [])
+
+        staged_file.write_bytes(b"COMPLETE")
+        cancel_download = threading.Event()
+
+        def _cancel_after_first(_sent: int, _total: int) -> None:
+            cancel_download.set()
+
+        with mock.patch("stlipseven.mtp._read_mtp_partial_bytes", side_effect=_read_chunks):
+            with self.assertRaises(TP7MtpError):
+                _download_tp7_file_in_session(
+                    _ChunkLib(), object(), staged_target, staged_dir,
+                    on_progress=_cancel_after_first, cancel_event=cancel_download,
+                )
+        self.assertEqual(staged_file.read_bytes(), b"COMPLETE")
+        self.assertEqual(list(staged_dir.glob(".*.partial")), [])
+        with self.assertRaises(TP7MtpError):
+            _download_tp7_file_in_session(
+                _ChunkLib(), object(), staged_target, staged_dir, cancel_event=cancel_download,
+            )
+        self.assertEqual(staged_file.read_bytes(), b"COMPLETE")
+
+        # Cooperative fallback cancellation finishes the driver transaction before one release.
+        fallback_cancel = threading.Event()
+        allow_finish = threading.Event()
+
+        class _FallbackLib:
+            def __init__(self) -> None:
+                self.active = False
+                self.finished = threading.Event()
+                self.releases = 0
+                self.resets = 0
+                self.release_while_active = False
+
+            def LIBMTP_Get_File_To_File(self, _dev: object, _file_id: object, raw_path: bytes, _cb: object, _data: object) -> int:
+                self.active = True
+                fallback_cancel.set()
+                try:
+                    allow_finish.wait(2.0)
+                    Path(os.fsdecode(raw_path)).write_bytes(b"RIFFDATA")
+                    return 0
+                finally:
+                    self.active = False
+                    self.finished.set()
+
+            def LIBMTP_Release_Device(self, _dev: object) -> None:
+                self.releases += 1
+                self.release_while_active = self.active
+
+            def LIBMTP_Reset_Device(self, _dev: object) -> None:
+                self.resets += 1
+
+        fallback_lib = _FallbackLib()
+        finisher = threading.Timer(0.2, allow_finish.set)
+        finisher.start()
+        with (
+            mock.patch("stlipseven.mtp._load_libmtp", return_value=fallback_lib),
+            mock.patch("stlipseven.mtp._open_libmtp_device", return_value=object()),
+            self.assertRaises(TP7MtpError),
+        ):
+            download_tp7_wav(staged_dir, device_file=staged_target, cancel_event=fallback_cancel)
+        finisher.join(1.0)
+        self.assertEqual(fallback_lib.releases, 1)
+        self.assertEqual(fallback_lib.resets, 0)
+        self.assertFalse(fallback_lib.release_while_active)
+        self.assertEqual(staged_file.read_bytes(), b"COMPLETE")
+        self.assertEqual(list(staged_dir.glob(".*.partial")), [])
+
+        # Ctrl-C never releases dev from the main thread while the fallback worker owns it.
+        allow_interrupt_finish = threading.Event()
+
+        class _InterruptLib(_FallbackLib):
+            def LIBMTP_Get_File_To_File(self, _dev: object, _file_id: object, raw_path: bytes, _cb: object, _data: object) -> int:
+                self.active = True
+                try:
+                    allow_interrupt_finish.wait(2.0)
+                    Path(os.fsdecode(raw_path)).write_bytes(b"RIFFDATA")
+                    return 0
+                finally:
+                    self.active = False
+                    self.finished.set()
+
+        interrupt_lib = _InterruptLib()
+
+        class _InterruptToken:
+            def is_set(self) -> bool:
+                if interrupt_lib.active:
+                    raise KeyboardInterrupt
+                return False
+
+        from stlipseven.mtp import _ACTIVE_CANCELLED_WORKER
+
+        _ACTIVE_CANCELLED_WORKER.clear()
+        try:
+            with (
+                mock.patch("stlipseven.mtp._load_libmtp", return_value=interrupt_lib),
+                mock.patch("stlipseven.mtp._open_libmtp_device", return_value=object()),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                download_tp7_wav(staged_dir, device_file=staged_target, cancel_event=_InterruptToken())
+            self.assertTrue(_ACTIVE_CANCELLED_WORKER.is_set())
+            self.assertEqual(interrupt_lib.releases, 0)
+            allow_interrupt_finish.set()
+            self.assertTrue(interrupt_lib.finished.wait(1.0))
+            for _ in range(100):
+                if not list(staged_dir.glob(".*.partial")):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(interrupt_lib.releases, 0)
+            self.assertEqual(staged_file.read_bytes(), b"COMPLETE")
+            self.assertEqual(list(staged_dir.glob(".*.partial")), [])
+        finally:
+            allow_interrupt_finish.set()
+            _ACTIVE_CANCELLED_WORKER.clear()
+
+        def _fail_second_chunk(_lib: object, _dev: object, _file_id: int, offset: int, _req_len: int) -> bytes | None:
+            return b"RIFF" if offset == 0 else None
+
+        with mock.patch("stlipseven.mtp._read_mtp_partial_bytes", side_effect=_fail_second_chunk):
+            with self.assertRaises(TP7MtpError):
+                _download_tp7_file_in_session(_ChunkLib(), object(), staged_target, staged_dir)
+        self.assertEqual(staged_file.read_bytes(), b"COMPLETE")
+        self.assertEqual(list(staged_dir.glob(".*.partial")), [])
 
     def test_native_packaging_runtime_launcher_updates_and_uti(self) -> None:
         import stat

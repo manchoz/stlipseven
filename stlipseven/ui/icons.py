@@ -3,8 +3,9 @@
 """Pure-Python SVG and lazy PyQt6 QPainter icons and logos for StlipSeven Field.
 
 Provides the geometric **split-T** emblem (solid top-left bar, diagonal cut,
-outlined stem) across both Field White and Field Black palettes, plus the
-``STLIPSEVEN // FIELD — ARCHIVE MANAGER`` banner lockup.
+outlined stem) across both Field White and Field Black palettes, the
+``STLIPSEVEN // FIELD — ARCHIVE MANAGER`` banner lockup, and the semantic
+five-bar spectrum inspect icon used by browser rows.
 
 PyQt6 is imported lazily inside the Qt rendering helpers so pure-Python callers and
 SVG asset generators work with zero optional UI dependencies installed.
@@ -24,6 +25,7 @@ DEFAULT_ICON_CONCEPT: str = "split_t"
 # Scale the 484x484 stroked outer plate (968px @ 1024) down to the macOS 824x824 Dock grid.
 _MACOS_DOCK_ICON_SCALE: float = 824.0 / 968.0
 
+# Brand-asset tokens are intentionally independent of FieldPalette; see DESIGN.md, "The Two Palette Rule".
 _WHITE_TOKENS: dict[str, str] = {
     "bg_plate": "#ECECE8",
     "plate_hi": "#F6F6F2",
@@ -355,3 +357,85 @@ def build_header_badge_pixmap(
     pix = QtGui.QPixmap.fromImage(qimg)
     pix.setDevicePixelRatio(dpr)
     return pix
+
+
+_INSPECT_SPECTRUM = (
+    (4.0, 9.0, 15.0),
+    (8.0, 6.0, 18.0),
+    (12.0, 3.0, 21.0),
+    (16.0, 6.0, 18.0),
+    (20.0, 9.0, 15.0),
+)
+_INSPECT_BAR_WIDTH = 2.2
+_INSPECT_ACCENT_BAR_INDICES = (1, 2, 3)
+
+
+def build_inspect_icon_svg(
+    palette: FieldPalette,
+    *,
+    ink: str | None = None,
+    accent: str | None = None,
+) -> str:
+    """Return the five-bar spectrum UI icon as an authored SVG."""
+    ink_color = xml_escape(str(ink or palette.ink))
+    accent_color = xml_escape(str(accent or palette.blue))
+    bars = "".join(
+        f'    <path d="M{x:g} {y1:g} V{y2:g}" stroke="'
+        f'{accent_color if index in _INSPECT_ACCENT_BAR_INDICES else ink_color}" '
+        f'stroke-width="{_INSPECT_BAR_WIDTH:g}" />\n'
+        for index, (x, y1, y2) in enumerate(_INSPECT_SPECTRUM)
+    )
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">\n'
+        '  <g fill="none" stroke-linecap="square">\n'
+        f"{bars}"
+        "  </g>\n"
+        "</svg>\n"
+    )
+
+
+def _render_inspect_qimage(
+    palette: FieldPalette,
+    size: int,
+    *,
+    ink: str | None = None,
+    accent: str | None = None,
+) -> Any:
+    from PyQt6 import QtCore, QtGui
+
+    ink_color = str(ink or palette.ink)
+    accent_color = str(accent or palette.blue)
+    image = QtGui.QImage(size, size, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(image)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    painter.scale(float(size) / 24.0, float(size) / 24.0)
+    painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+
+    ink_pen = QtGui.QPen(QtGui.QColor(ink_color), _INSPECT_BAR_WIDTH)
+    ink_pen.setCapStyle(QtCore.Qt.PenCapStyle.SquareCap)
+    accent_pen = QtGui.QPen(QtGui.QColor(accent_color), _INSPECT_BAR_WIDTH)
+    accent_pen.setCapStyle(QtCore.Qt.PenCapStyle.SquareCap)
+    for index, (x, y1, y2) in enumerate(_INSPECT_SPECTRUM):
+        painter.setPen(accent_pen if index in _INSPECT_ACCENT_BAR_INDICES else ink_pen)
+        painter.drawLine(QtCore.QPointF(x, y1), QtCore.QPointF(x, y2))
+    painter.end()
+    return image
+
+
+def build_inspect_qicon(palette: FieldPalette) -> Any:
+    """Build normal, active, selected, and disabled five-bar spectrum icons."""
+    from PyQt6 import QtGui
+
+    icon = QtGui.QIcon()
+    modes = (
+        (QtGui.QIcon.Mode.Normal, palette.ink, palette.blue),
+        (QtGui.QIcon.Mode.Active, palette.ink, palette.blue),
+        (QtGui.QIcon.Mode.Selected, palette.on_blue, palette.on_blue),
+        (QtGui.QIcon.Mode.Disabled, palette.muted_ink, palette.muted_ink),
+    )
+    for mode, ink, accent in modes:
+        for size in (18, 36, 72):
+            image = _render_inspect_qimage(palette, size, ink=ink, accent=accent)
+            icon.addPixmap(QtGui.QPixmap.fromImage(image), mode)
+    return icon

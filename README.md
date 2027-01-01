@@ -22,7 +22,7 @@ Ableton Live (`.als`) and Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`) projec
 - **Stem Extraction for `roughcut` (`stlipseven extract`)**: Extracts active 2-channel `.wav` stems plus a `stems.json` sidecar (BPM, key/confidence, cue markers, track names, and source archive metadata) directly from `.wav`, `.mka`, `.tp7/`, or `.wv` sources. Session archives (`.mka` carrying a `session.json` manifest) instead extract every logical track as a sample-exact stem with its real mono/stereo layout plus an explicitly versioned, session-aware `stems.json` — all tracks by default (silent tracks and an archived MIX included), `--active-only` to filter; that sidecar is not labeled as legacy-`roughcut` compatible.
 - **Lossless Archiving, Repacking & Bit-Exact Restoration**: Archives local WAVs or TP-7 USB recordings (`stlipseven backup`, `stlipseven tp7 backup`), restores bit-identical interleaved multitrack `.wav` files (`stlipseven restore`; session archives restore as separate per-track WAVs), and translates losslessly between `.mka`, `.tp7/`, `.wv`, and `.wav` (`stlipseven repack`, with a zero-reencode fast path for `.tp7/` ↔ `.mka`). **Support boundary:** session archives (`.mka` carrying a `session.json` manifest) are not repackable in v1 — a session archive is already a single-file lossless `.mka`; use `stlipseven inspect`, `stlipseven restore`, or `stlipseven extract` on them instead.
 - **Direct TP-7 USB / MTP Access**: Lists recordings, inspects remote WAV headers and peak levels without downloading (`tp7 inspect --peak`), pulls files, or backs up incrementally in a single MTP session—automatically switching a TP-7 from USB Audio/MIDI mode to MTP on macOS.
-- **Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` archive manager in **Field White** and **Field Black** themes with Console and Compact Strip layouts, a unified **2-mode workspace (`LIBRARY` | `TP-7 USB`)**, explicit `SCAN` / `STOP` / `RESCAN` folder browsing, color-coded format pills (`MKA`, `TP7`, `WV`, `WAV`), `FMT | RECORDING | DATE | SIZE` default + `EXT` columns, multi-select batch `REPACK` / `EXTRACT STEMS`, persistent `PACK: MKA/TP7/WV` TP-7 backup format selector, 6-channel stereo LED meters with `CH L-R` headers and metronome BPM-anchor toggles, `SILENCE GATE` slider, and a **`DAW Exporter`** modal.
+- **Field Desktop UI (`stlipseven-ui` / `stlipseven ui`)**: Optional `PyQt6` archive manager with System, **Field White**, and **Field Black** appearance, selectable fonts, **View → Appearance → Text Size** scaling (100/125/150/200%), and preserved window geometry. Its unified **2-mode workspace (`LIBRARY` | `TP-7 USB`)** supports a selected-row inspect icon and double-click preview, `DETAILS` columns, a repack-format dropdown immediately beside `REPACK`, a backup-format dropdown in Output settings, single-row Console actions, multi-select batch actions, dedicated confirmed `DELETE ORIGINALS`, per-file `REVIEW FAILURES` retry, and cooperative `STOP` for foreground work. Compact provides a resizable library-first split; Console keeps the analyzer beside the library.
 - **Persistent Preferences & Home Defaults**: Library, stems, backup, and DAW output folders default to your home directory (`~`) and persist across CLI and UI sessions (`stlipseven config show | path | reset`, `--no-config` to bypass).
 - **Zero Core Python Dependencies**: Core CLI and library run on the Python 3.10+ standard library (`GPL-3.0-or-later`); the desktop UI is an optional extra (`stlipseven[ui]`), and legacy DAW exporters are lazily imported only when invoked.
 
@@ -33,7 +33,9 @@ Ableton Live (`.als`) and Apple Logic Pro (`.logicx` / `.fcpxml` / `.tl`) projec
 | TP-7 USB Console Mode (Field White) | Library Compact Mode (Field Black) |
 | :---: | :---: |
 | ![StlipSeven Field Desktop UI — TP-7 USB Console mode in Field White](docs/screenshots/v2-tp7-white.png) | ![StlipSeven Field Desktop UI — Library Compact mode in Field Black](docs/screenshots/v2-archive-compact.png) |
-| Remote USB/MTP recording list, `PACK: MKA/TP7/WV` backup format selector, `REMOTE INSPECT`, and 6-channel stereo LED meters. | Local archive browser with format pills, batch `REPACK TO: MKA`, and full-width horizontal LED meter strips. |
+| Remote USB/MTP recording list, backup format selector, remote inspection, and stereo LED meters. | Local archive browser with format badges, batch repack, and analyzer strips. |
+
+*Screenshots illustrate the unified workspace; current builds use the `DETAILS`, adjacent repack and Output settings backup format selectors, dedicated-delete, and resizable Compact interactions described above.*
 
 ---
 
@@ -114,6 +116,8 @@ stlipseven ui recording.mka --theme black
 stlipseven ui --compact --from-tp7 --profile opxy
 ```
 
+Single-click selects recordings; the selected-row inspect icon, double-click, or `Ctrl+Space` previews a library recording or inspects the selected TP-7 recording. The icon sits at the end of RECORDING, appears only for one fully visible selected row, and is unavailable during foreground work. Starting a rescan or opening a recording clears the previous error message; if the new inspection fails, the last valid recording context remains available and the new error is shown. The `FORMAT` dropdown sits immediately beside `REPACK` in the library action bar; `BACKUP FORMAT` stays in TP-7 Output settings above the separate `STEMS OUTPUT` row. Console keeps the adjacent selector and commands on one row, while Compact wraps commands and scrolls the analyzer at its full content size. On macOS, the **Actions** menu exposes keyboard shortcuts for preview, stem extraction, repack, backup, and pull; **Help → Field Help & Shortcuts** lists them. On non-Cocoa platforms, the header provides font, theme, and text-size controls, with `Ctrl+Space` for preview, `Ctrl+T` for theme, and `Ctrl+1` for Compact/Console. While a scan, analysis, repack, or transfer is running, its active scan button becomes **STOP** and then **STOPPING…**. Cancellation is cooperative at a safe transfer boundary—normally between files or 1 MiB chunks; a fallback driver/process transaction may finish first. On cancellation, completed files and pre-existing destinations are kept, and only incomplete staging downloads are removed. Arming **DELETE ORIGINALS** never deletes immediately—**REPACK** asks for confirmation and deletes an original only after its replacement verifies. After a batch with errors, **REVIEW FAILURES (N)** lists every failed path and reason and retries only those files with the original settings.
+
 ### 2. Inspect & Extract Stems for `roughcut`
 ```bash
 # Inspect any recording or archive directly (bare path defaults to `inspect`)
@@ -165,7 +169,7 @@ stlipseven tp7 pull 2 -o ./Recordings
 stlipseven tp7 backup -o ./Backups
 stlipseven tp7 backup latest -o ./Backups
 ```
-*(`pull` / **`PULL`** downloads raw multitrack `.wav` files as-is; `backup` / **`BACKUP SELECTED`** / **`BACKUP ALL`** encodes lossless archives in `.mka`, `.tp7/`, or `.wv` — selectable via **`PACK: MKA/TP7/WV`** in the UI or `--format` on the CLI — and skips recordings already backed up.)*
+*(`pull` / **`PULL`** downloads raw multitrack `.wav` files as-is; `backup` / **`BACKUP SELECTED`** / **`BACKUP ALL`** encodes lossless archives in `.mka`, `.tp7/`, or `.wv` — selectable via the **`BACKUP FORMAT`** dropdown in Output settings or `--format` on the CLI — and skips recordings already backed up.)*
 
 ### 5. DAW Export (Ableton Live & Logic Pro — Legacy)
 ```bash

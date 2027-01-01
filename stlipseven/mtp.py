@@ -39,8 +39,10 @@ from .midi import (
 from .models import (
     BackupFormat,
     BackupResult,
+    CancellationToken,
     TP7DeviceFile,
     TP7UsbDevice,
+    cancellation_requested,
     sanitize_path_component,
 )
 
@@ -1069,6 +1071,7 @@ def list_tp7_wav_files_with_storage(
     include_headers: bool = False,
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[float], None] | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> tuple[list[TP7DeviceFile], TP7StorageInfo | None]:
     """List all .wav recordings and device storage stats in a single MTP session."""
     global _LAST_STORAGE_INFO, _LAST_HEADER_MAP
@@ -1095,6 +1098,8 @@ def list_tp7_wav_files_with_storage(
                 hdr_map: dict[int, TP7WavHeaderInfo] = {}
                 total_files = len(files)
                 for idx, f in enumerate(files, start=1):
+                    if cancellation_requested(cancel_event):
+                        break
                     if on_stage is not None:
                         on_stage(f"Reading TP-7 WAV headers ({idx}/{total_files})...")
                     hdr_bytes = _read_mtp_partial_bytes(lib, dev, f.file_id, 0, 512)
@@ -1161,6 +1166,8 @@ def list_tp7_wav_files_with_storage(
             f.file_id,
         )
     )
+    if cancellation_requested(cancel_event):
+        raise TP7MtpError("TP-7 listing cancelled")
     if on_progress is not None:
         on_progress(1.0)
     return wav_files, None
@@ -1170,12 +1177,14 @@ def list_tp7_wav_files(
     include_headers: bool = False,
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[float], None] | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> list[TP7DeviceFile]:
     """List all .wav recordings on a connected TP-7 device over MTP."""
     files, _storage = list_tp7_wav_files_with_storage(
         include_headers=include_headers,
         on_stage=on_stage,
         on_progress=on_progress,
+        cancel_event=cancel_event,
     )
     return files
 
@@ -1188,8 +1197,14 @@ def inspect_tp7_wav_remote(
     threshold_db: float = -70.0,
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[float], None] | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> dict[str, object]:
     """Inspect a TP-7 WAV recording's header (and optional audio peak check) without full download."""
+    def _raise_if_cancelled() -> None:
+        if cancellation_requested(cancel_event):
+            raise TP7MtpError("TP-7 inspection cancelled")
+
+    _raise_if_cancelled()
     lib = _load_libmtp()
     if lib is None:
         raise TP7MtpError(
@@ -1203,10 +1218,12 @@ def inspect_tp7_wav_remote(
     try:
         files = _list_wav_files_via_lib(lib, dev)
         target = select_tp7_file(files, selector)
+        _raise_if_cancelled()
         if on_stage is not None:
             on_stage("Reading WAV header over MTP...")
         if on_progress is not None:
             on_progress(0.35)
+        _raise_if_cancelled()
         hdr_bytes = _read_mtp_partial_bytes(lib, dev, target.file_id, 0, 4096)
         if not hdr_bytes:
             raise TP7MtpError(f"Could not read WAV header from TP-7 for {target.display_path}.")
@@ -1219,6 +1236,7 @@ def inspect_tp7_wav_remote(
         if not cue_markers and target.size_bytes > data_end + 12:
             tail_start = max(data_end, target.size_bytes - 16384)
             tail_len = target.size_bytes - tail_start
+            _raise_if_cancelled()
             tail_bytes = _read_mtp_partial_bytes(lib, dev, target.file_id, tail_start, tail_len)
             if tail_bytes:
                 cue_markers = _parse_cue_positions_from_bytes(tail_bytes, header.sample_rate)
@@ -1239,6 +1257,7 @@ def inspect_tp7_wav_remote(
                         on_progress(0.65)
                     mid_offset = ((header.data_size - want_bytes) // 2 // block_align) * block_align
                     peak_offset = header.data_offset + mid_offset
+                    _raise_if_cancelled()
                     raw_pcm = _read_mtp_partial_bytes(lib, dev, target.file_id, peak_offset, want_bytes)
                     if raw_pcm:
                         actual_frames = len(raw_pcm) // block_align
@@ -1255,6 +1274,7 @@ def inspect_tp7_wav_remote(
                             ),
                         }
 
+        _raise_if_cancelled()
         if on_progress is not None:
             on_progress(1.0)
         return {
@@ -1384,6 +1404,31 @@ def _prepare_safe_dest_path(destination_dir: str | Path, target_file: TP7DeviceF
     return local_path
 
 
+def _make_download_staging_path(local_path: Path) -> Path:
+    """Create a sibling temporary file without changing destination permission semantics."""
+    fd, raw_path = tempfile.mkstemp(
+        prefix=f".{local_path.name}.",
+        suffix=".partial",
+        dir=local_path.parent,
+    )
+    os.close(fd)
+    staging_path = Path(raw_path)
+    owns_path = True
+    try:
+        staging_path.unlink()
+        owns_path = False
+        fd = os.open(raw_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        owns_path = True
+        os.close(fd)
+        if local_path.exists():
+            shutil.copymode(local_path, staging_path)
+        return staging_path
+    except BaseException:
+        if owns_path:
+            staging_path.unlink(missing_ok=True)
+        raise
+
+
 def _download_tp7_file_in_session(
     lib: ctypes.CDLL,
     dev: ctypes.c_void_p,
@@ -1391,16 +1436,16 @@ def _download_tp7_file_in_session(
     destination_dir: str | Path,
     *,
     on_progress: Callable[[int, int], None] | None = None,
-    release_on_worker_exit: bool = True,
-) -> tuple[Path, bool]:
-    """Download ``target_file`` using an already-open ``(lib, dev)`` MTP session.
-
-    Returns ``(local_path, device_released)``.
-    """
+    cancel_event: CancellationToken | None = None,
+) -> Path:
+    """Download into an open MTP session; the session opener retains device ownership."""
     local_path = _prepare_safe_dest_path(destination_dir, target_file)
+    if cancellation_requested(cancel_event):
+        raise TP7MtpError("TP-7 download cancelled")
+    staging_path = _make_download_staging_path(local_path)
     cancelled = threading.Event()
-    released = threading.Event()
     worker: threading.Thread | None = None
+    defer_staging_cleanup = False
 
     try:
         # Prefer chunked GetPartialObject so Ctrl-C cancels cleanly between completed MTP
@@ -1408,6 +1453,8 @@ def _download_tp7_file_in_session(
         if target_file.size_bytes > 0 and hasattr(lib, "LIBMTP_GetPartialObject"):
             chunk_size = 1024 * 1024  # 1 MiB (~25-35 ms per USB transaction on TP-7)
             offset = 0
+            if cancellation_requested(cancel_event):
+                raise TP7MtpError("TP-7 download cancelled")
             first_chunk = _read_mtp_partial_bytes(
                 lib,
                 dev,
@@ -1416,12 +1463,14 @@ def _download_tp7_file_in_session(
                 min(chunk_size, target_file.size_bytes),
             )
             if first_chunk is not None:
-                with open(local_path, "wb") as out_f:
+                with open(staging_path, "wb") as out_f:
                     out_f.write(first_chunk)
                     offset = len(first_chunk)
                     if on_progress is not None:
                         on_progress(offset, target_file.size_bytes)
                     while offset < target_file.size_bytes:
+                        if cancellation_requested(cancel_event):
+                            raise TP7MtpError("TP-7 download cancelled")
                         req_len = min(chunk_size, target_file.size_bytes - offset)
                         chunk = _read_mtp_partial_bytes(lib, dev, target_file.file_id, offset, req_len)
                         if chunk is None:
@@ -1432,8 +1481,18 @@ def _download_tp7_file_in_session(
                         offset += len(chunk)
                         if on_progress is not None:
                             on_progress(offset, target_file.size_bytes)
-                return local_path, False
+                if offset != target_file.size_bytes:
+                    raise TP7MtpError(
+                        f"Failed downloading '{target_file.display_path}' (ID {target_file.file_id}): "
+                        f"expected {target_file.size_bytes} bytes, received {offset}."
+                    )
+                if cancellation_requested(cancel_event):
+                    raise TP7MtpError("TP-7 download cancelled")
+                os.replace(staging_path, local_path)
+                return local_path
 
+        if cancellation_requested(cancel_event):
+            raise TP7MtpError("TP-7 download cancelled")
         cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
 
         def _progress_trampoline(sent: int, total: int, _data: int | None) -> int:
@@ -1459,7 +1518,7 @@ def _download_tp7_file_in_session(
                 rc_val = lib.LIBMTP_Get_File_To_File(
                     dev,
                     ctypes.c_uint32(target_file.file_id),
-                    os.fsencode(str(local_path)),
+                    os.fsencode(str(staging_path)),
                     cb_ptr,
                     None,
                 )
@@ -1467,47 +1526,58 @@ def _download_tp7_file_in_session(
             except BaseException as exc:  # noqa: BLE001
                 err_box.append(exc)
             finally:
-                if cancelled.is_set() and hasattr(lib, "LIBMTP_Reset_Device"):
-                    try:
-                        lib.LIBMTP_Reset_Device(dev)
-                    except Exception:
-                        pass
-                    released.set()
-                elif release_on_worker_exit:
-                    try:
-                        lib.LIBMTP_Release_Device(dev)
-                    except Exception:
-                        pass
-                    released.set()
+                # The session opener releases dev. This worker never resets or releases it.
+                # If Ctrl-C exits through the CLI's immediate-exit path, clean up here when
+                # the driver returns instead of racing the main thread's staging unlink.
+                if _ACTIVE_CANCELLED_WORKER.is_set():
+                    staging_path.unlink(missing_ok=True)
                 done.set()
 
         worker = threading.Thread(target=_transfer_worker, daemon=True)
         worker.start()
         while not done.wait(0.1):
-            pass
-        worker.join(timeout=2.0)
+            if cancellation_requested(cancel_event):
+                cancelled.set()
+        # done is set by the worker's final statement; join proves the driver and its
+        # staging file are no longer owned by the worker before cleanup or device release.
+        worker.join()
         if err_box:
             raise err_box[0]
         if cancelled.is_set():
-            local_path.unlink(missing_ok=True)
+            if cancellation_requested(cancel_event):
+                raise TP7MtpError("TP-7 download cancelled")
             raise KeyboardInterrupt
         rc = rc_box[0] if rc_box else -1
-        if rc != 0 or not local_path.is_file():
+        if rc != 0 or not staging_path.is_file():
             raise TP7MtpError(
                 f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7 via libmtp (rc={rc})."
             )
+        actual_size = staging_path.stat().st_size
+        if target_file.size_bytes > 0 and actual_size != target_file.size_bytes:
+            raise TP7MtpError(
+                f"Failed downloading '{target_file.display_path}' (ID {target_file.file_id}): "
+                f"expected {target_file.size_bytes} bytes, received {actual_size}."
+            )
+        if cancellation_requested(cancel_event):
+            raise TP7MtpError("TP-7 download cancelled")
+        os.replace(staging_path, local_path)
         if on_progress is not None and target_file.size_bytes > 0:
             on_progress(target_file.size_bytes, target_file.size_bytes)
-        return local_path, released.is_set()
+        return local_path
     except KeyboardInterrupt:
+        defer_staging_cleanup = worker is not None and worker.is_alive()
+        if defer_staging_cleanup:
+            _ACTIVE_CANCELLED_WORKER.set()
         cancelled.set()
         if on_progress is not None:
             sys.stderr.write("\nCancelling transfer — closing TP-7 session, quitting ASAP...\n")
             sys.stderr.flush()
-        local_path.unlink(missing_ok=True)
-        if worker is not None and worker.is_alive():
-            _ACTIVE_CANCELLED_WORKER.set()
         raise
+    finally:
+        # Recheck after exception unwinding: a worker that exited in the meantime no longer
+        # owns staging, even when the earlier interrupt set the deferred-cleanup flag.
+        if worker is None or not worker.is_alive():
+            staging_path.unlink(missing_ok=True)
 
 
 def _download_tp7_file_cli(
@@ -1516,13 +1586,19 @@ def _download_tp7_file_cli(
     destination_dir: str | Path,
     *,
     on_progress: Callable[[int, int], None] | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> Path:
     local_path = _prepare_safe_dest_path(destination_dir, target_file)
+    if cancellation_requested(cancel_event):
+        raise TP7MtpError("TP-7 download cancelled")
+    staging_path = _make_download_staging_path(local_path)
 
     def _run_getfile() -> subprocess.CompletedProcess[str]:
+        if cancellation_requested(cancel_event):
+            raise TP7MtpError("TP-7 download cancelled")
         try:
             return subprocess.run(
-                [mtp_getfile_bin, str(target_file.file_id), str(local_path)],
+                [mtp_getfile_bin, str(target_file.file_id), str(staging_path)],
                 capture_output=True,
                 text=True,
                 timeout=600,
@@ -1552,8 +1628,8 @@ def _download_tp7_file_cli(
         thread.start()
         total_bytes = max(0, int(target_file.size_bytes))
         while not done.wait(0.1):
-            if local_path.exists():
-                written = local_path.stat().st_size
+            if staging_path.exists():
+                written = staging_path.stat().st_size
                 on_progress(min(written, total_bytes) if total_bytes else written, total_bytes)
         thread.join()
         if error_box:
@@ -1562,18 +1638,28 @@ def _download_tp7_file_cli(
 
     try:
         proc = _run_with_progress()
-        if proc.returncode != 0 or not local_path.is_file():
+        if cancellation_requested(cancel_event):
+            raise TP7MtpError("TP-7 download cancelled")
+        if proc.returncode != 0 or not staging_path.is_file():
             err_msg = (proc.stderr or proc.stdout or "Unknown MTP transfer error").strip()
             if ("Unable to open raw device" in err_msg or "libusb_claim_interface" in err_msg) and _release_macos_ptpcamerad():
                 proc = _run_with_progress()
                 err_msg = (proc.stderr or proc.stdout or "Unknown MTP transfer error").strip()
-            if proc.returncode != 0 or not local_path.is_file():
+            if proc.returncode != 0 or not staging_path.is_file():
                 raise TP7MtpError(
                     f"Failed to download '{target_file.display_path}' (ID {target_file.file_id}) from TP-7: {err_msg}"
                 )
-    except KeyboardInterrupt:
-        local_path.unlink(missing_ok=True)
-        raise
+        actual_size = staging_path.stat().st_size
+        if target_file.size_bytes > 0 and actual_size != target_file.size_bytes:
+            raise TP7MtpError(
+                f"Failed downloading '{target_file.display_path}' (ID {target_file.file_id}): "
+                f"expected {target_file.size_bytes} bytes, received {actual_size}."
+            )
+        if cancellation_requested(cancel_event):
+            raise TP7MtpError("TP-7 download cancelled")
+        os.replace(staging_path, local_path)
+    finally:
+        staging_path.unlink(missing_ok=True)
 
     if on_progress is not None and target_file.size_bytes > 0:
         on_progress(target_file.size_bytes, target_file.size_bytes)
@@ -1585,28 +1671,31 @@ def download_tp7_wav(
     selector: str | None = None,
     device_file: TP7DeviceFile | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> tuple[Path, TP7DeviceFile]:
     """Download a multitrack WAV file from the TP-7 over MTP into destination_dir."""
+    if cancellation_requested(cancel_event):
+        raise TP7MtpError("TP-7 download cancelled")
     lib = _load_libmtp()
     if lib is not None:
         dev = _open_libmtp_device(lib)
-        released = False
         try:
             target_file = device_file
             if target_file is None:
                 all_files = _list_wav_files_via_lib(lib, dev)
                 target_file = select_tp7_file(all_files, selector=selector)
-            local_path, released = _download_tp7_file_in_session(
+            local_path = _download_tp7_file_in_session(
                 lib,
                 dev,
                 target_file,
                 destination_dir,
                 on_progress=on_progress,
-                release_on_worker_exit=True,
+                cancel_event=cancel_event,
             )
             return local_path, target_file
         finally:
-            if not released:
+            # A live Ctrl-C fallback worker still owns dev; cli.py exits immediately.
+            if not _ACTIVE_CANCELLED_WORKER.is_set():
                 try:
                     lib.LIBMTP_Release_Device(dev)
                 except Exception:
@@ -1630,6 +1719,7 @@ def download_tp7_wav(
         target_file,
         destination_dir,
         on_progress=on_progress,
+        cancel_event=cancel_event,
     )
     return local_path, target_file
 
@@ -1648,6 +1738,7 @@ def backup_tp7_recordings(
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[float], None] | None = None,
     on_file_progress: Callable[[int, int], None] | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> list[BackupResult]:
     """Back up one or all TP-7 recordings in a single MTP session using lossless compression."""
     if backup_format not in ("flac", "wv", "mka"):
@@ -1721,7 +1812,6 @@ def backup_tp7_recordings(
         if on_progress is not None:
             on_progress(0.04)
         dev = _open_libmtp_device(lib)
-        session_released = False
         try:
             if on_stage is not None:
                 on_stage("Listing TP-7 recordings...")
@@ -1729,9 +1819,10 @@ def backup_tp7_recordings(
             targets = select_tp7_files(all_files, selector=selector)
             total = len(targets)
             for idx, target_file in enumerate(targets):
-                def _dl_in_sess(dl_dir: Path, tf: TP7DeviceFile = target_file, i: int = idx, n: int = total) -> Path:
-                    nonlocal session_released
+                if cancellation_requested(cancel_event):
+                    break
 
+                def _dl_in_sess(dl_dir: Path, tf: TP7DeviceFile = target_file, i: int = idx, n: int = total) -> Path:
                     def _dl_prog(sent: int, tot: int) -> None:
                         if on_file_progress is not None:
                             on_file_progress(sent, tot)
@@ -1739,22 +1830,24 @@ def backup_tp7_recordings(
                             frac = min(1.0, max(0.0, sent / float(tot)))
                             on_progress(min(1.0, (i / float(n)) + (0.55 * frac) / float(n)))
 
-                    local_p, rel = _download_tp7_file_in_session(
+                    return _download_tp7_file_in_session(
                         lib,
                         dev,
                         tf,
                         dl_dir,
                         on_progress=_dl_prog,
-                        release_on_worker_exit=False,
+                        cancel_event=cancel_event,
                     )
-                    if rel:
-                        session_released = True
-                    return local_p
 
-                results.append(_process_one(idx, total, target_file, _dl_in_sess))
+                try:
+                    results.append(_process_one(idx, total, target_file, _dl_in_sess))
+                except TP7MtpError:
+                    if cancellation_requested(cancel_event):
+                        break
+                    raise
             return results
         finally:
-            if not session_released:
+            if not _ACTIVE_CANCELLED_WORKER.is_set():
                 try:
                     lib.LIBMTP_Release_Device(dev)
                 except Exception:
@@ -1767,10 +1860,12 @@ def backup_tp7_recordings(
             "Install `libmtp` via Homebrew with:\n"
             "  brew install libmtp"
         )
-    all_files = list_tp7_wav_files()
+    all_files = list_tp7_wav_files(cancel_event=cancel_event)
     targets = select_tp7_files(all_files, selector=selector)
     total = len(targets)
     for idx, target_file in enumerate(targets):
+        if cancellation_requested(cancel_event):
+            break
         def _dl_cli(dl_dir: Path, tf: TP7DeviceFile = target_file, i: int = idx, n: int = total) -> Path:
             def _dl_prog(sent: int, tot: int) -> None:
                 if on_file_progress is not None:
@@ -1779,7 +1874,12 @@ def backup_tp7_recordings(
                     frac = min(1.0, max(0.0, sent / float(tot)))
                     on_progress(min(1.0, (i / float(n)) + (0.55 * frac) / float(n)))
 
-            return _download_tp7_file_cli(mtp_getfile_bin, tf, dl_dir, on_progress=_dl_prog)
+            return _download_tp7_file_cli(mtp_getfile_bin, tf, dl_dir, on_progress=_dl_prog, cancel_event=cancel_event)
 
-        results.append(_process_one(idx, total, target_file, _dl_cli))
+        try:
+            results.append(_process_one(idx, total, target_file, _dl_cli))
+        except TP7MtpError:
+            if cancellation_requested(cancel_event):
+                break
+            raise
     return results
