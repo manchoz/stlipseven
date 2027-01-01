@@ -7,7 +7,21 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
+
+
+class CancellationToken(Protocol):
+    """Cooperative cancellation token shared by core transfers and UI workers."""
+
+    def is_set(self) -> bool:
+        """Return whether cancellation has been requested."""
+        ...
+
+
+def cancellation_requested(token: CancellationToken | None) -> bool:
+    """Return whether a present token has been set."""
+    return token is not None and token.is_set()
+
 
 DawTarget = Literal["ableton", "logic", "both"]
 BackupFormat = Literal["flac", "wv", "mka"]

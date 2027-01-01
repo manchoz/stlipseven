@@ -34,6 +34,7 @@ from .backup import (
 from .models import (
     BackupFormat,
     BackupResult,
+    CancellationToken,
     ExtractResult,
     LibraryItem,
     ProjectConfig,
@@ -43,6 +44,7 @@ from .models import (
     StereoPairInfo,
     TP7DeviceFile,
     WavAnalysis,
+    cancellation_requested,
     parse_key_signature,
     sanitize_path_component,
 )
@@ -667,12 +669,12 @@ def _read_wv_duration_seconds(wv_path: Path) -> float | None:
 def scan_library_folder(
     directory: str | Path,
     *,
-    cancel_event: Any | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> list[LibraryItem]:
     """Scan a local folder for `.wav`, `.mka`, `.tp7/`, and `.wv` files using lightweight metadata reads."""
     items: list[LibraryItem] = []
     for path, fmt in collect_repack_sources(directory, cancel_event=cancel_event):
-        if cancel_event is not None and cancel_event.is_set():
+        if cancellation_requested(cancel_event):
             break
         try:
             mtime = path.stat().st_mtime

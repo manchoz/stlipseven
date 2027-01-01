@@ -44,6 +44,7 @@ from .models import (
     BackupFormat,
     BackupResult,
     BwfMetadata,
+    CancellationToken,
     CueMarker,
     RepackFormat,
     RepackResult,
@@ -51,6 +52,7 @@ from .models import (
     StereoPairInfo,
     TP7DeviceFile,
     WavAnalysis,
+    cancellation_requested,
     sanitize_path_component,
 )
 
@@ -1900,6 +1902,7 @@ def repack_backup(
     track_names: dict[int, str] | None = None,
     on_stage: Callable[[str], None] | None = None,
     on_progress: Callable[[float], None] | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> RepackResult:
     """Translate a TP-7 backup or WAV recording losslessly to `to_format` (`mka`, `flac`, `wv`, `wav`)."""
     if to_format not in ("flac", "wv", "mka", "wav"):
@@ -2032,16 +2035,18 @@ def repack_backup(
             target_path = res.backup_path
 
     deleted_source = False
-    if delete_source and target_path.resolve() != src_path.resolve():
+    cancel_requested = cancellation_requested(cancel_event)
+    if delete_source and not cancel_requested and target_path.resolve() != src_path.resolve():
         if not _verify_repack_target(target_path, to_format):
             raise BackupError(
                 f"Refusing to delete source '{src_path.name}': target '{target_path.name}' failed verification."
             )
-        if src_path.is_dir():
-            shutil.rmtree(src_path)
-        else:
-            src_path.unlink()
-        deleted_source = True
+        if not cancellation_requested(cancel_event):
+            if src_path.is_dir():
+                shutil.rmtree(src_path)
+            else:
+                src_path.unlink()
+            deleted_source = True
 
     return RepackResult(
         source_path=src_path,
@@ -2060,7 +2065,7 @@ def collect_repack_sources(
     directory: str | Path,
     *,
     from_format: RepackFormat | None = None,
-    cancel_event: Any | None = None,
+    cancel_event: CancellationToken | None = None,
 ) -> list[tuple[Path, RepackFormat]]:
     """Recursively collect `.tp7/`, `.mka`, `.wv`, and `.wav` sources, pruning nested bundle subtrees."""
     root_dir = Path(directory).expanduser().resolve()
@@ -2084,14 +2089,14 @@ def collect_repack_sources(
 
     results: list[tuple[Path, RepackFormat]] = []
     for root, dirnames, filenames in os.walk(root_dir, topdown=True):
-        if cancel_event is not None and cancel_event.is_set():
+        if cancellation_requested(cancel_event):
             break
         root_p = Path(root)
         dirnames.sort()
         filenames.sort()
         kept_dirs: list[str] = []
         for d in dirnames:
-            if cancel_event is not None and cancel_event.is_set():
+            if cancellation_requested(cancel_event):
                 break
             if d.startswith(".") or d in skip_dir_names:
                 continue
@@ -2111,7 +2116,7 @@ def collect_repack_sources(
         dirnames[:] = kept_dirs
 
         for fname in filenames:
-            if cancel_event is not None and cancel_event.is_set():
+            if cancellation_requested(cancel_event):
                 break
             if fname.startswith("."):
                 continue

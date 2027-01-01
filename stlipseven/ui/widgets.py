@@ -23,6 +23,7 @@ from PyQt6.QtGui import (
     QPen,
 )
 from PyQt6.QtWidgets import (
+    QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -33,13 +34,21 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .theme import FIELD_FONT_CANDIDATES, FIELD_WHITE, FieldPalette, db_to_meter_fraction
+from .theme import (
+    FIELD_FONT_CANDIDATES,
+    FIELD_WHITE,
+    FieldPalette,
+    db_to_meter_fraction,
+    readable_text_color,
+)
 
 _VALID_BUTTON_VARIANTS = ("default", "orange", "blue", "pill")
 
 _ACTIVE_MONO_FAMILY: str = "Menlo"
 _LOADED_FONT_CHOICES: list[tuple[str, str]] | None = None
 _FONT_EXPLICITLY_SET: bool = False
+_FIELD_TEXT_SCALE: float = 1.0
+_FIELD_TEXT_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 2.0)
 
 
 def ensure_field_fonts_loaded() -> list[tuple[str, str]]:
@@ -97,10 +106,43 @@ def set_active_mono_font_family(family: str) -> None:
         _FONT_EXPLICITLY_SET = True
 
 
+def set_field_font_scale(scale: float) -> None:
+    """Set the shared scale used by custom-painted Field widgets."""
+    global _FIELD_TEXT_SCALE
+    value = float(scale)
+    if value not in _FIELD_TEXT_SCALES:
+        raise ValueError(f"Unsupported Field text scale {scale!r}")
+    _FIELD_TEXT_SCALE = value
+
+
+def get_field_font_scale() -> float:
+    """Return the shared scale used by custom-painted Field widgets."""
+    return _FIELD_TEXT_SCALE
+
+
+def get_motion_preference_hints() -> Any | None:
+    """Return Qt's motion-preference hints when the running Qt version provides them."""
+    app = QApplication.instance()
+    hints = app.styleHints() if app is not None else None
+    if hints is None or not hasattr(hints, "accessibility"):
+        return None
+    return hints.accessibility()
+
+
+def reduce_motion_enabled() -> bool:
+    """Return whether Qt reports the user's Reduce Motion preference."""
+    accessibility = get_motion_preference_hints()
+    motion_preference = getattr(accessibility, "motionPreference", None)
+    motion_enum = getattr(Qt, "MotionPreference", None)
+    if motion_preference is None or motion_enum is None:
+        return False
+    return bool(motion_preference() == motion_enum.ReducedMotion)
+
+
 def _mono_font(point_size: float, bold: bool = False) -> QFont:
     font = QFont(_ACTIVE_MONO_FAMILY)
     font.setStyleHint(QFont.StyleHint.Monospace)
-    font.setPointSizeF(point_size)
+    font.setPointSizeF(point_size * _FIELD_TEXT_SCALE)
     font.setWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
     return font
 
@@ -163,9 +205,9 @@ class FieldButton(QPushButton):
     def _reapply_style(self) -> None:
         if self._custom_accent:
             self.setStyleSheet(
-                f"background-color: {self._custom_accent}; color: #FFFFFF; "
+                f"background-color: {self._custom_accent}; color: {readable_text_color(self._custom_accent)}; "
                 f"border: 1px solid {self._custom_accent}; border-radius: 9px; "
-                "padding: 2px 7px; font-size: 9px; font-weight: 700;"
+                f"padding: 2px 7px; font-size: {9 * get_field_font_scale():g}px; font-weight: 700;"
             )
         else:
             self.setStyleSheet("")
@@ -194,6 +236,8 @@ class MiniTP7ReelWidget(QWidget):
         self._timer.timeout.connect(self._on_tick)
         self.setFixedSize(22, 22)
         self.setToolTip("TP-7 Transfer Activity")
+        self.setAccessibleName("TP-7 transfer activity")
+        self.setAccessibleDescription("Idle; 0%")
 
     def sizeHint(self) -> QSize:
         return QSize(22, 22)
@@ -210,20 +254,27 @@ class MiniTP7ReelWidget(QWidget):
             self._progress = max(0.0, min(1.0, float(progress)))
         else:
             self._progress = 0.0
+        state = "active" if self._spinning else "idle"
+        self.setAccessibleDescription(f"{state}; {round(self._progress * 100)}%")
         self.update()
 
     def set_spinning(self, spinning: bool) -> None:
         want = bool(spinning)
         if want == self._spinning:
-            if not want and self._timer.isActive():
+            should_animate = want and not reduce_motion_enabled()
+            if should_animate and not self._timer.isActive():
+                self._timer.start()
+            elif not should_animate and self._timer.isActive():
                 self._timer.stop()
             return
         self._spinning = want
-        if self._spinning:
+        if self._spinning and not reduce_motion_enabled():
             if not self._timer.isActive():
                 self._timer.start()
         else:
             self._timer.stop()
+        state = "active" if self._spinning else "idle"
+        self.setAccessibleDescription(f"{state}; {round(self._progress * 100)}%")
         self.update()
 
     def _on_tick(self) -> None:
@@ -312,26 +363,108 @@ class OLEDStatusWidget(QWidget):
         self._pulse_timer.setInterval(60)
         self._pulse_timer.timeout.connect(self._advance_pulse)
 
+        self.stage_label = QLabel(self)
+        self.stage_label.setObjectName("FieldOperationStatus")
+        self.stage_label.setAccessibleName("Operation status")
+        self.stage_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.stage_label.setFont(_mono_font(9.5 if not compact else 8.5))
+        self.stage_label.setText(self._stage_text)
+        self._sync_stage_label_style()
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName("Field operation status")
         self.setToolTip(self._stage_text)
+        self._sync_accessible_description()
         self._update_size_constraints()
+        self._sync_stage_label()
 
     def _update_size_constraints(self) -> None:
-        h = 74 if self._compact else 62
+        scale = get_field_font_scale()
+        h = round((74 if self._compact else 62) * scale)
         self.setMinimumHeight(h)
         self.setMaximumHeight(h)
         self.updateGeometry()
 
     def sizeHint(self) -> QSize:
-        return QSize(346, 74) if self._compact else QSize(900, 62)
+        scale = get_field_font_scale()
+        return QSize(346, round(74 * scale)) if self._compact else QSize(900, round(62 * scale))
+
+    def _sync_accessible_description(self) -> None:
+        description = " | ".join(
+            part
+            for part in (
+                self._header,
+                self._format_badge,
+                self._duration_text,
+                self._active_text,
+                self._stage_text,
+                f"{round(self._progress * 100)}%",
+            )
+            if part
+        )
+        self.setAccessibleDescription(description)
+        self.stage_label.setAccessibleDescription(self._stage_text)
+
+    def _stage_layout(self) -> tuple[QRectF, float]:
+        scale = get_field_font_scale()
+        width = float(self.width()) / scale
+        pad_x = 10.0
+        pct_w = 36.0 if self._compact else 40.0
+        stage_y = 41.0 if self._compact else 30.0
+        stage_h = 14.0 if self._compact else 17.0
+        min_stage_w = 40.0 if self._compact else 80.0
+        stage_rect = QRectF(
+            pad_x,
+            stage_y,
+            max(min_stage_w, width - pad_x * 2.0 - pct_w),
+            stage_h,
+        )
+        return stage_rect, pct_w
+
+    def _sync_stage_label_style(self) -> None:
+        self.stage_label.setStyleSheet(
+            f"background: transparent; color: {self._palette.oled_muted};"
+        )
+
+    def _sync_stage_label(self) -> None:
+        rect, _ = self._stage_layout()
+        scale = get_field_font_scale()
+        scaled = QRectF(
+            rect.x() * scale,
+            rect.y() * scale,
+            rect.width() * scale,
+            rect.height() * scale,
+        )
+        geometry = scaled.toAlignedRect()
+        if self.stage_label.geometry() != geometry:
+            self.stage_label.setGeometry(geometry)
+        metrics = QFontMetrics(self.stage_label.font())
+        visible_text = metrics.elidedText(
+            self._stage_text,
+            Qt.TextElideMode.ElideRight,
+            max(0, geometry.width()),
+        )
+        if self.stage_label.text() != visible_text:
+            self.stage_label.setText(visible_text)
+        if self.stage_label.toolTip() != self._stage_text:
+            self.stage_label.setToolTip(self._stage_text)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._sync_stage_label()
+
+    def refresh_fonts(self) -> None:
+        self.stage_label.setFont(_mono_font(8.5 if self._compact else 9.5))
+        self._update_size_constraints()
+        self._sync_stage_label()
+        self.update()
 
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
-        self._update_size_constraints()
-        self.update()
+        self.refresh_fonts()
 
     def set_palette(self, palette: FieldPalette) -> None:
         self._palette = palette
+        self._sync_stage_label_style()
         self.update()
 
     def set_status(
@@ -352,12 +485,16 @@ class OLEDStatusWidget(QWidget):
         self._stage_text = _collapse_single_line(raw_stage)
         self._accent_kind = accent
         self.setToolTip(raw_stage)
+        self._sync_accessible_description()
+        self._sync_stage_label()
         self.set_progress(progress)
 
     def set_stage(self, stage_text: str, progress: float | None = None, accent: str | None = None) -> None:
         raw_stage = str(stage_text)
         self._stage_text = _collapse_single_line(raw_stage)
         self.setToolTip(raw_stage)
+        self._sync_accessible_description()
+        self._sync_stage_label()
         if accent is not None:
             self._accent_kind = accent
         if progress is not None:
@@ -370,15 +507,17 @@ class OLEDStatusWidget(QWidget):
         self.update()
 
     def _sync_pulse_timer(self) -> None:
-        if self._indeterminate or self._busy:
-            if not self._pulse_timer.isActive():
-                self._pulse_timer.start()
-        elif self._pulse_timer.isActive():
+        should_pulse = (self._indeterminate or self._busy) and not reduce_motion_enabled()
+        if should_pulse and not self._pulse_timer.isActive():
+            self._pulse_timer.start()
+        elif not should_pulse and self._pulse_timer.isActive():
             self._pulse_timer.stop()
 
     def set_busy(self, busy: bool) -> None:
         want = bool(busy)
         if want == self._busy:
+            self._sync_pulse_timer()
+            self.update()
             return
         self._busy = want
         self._sync_pulse_timer()
@@ -388,6 +527,7 @@ class OLEDStatusWidget(QWidget):
         want = bool(active)
         if want == self._indeterminate:
             self._sync_pulse_timer()
+            self.update()
             return
         self._indeterminate = want
         self._pulse_phase = 0
@@ -398,6 +538,7 @@ class OLEDStatusWidget(QWidget):
         self._progress = max(0.0, min(1.0, float(progress))) if math.isfinite(progress) else 0.0
         if self._progress > 0.05 and self._indeterminate:
             self._indeterminate = False
+        self._sync_accessible_description()
         self._sync_pulse_timer()
         self.update()
 
@@ -433,9 +574,9 @@ class OLEDStatusWidget(QWidget):
         p = self._palette
         mapping = {
             "orange": p.orange,
-            "blue": p.blue,
+            "blue": p.oled_info,
             "green": p.green,
-            "red": p.red,
+            "red": p.oled_error,
             "amber": p.amber,
         }
         return QColor(mapping.get(self._accent_kind, p.orange))
@@ -445,9 +586,14 @@ class OLEDStatusWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        scale = get_field_font_scale()
+        painter.scale(scale, scale)
 
-        w = float(self.width())
-        h = float(self.height())
+        def scaled_font(point_size: float, bold: bool = False) -> QFont:
+            return _mono_font(point_size / scale, bold)
+
+        w = float(self.width()) / scale
+        h = float(self.height()) / scale
         rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
 
         # Recessed OLED bezel
@@ -456,16 +602,17 @@ class OLEDStatusWidget(QWidget):
         painter.drawRoundedRect(rect, 3.0, 3.0)
 
         # Inner subtle glass edge
-        painter.setPen(QPen(QColor("#26282E"), 1.0))
+        painter.setPen(QPen(QColor(p.oled_edge), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(QRectF(1.5, 1.5, w - 3.0, h - 3.0), 2.0, 2.0)
 
         accent = self._accent_color()
+        reduced_motion = reduce_motion_enabled()
         pad_x = 10.0
 
         if self._compact:
             # Row 1: Header (left) + Active count (right)
-            painter.setFont(_mono_font(10.0, bold=True))
+            painter.setFont(scaled_font(10.0, bold=True))
             fm_top = QFontMetrics(painter.font())
             act_w = fm_top.horizontalAdvance(self._active_text) + 8.0
             hdr_rect = QRectF(pad_x, 5.0, max(40.0, w - pad_x * 2.0 - act_w), 17.0)
@@ -481,7 +628,7 @@ class OLEDStatusWidget(QWidget):
             )
 
             # Row 2: Format badge (left) + Duration (right)
-            painter.setFont(_mono_font(9.0, bold=False))
+            painter.setFont(scaled_font(9.0, bold=False))
             painter.setPen(QColor(p.oled_muted))
             painter.drawText(
                 QRectF(pad_x, 23.0, w * 0.62, 16.0),
@@ -496,27 +643,23 @@ class OLEDStatusWidget(QWidget):
             )
 
             # Row 3: Stage text + Segmented progress bar
-            painter.setFont(_mono_font(8.5, bold=False))
-            fm_bot = QFontMetrics(painter.font())
-            is_pulsing = self._indeterminate and self._progress <= 0.05
-            pct_str = "SCAN" if is_pulsing else f"{int(round(self._progress * 100.0)):3d}%"
-            pct_w = 36.0
-            stage_rect = QRectF(pad_x, 41.0, max(40.0, w - pad_x * 2.0 - pct_w), 14.0)
-            stage_elided = fm_bot.elidedText(self._stage_text, Qt.TextElideMode.ElideRight, int(stage_rect.width()))
-            painter.setPen(QColor(p.oled_muted))
-            painter.drawText(stage_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, stage_elided)
+            painter.setFont(scaled_font(8.5, bold=False))
+            indeterminate = self._indeterminate and self._progress <= 0.05
+            is_pulsing = indeterminate and not reduced_motion
+            pct_str = "SCAN" if indeterminate else f"{int(round(self._progress * 100.0)):3d}%"
+            stage_rect, pct_w = self._stage_layout()
             painter.setPen(accent)
             painter.drawText(
-                QRectF(w - pad_x - pct_w, 41.0, pct_w, 14.0),
+                QRectF(w - pad_x - pct_w, stage_rect.y(), pct_w, stage_rect.height()),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 pct_str,
             )
             bar_y = 59.0
         else:
             # Console Mode Row 1: Header (left) | Format badge + Duration + Active count (right)
-            painter.setFont(_mono_font(10.0, bold=True))
+            painter.setFont(scaled_font(10.0, bold=True))
             fm_bold = QFontMetrics(painter.font())
-            painter.setFont(_mono_font(9.5, bold=False))
+            painter.setFont(scaled_font(9.5, bold=False))
             fm_reg = QFontMetrics(painter.font())
 
             badge_text = f" {self._format_badge} " if self._format_badge else ""
@@ -526,7 +669,7 @@ class OLEDStatusWidget(QWidget):
             right_total = badge_w + dur_w + act_w + (16.0 if badge_text else 8.0)
 
             hdr_rect = QRectF(pad_x, 7.0, max(80.0, w - pad_x * 2.0 - right_total), 20.0)
-            painter.setFont(_mono_font(11.0, bold=True))
+            painter.setFont(scaled_font(11.0, bold=True))
             hdr_elided = QFontMetrics(painter.font()).elidedText(
                 self._header, Qt.TextElideMode.ElideMiddle, int(hdr_rect.width())
             )
@@ -535,7 +678,7 @@ class OLEDStatusWidget(QWidget):
 
             cur_x = w - pad_x
             # Active count
-            painter.setFont(_mono_font(10.0, bold=True))
+            painter.setFont(scaled_font(10.0, bold=True))
             painter.setPen(accent)
             painter.drawText(
                 QRectF(cur_x - act_w, 7.0, act_w, 20.0),
@@ -545,7 +688,7 @@ class OLEDStatusWidget(QWidget):
             cur_x -= act_w + 8.0
 
             # Duration
-            painter.setFont(_mono_font(10.0, bold=False))
+            painter.setFont(scaled_font(10.0, bold=False))
             painter.setPen(QColor(p.oled_fg))
             painter.drawText(
                 QRectF(cur_x - dur_w, 7.0, dur_w, 20.0),
@@ -557,26 +700,22 @@ class OLEDStatusWidget(QWidget):
             # Format badge
             if badge_text:
                 badge_rect = QRectF(cur_x - badge_w, 8.0, badge_w, 18.0)
-                painter.setPen(QPen(QColor("#34373E"), 1.0))
-                painter.setBrush(QColor("#1A1C20"))
+                painter.setPen(QPen(QColor(p.oled_badge_border), 1.0))
+                painter.setBrush(QColor(p.oled_badge_bg))
                 painter.drawRoundedRect(badge_rect, 2.0, 2.0)
-                painter.setFont(_mono_font(9.0, bold=False))
+                painter.setFont(scaled_font(9.0, bold=False))
                 painter.setPen(QColor(p.oled_muted))
                 painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text.strip())
 
             # Row 2: Stage label + percentage + segmented progress bar
-            painter.setFont(_mono_font(9.5, bold=False))
-            fm_stage = QFontMetrics(painter.font())
-            is_pulsing = self._indeterminate and self._progress <= 0.05
-            pct_str = "SCAN" if is_pulsing else f"{int(round(self._progress * 100.0)):3d}%"
-            pct_w = 40.0
-            stage_rect = QRectF(pad_x, 30.0, max(80.0, w - pad_x * 2.0 - pct_w), 17.0)
-            stage_elided = fm_stage.elidedText(self._stage_text, Qt.TextElideMode.ElideRight, int(stage_rect.width()))
-            painter.setPen(QColor(p.oled_muted))
-            painter.drawText(stage_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, stage_elided)
+            painter.setFont(scaled_font(9.5, bold=False))
+            indeterminate = self._indeterminate and self._progress <= 0.05
+            is_pulsing = indeterminate and not reduced_motion
+            pct_str = "SCAN" if indeterminate else f"{int(round(self._progress * 100.0)):3d}%"
+            stage_rect, pct_w = self._stage_layout()
             painter.setPen(accent)
             painter.drawText(
-                QRectF(w - pad_x - pct_w, 30.0, pct_w, 17.0),
+                QRectF(w - pad_x - pct_w, stage_rect.y(), pct_w, stage_rect.height()),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 pct_str,
             )
@@ -589,12 +728,13 @@ class OLEDStatusWidget(QWidget):
         seg_w = max(2.0, (bar_w - gap * (segments - 1)) / segments)
         seg_h = 6.0
         lit_count = int(round(self._progress * segments))
-        is_pulsing = self._indeterminate and self._progress <= 0.05
+        indeterminate = self._indeterminate and self._progress <= 0.05
+        is_pulsing = indeterminate and not reduced_motion
         pulse_width = max(3, segments // 7)
         pulse_pos = ((self._pulse_phase * segments) // 32) % segments
-        unlit_color = QColor("#1E2126")
+        unlit_color = QColor(p.oled_unlit)
         shimmer_color = QColor(p.oled_fg)
-        shimmer_on = self._busy and (self._pulse_phase // 4) % 2 == 1
+        shimmer_on = self._busy and not reduced_motion and (self._pulse_phase // 4) % 2 == 1
         leading_idx = min(segments - 1, max(0, lit_count - 1))
         for idx in range(segments):
             sx = pad_x + idx * (seg_w + gap)
@@ -644,6 +784,9 @@ class _LEDMeterCanvas(QWidget):
         self._right_peak_db = right_peak_db
         self._threshold_db = float(threshold_db)
         self._available = available
+        left = "no signal" if self._left_peak_db is None else f"{self._left_peak_db:.1f} dBFS"
+        right = "no signal" if self._right_peak_db is None else f"{self._right_peak_db:.1f} dBFS"
+        self.setAccessibleDescription(f"Left {left}; right {right}; threshold {self._threshold_db:.1f} dBFS")
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -657,10 +800,10 @@ class _LEDMeterCanvas(QWidget):
         # 28 segments from -90 dBFS (0) to 0 dBFS (27):
         # 0..18 green (up to ~-29 dB), 19..23 amber (~-29..-12 dB), 24..27 red (>-12 dB)
         if seg_index >= 24:
-            return QColor(p.red)
+            return QColor(p.error_ink)
         if seg_index >= 19:
-            return QColor(p.amber)
-        return QColor(p.green)
+            return QColor(p.warning_ink)
+        return QColor(p.success_ink)
 
     def paintEvent(self, _event: Any) -> None:
         p = self._palette
@@ -669,8 +812,8 @@ class _LEDMeterCanvas(QWidget):
 
         w = float(self.width())
         h = float(self.height())
-        well_bg = QColor("#101214") if p.name == "black" else QColor("#DCDCD7")
-        unlit_color = QColor("#24262B") if p.name == "black" else QColor("#C8C8C2")
+        well_bg = QColor(p.meter_well)
+        unlit_color = QColor(p.meter_unlit)
 
         painter.fillRect(QRectF(0.0, 0.0, w, h), well_bg)
         painter.setPen(QPen(QColor(p.hairline), 1.0))
@@ -703,7 +846,7 @@ class _LEDMeterCanvas(QWidget):
 
             # Vertical dashed live threshold marker line
             thr_x = pad + thr_frac * inner_w
-            thr_pen = QPen(QColor(p.orange), 1.2, Qt.PenStyle.DashLine)
+            thr_pen = QPen(QColor(p.archive_ink), 1.2, Qt.PenStyle.DashLine)
             painter.setPen(thr_pen)
             painter.drawLine(QPointF(thr_x, 2.0), QPointF(thr_x, h - 2.0))
         else:
@@ -721,7 +864,7 @@ class _LEDMeterCanvas(QWidget):
 
             # Horizontal dashed live threshold marker line
             thr_y = pad + inner_h * (1.0 - thr_frac)
-            thr_pen = QPen(QColor(p.orange), 1.2, Qt.PenStyle.DashLine)
+            thr_pen = QPen(QColor(p.archive_ink), 1.2, Qt.PenStyle.DashLine)
             painter.setPen(thr_pen)
             painter.drawLine(QPointF(2.0, thr_y), QPointF(w - 2.0, thr_y))
 
@@ -809,7 +952,8 @@ class TX6StereoMeterStrip(QFrame):
 
         self.tempo_button = FieldButton("", variant="pill", parent=self._header_box, palette=self._palette)
         self.tempo_button.setCheckable(True)
-        self.tempo_button.setFixedSize(26, 18)
+        self.tempo_button.setFixedSize(28, 24)
+        self.tempo_button.setAccessibleName(f"Tempo anchor Track {pair_index}")
         self.tempo_button.setIconSize(QSize(12, 12))
         self.tempo_button.setToolTip(
             f"Tempo anchor (metronome): click to detect BPM from Track {pair_index} (Ch {self._left_channel}-{self._right_channel})"
@@ -818,12 +962,15 @@ class TX6StereoMeterStrip(QFrame):
         hdr_layout.addWidget(self.tempo_button, 0)
 
         self.meter_canvas = _LEDMeterCanvas(self, palette=self._palette)
+        self.meter_canvas.setAccessibleName(f"Channels {self._left_channel}-{self._right_channel} level meters")
 
         self.peak_label = QLabel("-inf dB", self)
+        self.peak_label.setAccessibleName(f"Track {pair_index} peak level")
         self.peak_label.setFont(_mono_font(9.0, bold=False))
         self.peak_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.status_pill = QLabel("SILENT", self)
+        self.status_pill.setAccessibleName(f"Track {pair_index} activity")
         self.status_pill.setFont(_mono_font(8.5, bold=True))
         self.status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_pill.setFixedHeight(17)
@@ -832,6 +979,8 @@ class TX6StereoMeterStrip(QFrame):
         self.name_edit.setFont(_mono_font(8.5, bold=False))
         self.name_edit.setStyleSheet("padding: 2px 4px;")
         self.name_edit.setPlaceholderText(f"Rename Trk {pair_index}...")
+        self.name_edit.setAccessibleName(f"Track {pair_index} stem name")
+        self.pair_label.setBuddy(self.name_edit)
         self.name_edit.setToolTip(
             f"Stem name for Track {pair_index} (Ch {self._left_channel}-{self._right_channel}) — "
             "click to rename and press Enter; used for extracted WAV & stems.json"
@@ -859,23 +1008,26 @@ class TX6StereoMeterStrip(QFrame):
     def _rebuild_layout(self) -> None:
         while self._grid.count():
             self._grid.takeAt(0)
+        scale = get_field_font_scale()
+        self.tempo_button.setFixedSize(round(28 * scale), round(24 * scale))
+        self.status_pill.setFixedHeight(round(17 * scale))
 
         if self._compact:
             self._grid.setContentsMargins(6, 2, 6, 2)
             self._grid.setHorizontalSpacing(6)
             self._grid.setVerticalSpacing(1)
             self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            self.setMinimumHeight(38)
-            self.setMaximumHeight(40)
+            self.setMinimumHeight(round(38 * scale))
+            self.setMaximumHeight(round(40 * scale))
 
             self.meter_canvas.set_compact(True)
-            self.meter_canvas.setMinimumWidth(86)
+            self.meter_canvas.setMinimumWidth(round(86 * scale))
             self.meter_canvas.setMaximumWidth(16777215)
-            self.name_edit.setMinimumWidth(78)
+            self.name_edit.setMinimumWidth(round(78 * scale))
             self.name_edit.setMaximumWidth(16777215)
-            self.peak_label.setFixedWidth(54)
+            self.peak_label.setFixedWidth(round(54 * scale))
             self.peak_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.status_pill.setFixedWidth(44)
+            self.status_pill.setFixedWidth(round(44 * scale))
 
             self._grid.addWidget(self._header_box, 0, 0)
             self._grid.addWidget(self.name_edit, 1, 0)
@@ -892,7 +1044,7 @@ class TX6StereoMeterStrip(QFrame):
             self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
             self.setMinimumWidth(0)
             self.setMaximumWidth(16777215)
-            self.setMinimumHeight(210)
+            self.setMinimumHeight(round(210 * scale))
             self.setMaximumHeight(16777215)
 
             self.meter_canvas.set_compact(False)
@@ -958,6 +1110,16 @@ class TX6StereoMeterStrip(QFrame):
     def set_tempo_anchor(self, is_anchor: bool) -> None:
         self._is_tempo_anchor = bool(is_anchor)
         self._refresh_visuals()
+
+    def set_threshold_marker(self, threshold_db: float) -> None:
+        """Move only the threshold marker during an active slider drag."""
+        self._threshold_db = float(threshold_db)
+        self.meter_canvas.set_levels(
+            self._left_peak_dbfs,
+            self._right_peak_dbfs,
+            self._threshold_db,
+            available=self._available,
+        )
 
     def set_threshold_db(self, threshold_db: float) -> None:
         self._threshold_db = float(threshold_db)
@@ -1037,13 +1199,13 @@ class TX6StereoMeterStrip(QFrame):
         if self._has_audio:
             self.status_pill.setText("ACT" if self._compact else "ACTIVE")
             self.status_pill.setStyleSheet(
-                f"background-color: {p.green}; color: #FFFFFF; border-radius: 8px; padding: 1px 5px;"
+                f"background-color: {p.green}; color: {p.on_green}; border-radius: 8px; padding: 1px 5px;"
             )
         elif not self._is_digital_zero and self._peak_dbfs is not None:
             self.status_pill.setText("LOW" if self._compact else "NOISE")
             self.status_pill.setStyleSheet(
-                f"background-color: {p.surface}; color: {p.amber}; "
-                f"border: 1px solid {p.amber}; border-radius: 8px; padding: 1px 5px;"
+                f"background-color: {p.surface}; color: {p.warning_ink}; "
+                f"border: 1px solid {p.warning_ink}; border-radius: 8px; padding: 1px 5px;"
             )
         else:
             self.status_pill.setText("SIL" if self._compact else "SILENT")

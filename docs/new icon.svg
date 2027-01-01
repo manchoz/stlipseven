@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <!-- Center-aligned geometric split-T monogram -->
+  <path d="M 256 256 
+           H 768 
+           V 416 
+           H 592 
+           V 768 
+           H 431 
+           V 512 
+           L 560 384 
+           H 742 
+           V 282 
+           H 599 
+           L 457 416 
+           H 256 
+           Z 
+           M 458 520 
+           L 566 418 
+           V 741 
+           H 458 
+           Z" 
+        fill="#111111" 
+        fill-rule="evenodd" />
+</svg>

@@ -19,8 +19,9 @@ from .models import BackupFormat, DawTarget
 _VALID_DAWS: frozenset[str] = frozenset({"ableton", "logic", "both"})
 _VALID_PROFILES: frozenset[str] = frozenset({"default", "opxy"})
 _VALID_BACKUP_FORMATS: frozenset[str] = frozenset({"flac", "wv", "mka"})
-_VALID_THEMES: frozenset[str] = frozenset({"white", "black"})
+_VALID_THEMES: frozenset[str] = frozenset({"system", "white", "black"})
 _VALID_SOURCE_MODES: frozenset[str] = frozenset({"library", "tp7"})
+_VALID_TEXT_SCALES: frozenset[float] = frozenset({1.0, 1.25, 1.5, 2.0})
 
 
 def _coerce_source_mode(value: Any, default: str = "library") -> str:
@@ -100,6 +101,25 @@ def _coerce_threshold_db(value: Any, default: float = -70.0) -> float:
     return default
 
 
+def _coerce_text_scale(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 1.0
+    scaled = float(value)
+    return scaled if scaled in _VALID_TEXT_SCALES else 1.0
+
+
+def _coerce_window_dimension(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if 0 < value <= 16384 else 0
+
+
+def _coerce_font_family(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:128]
+
+
 @dataclass
 class StlipSevenConfig:
     """Validated user preferences shared across CLI and Field desktop UI."""
@@ -117,8 +137,12 @@ class StlipSevenConfig:
     # Field UI settings
     last_browse_dir: str = field(default_factory=_home_str)
     restore_output_dir: str = ""
-    theme: str = "white"
+    theme: str = "system"
     compact: bool = False
+    text_scale: float = 1.0
+    font_family: str = ""
+    window_width: int = 0
+    window_height: int = 0
     source_mode: str = "library"
     tp7_extended_view: bool = False
     align_grid: bool = True
@@ -146,8 +170,12 @@ class StlipSevenConfig:
             if isinstance(self.restore_output_dir, (str, Path))
             else ""
         )
-        self.theme = _coerce_choice(self.theme, _VALID_THEMES, "white")
+        self.theme = _coerce_choice(self.theme, _VALID_THEMES, "system")
         self.compact = _coerce_bool(self.compact, False)
+        self.text_scale = _coerce_text_scale(self.text_scale)
+        self.font_family = _coerce_font_family(self.font_family)
+        self.window_width = _coerce_window_dimension(self.window_width)
+        self.window_height = _coerce_window_dimension(self.window_height)
         self.source_mode = _coerce_source_mode(self.source_mode, "library")
         self.tp7_extended_view = _coerce_bool(self.tp7_extended_view, False)
         self.align_grid = _coerce_bool(self.align_grid, True)
@@ -171,6 +199,10 @@ class StlipSevenConfig:
             "restore_output_dir": self.restore_output_dir,
             "theme": self.theme,
             "compact": bool(self.compact),
+            "text_scale": float(self.text_scale),
+            "font_family": self.font_family,
+            "window_width": int(self.window_width),
+            "window_height": int(self.window_height),
             "source_mode": self.source_mode,
             "tp7_extended_view": bool(self.tp7_extended_view),
             "align_grid": bool(self.align_grid),
@@ -204,8 +236,12 @@ class StlipSevenConfig:
                 if isinstance(data.get("restore_output_dir"), (str, Path))
                 else ""
             ),
-            theme=_coerce_choice(data.get("theme"), _VALID_THEMES, "white"),
+            theme=_coerce_choice(data.get("theme"), _VALID_THEMES, "system"),
             compact=_coerce_bool(data.get("compact"), False),
+            text_scale=_coerce_text_scale(data.get("text_scale")),
+            font_family=_coerce_font_family(data.get("font_family")),
+            window_width=_coerce_window_dimension(data.get("window_width")),
+            window_height=_coerce_window_dimension(data.get("window_height")),
             source_mode=_coerce_source_mode(data.get("source_mode"), "library"),
             tp7_extended_view=_coerce_bool(data.get("tp7_extended_view"), False),
             align_grid=_coerce_bool(data.get("align_grid"), True),

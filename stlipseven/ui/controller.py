@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -30,7 +30,16 @@ from ..core import (
     restore_backup,
     scan_library_folder,
 )
-from ..models import BackupFormat, DawTarget, ProjectConfig, ProjectResult, TP7DeviceFile, WavAnalysis
+from ..models import (
+    BackupFormat,
+    CancellationToken,
+    DawTarget,
+    ProjectConfig,
+    ProjectResult,
+    TP7DeviceFile,
+    WavAnalysis,
+    cancellation_requested,
+)
 from ..mtp import (
     TP7MtpError,
     backup_tp7_recordings,
@@ -376,6 +385,19 @@ def _extract_conversion_options(params: Mapping[str, Any], state: UIStateSnapsho
     )
 
 
+@dataclass
+class BatchRetryState:
+    """Last batch parameters, failures, and the operation offered for retry."""
+
+    errors: dict[str, list[dict[str, str]]] = field(default_factory=dict)
+    params: dict[str, dict[str, Any]] = field(default_factory=dict)
+    operation: str | None = None
+
+
+class OperationCancelledError(Exception):
+    """Raised at a safe cooperative cancellation boundary."""
+
+
 class _StageProgressTracker:
     """Track stage transitions and emit clamped monotonic stage/progress events."""
 
@@ -386,15 +408,22 @@ class _StageProgressTracker:
         req_id: str,
         emit: Callable[[dict[str, Any]], dict[str, Any]],
         default_stage: StageKey = "connect",
+        cancel_event: CancellationToken | None = None,
     ) -> None:
         self.operation = operation
         self.req_id = req_id
         self.emit = emit
         self.default_stage = default_stage
+        self.cancel_event = cancel_event
         self.current_stage: StageKey = default_stage
         self.last_overall: float = 0.0
 
+    def _raise_if_cancelled(self) -> None:
+        if cancellation_requested(self.cancel_event):
+            raise OperationCancelledError("Operation cancelled")
+
     def on_stage(self, message: str) -> None:
+        self._raise_if_cancelled()
         self.current_stage = _classify_stage(message, default=self.default_stage)
         self.emit(
             UIStageEvent(
@@ -406,6 +435,7 @@ class _StageProgressTracker:
         )
 
     def on_progress(self, fraction: float) -> None:
+        self._raise_if_cancelled()
         value = float(fraction)
         if not math.isfinite(value):
             return
@@ -422,6 +452,7 @@ class _StageProgressTracker:
         )
 
     def ensure_complete(self) -> None:
+        self._raise_if_cancelled()
         if self.last_overall < 1.0:
             self.last_overall = 1.0
             self.emit(
@@ -448,6 +479,10 @@ class UIController:
     def cancel_current(self) -> None:
         """Signal cooperative cancellation for the currently running operation (e.g. library scan)."""
         self._cancel_event.set()
+
+    def clear_current_cancellation(self) -> None:
+        """Clear a late STOP at the UI worker boundary before another operation starts."""
+        self._cancel_event.clear()
 
     @property
     def analysis(self) -> WavAnalysis | None:
@@ -603,7 +638,16 @@ class UIController:
         req_id = cmd.request_id
         op = cmd.operation
         params = cmd.params
-        self._cancel_event.clear()
+        if cancellation_requested(self._cancel_event):
+            self._cancel_event.clear()
+            return _emit(
+                UIErrorEvent(
+                    operation=op,
+                    code="OPERATION_CANCELLED",
+                    message="Operation cancelled before it started.",
+                    request_id=req_id,
+                ).to_dict()
+            )
 
         try:
             if op == "scan_library":
@@ -641,8 +685,19 @@ class UIController:
             else:
                 raise ValueError(f"Unsupported operation: {op!r}")
 
+            if isinstance(data, dict) and cancellation_requested(self._cancel_event):
+                data["cancelled"] = True
             return _emit(UIResultEvent(operation=op, data=data, request_id=req_id).to_dict())
 
+        except OperationCancelledError as exc:
+            return _emit(
+                UIErrorEvent(
+                    operation=op,
+                    code="OPERATION_CANCELLED",
+                    message=str(exc),
+                    request_id=req_id,
+                ).to_dict()
+            )
         except NoActiveAudioTracksError as exc:
             return _emit(UIErrorEvent(operation=op, code="NO_ACTIVE_AUDIO_TRACKS", message=str(exc), request_id=req_id).to_dict())
         except FileNotFoundError as exc:
@@ -650,11 +705,14 @@ class UIController:
         except BackupError as exc:
             return _emit(UIErrorEvent(operation=op, code="BACKUP_ERROR", message=str(exc), request_id=req_id).to_dict())
         except TP7MtpError as exc:
-            return _emit(UIErrorEvent(operation=op, code="MTP_ERROR", message=str(exc), request_id=req_id).to_dict())
+            code = "OPERATION_CANCELLED" if cancellation_requested(self._cancel_event) else "MTP_ERROR"
+            return _emit(UIErrorEvent(operation=op, code=code, message=str(exc), request_id=req_id).to_dict())
         except (ValueError, TypeError, WavFormatError) as exc:
             return _emit(UIErrorEvent(operation=op, code="INVALID_ARGUMENT", message=str(exc), request_id=req_id).to_dict())
         except Exception as exc:  # noqa: BLE001
             return _emit(UIErrorEvent(operation=op, code="INTERNAL_ERROR", message=str(exc), request_id=req_id).to_dict())
+        finally:
+            self._cancel_event.clear()
 
     def _handle_scan_library(
         self,
@@ -680,7 +738,7 @@ class UIController:
         if _accepts_kwarg(scan_fn, "cancel_event"):
             scan_kwargs["cancel_event"] = self._cancel_event
         items = scan_fn(lib_dir, **scan_kwargs)
-        cancelled = self._cancel_event.is_set()
+        cancelled = cancellation_requested(self._cancel_event)
         item_dicts = [item.to_dict() if hasattr(item, "to_dict") else dict(item) for item in items]
         self.state.library_dir = str(lib_dir)
         self.state.library_items = item_dicts
@@ -807,7 +865,7 @@ class UIController:
         total = len(raw_paths)
         with prevent_idle_sleep("StlipSeven batch repack"):
             for idx, raw_p in enumerate(raw_paths, start=1):
-                if self._cancel_event.is_set():
+                if cancellation_requested(self._cancel_event):
                     break
                 src = Path(str(raw_p)).expanduser().resolve()
                 emit(
@@ -819,17 +877,25 @@ class UIController:
                     ).to_dict()
                 )
                 try:
-                    res = repack_fn(
-                        source_path=src,
-                        to_format=raw_fmt,
-                        output_dir=output_dir,
-                        force=force,
-                        delete_source=delete_source,
-                        threshold_db=threshold_db,
-                        include_silent=include_silent,
-                        profile=profile,
-                    )
-                    results.append(res.to_dict())
+                    kwargs: dict[str, Any] = {
+                        "source_path": src,
+                        "to_format": raw_fmt,
+                        "output_dir": output_dir,
+                        "force": force,
+                        "delete_source": delete_source,
+                        "threshold_db": threshold_db,
+                        "include_silent": include_silent,
+                        "profile": profile,
+                    }
+                    if _accepts_kwarg(repack_fn, "cancel_event"):
+                        kwargs["cancel_event"] = self._cancel_event
+                    res = repack_fn(**kwargs)
+                    entry = res.to_dict()
+                    if cancellation_requested(self._cancel_event):
+                        entry["cancelled"] = True
+                    results.append(entry)
+                except OperationCancelledError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     errors.append({"path": str(src), "error": str(exc)})
                 emit(
@@ -842,7 +908,7 @@ class UIController:
                     ).to_dict()
                 )
 
-        cancelled = self._cancel_event.is_set()
+        cancelled = cancellation_requested(self._cancel_event)
         emit(
             UIStageEvent(
                 operation="batch_repack",
@@ -894,7 +960,7 @@ class UIController:
         errors: list[dict[str, str]] = []
         total = len(raw_paths)
         for idx, raw_p in enumerate(raw_paths, start=1):
-            if self._cancel_event.is_set():
+            if cancellation_requested(self._cancel_event):
                 break
             src = Path(str(raw_p)).expanduser().resolve()
             emit(
@@ -926,7 +992,7 @@ class UIController:
                 ).to_dict()
             )
 
-        cancelled = self._cancel_event.is_set()
+        cancelled = cancellation_requested(self._cancel_event)
         emit(
             UIStageEvent(
                 operation="batch_extract",
@@ -972,6 +1038,8 @@ class UIController:
         analyze_fn = _resolve_callable(_core, "analyze_tp7_wav", analyze_tp7_wav, _ORIG_ANALYZE_TP7_WAV)
 
         def _on_progress(frac: float) -> None:
+            if cancellation_requested(self._cancel_event):
+                raise OperationCancelledError("Inspection cancelled")
             clamped = max(0.0, min(1.0, float(frac)))
             emit(
                 UIProgressEvent(
@@ -993,7 +1061,11 @@ class UIController:
         if _accepts_kwarg(analyze_fn, "on_progress"):
             kwargs["on_progress"] = _on_progress
 
+        if cancellation_requested(self._cancel_event):
+            raise OperationCancelledError("Inspection cancelled")
         analysis = analyze_fn(**kwargs)
+        if cancellation_requested(self._cancel_event):
+            raise OperationCancelledError("Inspection cancelled")
         self.cached_analysis = analysis
         payload = self._augment_analysis_dict(analysis, bpm=bpm, key=key)
 
@@ -1018,10 +1090,12 @@ class UIController:
         return payload
 
     def _handle_reapply_analysis(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        if cancellation_requested(self._cancel_event):
+            raise OperationCancelledError("Reanalysis cancelled")
         if "tempo_track" in params and params["tempo_track"] is None:
             self.state.tempo_track = None
 
-        return self.reapply_analysis(
+        result = self.reapply_analysis(
             threshold_db=params.get("threshold_db", self.state.threshold_db),
             profile=params.get("profile", self.state.profile),
             track_names=_param_lookup(params, "track_names", default=self.state.track_names),
@@ -1029,6 +1103,9 @@ class UIController:
             key=_param_lookup(params, "key", "key_override", default=self.state.key_override),
             tempo_track=params.get("tempo_track"),
         )
+        if cancellation_requested(self._cancel_event):
+            raise OperationCancelledError("Reanalysis cancelled")
+        return result
 
     def _handle_convert_wav(
         self,
@@ -1264,10 +1341,13 @@ class UIController:
             kwargs["on_stage"] = tracker.on_stage
         if _accepts_kwarg(repack_fn, "on_progress"):
             kwargs["on_progress"] = tracker.on_progress
+        if _accepts_kwarg(repack_fn, "cancel_event"):
+            kwargs["cancel_event"] = self._cancel_event
 
         result = repack_fn(**kwargs)
         tracker.ensure_complete()
         payload = result.to_dict()
+        payload["delete_source_requested"] = delete_source
         emit(
             UIStageEvent(
                 operation="repack_backup",
@@ -1405,7 +1485,9 @@ class UIController:
             _mtp, "get_last_tp7_storage_info", get_last_tp7_storage_info, _ORIG_GET_LAST_STORAGE_INFO
         )
 
-        tracker = _StageProgressTracker("tp7_list", req_id=req_id, emit=emit, default_stage="connect")
+        tracker = _StageProgressTracker(
+            "tp7_list", req_id=req_id, emit=emit, default_stage="connect", cancel_event=self._cancel_event
+        )
         list_kwargs: dict[str, Any] = {}
         if _accepts_kwarg(list_fn, "include_headers"):
             list_kwargs["include_headers"] = need_headers
@@ -1413,6 +1495,8 @@ class UIController:
             list_kwargs["on_stage"] = tracker.on_stage
         if _accepts_kwarg(list_fn, "on_progress"):
             list_kwargs["on_progress"] = tracker.on_progress
+        if _accepts_kwarg(list_fn, "cancel_event"):
+            list_kwargs["cancel_event"] = self._cancel_event
 
         files = list(list_fn(**list_kwargs))
         headers = hdr_fn() if need_headers else {}
@@ -1500,7 +1584,9 @@ class UIController:
         inspect_fn = _resolve_callable(
             _mtp, "inspect_tp7_wav_remote", inspect_tp7_wav_remote, _ORIG_INSPECT_TP7_WAV_REMOTE
         )
-        tracker = _StageProgressTracker("tp7_inspect", req_id=req_id, emit=emit, default_stage="connect")
+        tracker = _StageProgressTracker(
+            "tp7_inspect", req_id=req_id, emit=emit, default_stage="connect", cancel_event=self._cancel_event
+        )
         inspect_kwargs: dict[str, Any] = {
             "selector": selector,
             "peak": peak,
@@ -1511,6 +1597,8 @@ class UIController:
             inspect_kwargs["on_stage"] = tracker.on_stage
         if _accepts_kwarg(inspect_fn, "on_progress"):
             inspect_kwargs["on_progress"] = tracker.on_progress
+        if _accepts_kwarg(inspect_fn, "cancel_event"):
+            inspect_kwargs["cancel_event"] = self._cancel_event
         info = inspect_fn(**inspect_kwargs)
 
         tracker.ensure_complete()
@@ -1556,6 +1644,8 @@ class UIController:
         kwargs: dict[str, Any] = {"destination_dir": dest_dir, "selector": selector}
         if _accepts_kwarg(download_fn, "on_progress"):
             kwargs["on_progress"] = _on_progress
+        if _accepts_kwarg(download_fn, "cancel_event"):
+            kwargs["cancel_event"] = self._cancel_event
 
         with prevent_idle_sleep("StlipSeven TP-7 download"):
             local_path, tp7_file = download_fn(**kwargs)
@@ -1631,6 +1721,8 @@ class UIController:
             kwargs["on_progress"] = tracker.on_progress
         if _accepts_kwarg(backup_tp7_fn, "on_file_progress"):
             kwargs["on_file_progress"] = _on_file_progress
+        if _accepts_kwarg(backup_tp7_fn, "cancel_event"):
+            kwargs["cancel_event"] = self._cancel_event
 
         with prevent_idle_sleep("StlipSeven TP-7 backup"):
             results = backup_tp7_fn(**kwargs)

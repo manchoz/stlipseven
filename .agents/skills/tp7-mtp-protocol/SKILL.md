@@ -44,7 +44,8 @@ Use this checklist before modifying `stlipseven/mtp.py` or `tp7` CLI subcommands
 - **In the `LIBMTP_Get_File_To_File` fallback** (only if `GetPartialObject` is unsupported):
   - Always return `0` from the `CFUNCTYPE` progress callback.
   - Run `LIBMTP_Get_File_To_File` on a `daemon=True` worker thread while the main thread polls `done.wait(0.1)` so `SIGINT` is never blocked in C.
-  - If `KeyboardInterrupt` occurs while the fallback worker thread is still alive in C, set `_ACTIVE_CANCELLED_WORKER` so `cli.py` flushes stdio and exits via `os._exit(130)` without hanging at interpreter shutdown.
+  - The session opener is the sole `Release`/`Reset` owner. The fallback worker never calls either function; cooperative cancellation waits for `done` and `worker.join()` before staging cleanup and exactly one release by the opener.
+  - If `KeyboardInterrupt` occurs while the fallback worker is still alive in C, set `_ACTIVE_CANCELLED_WORKER`. The main thread must not release `dev` or unlink staging while the worker owns them; the worker attempts deferred staging cleanup after the driver returns. `cli.py` flushes stdio and exits via `os._exit(130)`, which may preempt that deferred cleanup.
   - Never call `LIBMTP_Reset_Device(dev)` followed by `LIBMTP_Release_Device(dev)` on the same `dev` handle, and never call `Release`/`Reset` from the main thread while the worker thread still owns `dev`.
 
 ## 6. Multi-File Selection & Byte-Level Batch Progress (`backup_tp7_recordings`)

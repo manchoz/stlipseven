@@ -67,6 +67,28 @@ class FieldPalette:
     reel_metal_light: str
     reel_metal_dark: str
     reel_cutout: str
+    on_orange: str
+    on_green: str
+    on_blue: str
+    orange_button_hover: str
+    orange_button_pressed: str
+    blue_button_hover: str
+    blue_button_pressed: str
+    info_ink: str
+    success_ink: str
+    warning_ink: str
+    archive_ink: str
+    error_ink: str
+    oled_info: str
+    oled_error: str
+    oled_edge: str
+    oled_badge_border: str
+    oled_badge_bg: str
+    oled_unlit: str
+    meter_well: str
+    meter_unlit: str
+    notice_amber_bg: str
+    notice_error_bg: str
     name: str = "white"
 
 
@@ -89,6 +111,28 @@ FIELD_WHITE = FieldPalette(
     reel_metal_light="#EAEAE7",
     reel_metal_dark="#B8B8B3",
     reel_cutout="#1E1F22",
+    on_orange="#141414",
+    on_green="#141414",
+    on_blue="#FFFFFF",
+    orange_button_hover="#FF521A",
+    orange_button_pressed="#F03700",
+    blue_button_hover="#1449D6",
+    blue_button_pressed="#103A9E",
+    info_ink="#1449D6",
+    success_ink="#067A38",
+    warning_ink="#92400E",
+    archive_ink="#B83200",
+    error_ink="#B91C1C",
+    oled_info="#60A5FA",
+    oled_error="#EF4444",
+    oled_edge="#26282E",
+    oled_badge_border="#34373E",
+    oled_badge_bg="#1A1C20",
+    oled_unlit="#1E2126",
+    meter_well="#DCDCD7",
+    meter_unlit="#C8C8C2",
+    notice_amber_bg="#FDF4DF",
+    notice_error_bg="#FCEAE8",
 )
 
 FIELD_BLACK = FieldPalette(
@@ -110,6 +154,28 @@ FIELD_BLACK = FieldPalette(
     reel_metal_light="#35363B",
     reel_metal_dark="#1D1E22",
     reel_cutout="#0B0B0D",
+    on_orange="#141414",
+    on_green="#141414",
+    on_blue="#141414",
+    orange_button_hover="#FF5A24",
+    orange_button_pressed="#F03D00",
+    blue_button_hover="#5492FF",
+    blue_button_pressed="#93B4FE",
+    info_ink="#60A5FA",
+    success_ink="#10B981",
+    warning_ink="#F59E0B",
+    archive_ink="#FF4500",
+    error_ink="#F87171",
+    oled_info="#3B82F6",
+    oled_error="#EF4444",
+    oled_edge="#26282E",
+    oled_badge_border="#34373E",
+    oled_badge_bg="#1A1C20",
+    oled_unlit="#1E2126",
+    meter_well="#101214",
+    meter_unlit="#24262B",
+    notice_amber_bg="#2B2418",
+    notice_error_bg="#2A181A",
 )
 
 
@@ -121,6 +187,33 @@ def get_palette(theme: str) -> FieldPalette:
     if normalized in ("black", "field_black", "field-black"):
         return FIELD_BLACK
     raise ValueError(f"Unsupported theme {theme!r}; expected 'white' or 'black'.")
+
+
+def _relative_luminance(color_hex: str) -> float:
+    """Return WCAG relative luminance for a #RRGGBB color."""
+    cleaned = color_hex.lstrip("#")
+    if len(cleaned) != 6:
+        raise ValueError(f"Expected a #RRGGBB color, got {color_hex!r}")
+    channels = [int(cleaned[index : index + 2], 16) / 255.0 for index in (0, 2, 4)]
+    linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def contrast_ratio(foreground: str, background: str) -> float:
+    """Return the WCAG contrast ratio between two #RRGGBB colors."""
+    high, low = sorted((_relative_luminance(foreground), _relative_luminance(background)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def readable_text_color(background: str) -> str:
+    """Choose dark or white text, preferring one that meets WCAG AA normal text."""
+    dark = "#141414"
+    white = "#FFFFFF"
+    if contrast_ratio(dark, background) >= 4.5:
+        return dark
+    if contrast_ratio(white, background) >= 4.5:
+        return white
+    return dark if contrast_ratio(dark, background) >= contrast_ratio(white, background) else white
 
 
 def db_to_meter_fraction(db: float | None, floor_db: float = -90.0) -> float:
@@ -135,19 +228,24 @@ def db_to_meter_fraction(db: float | None, floor_db: float = -90.0) -> float:
     return max(0.0, min(1.0, float(fraction)))
 
 
-def build_stylesheet(palette: FieldPalette, font_family: str | None = None) -> str:
+def build_stylesheet(
+    palette: FieldPalette,
+    font_family: str | None = None,
+    font_scale: float = 1.0,
+) -> str:
     """Generate the Qt stylesheet for a Field console surface."""
     p = palette
     font_stack = build_font_stack(font_family)
+    scale = max(0.5, min(3.0, float(font_scale)))
+
+    def fs(value: float) -> str:
+        return f"{value * scale:g}px"
+
     is_dark = p.name == "black"
     pressed_surface = "#2C2C32" if is_dark else "#DCDCD7"
     hover_surface = "#2A2A2F" if is_dark else "#E2E2DD"
     selection_bg = p.blue
-    selection_fg = "#FFFFFF"
-    orange_hover = "#FF5A24" if is_dark else "#FF521A"
-    orange_pressed = "#D93800" if is_dark else "#E03400"
-    blue_hover = "#5492FF" if is_dark else "#3370FF"
-    blue_pressed = "#2563EB" if is_dark else "#1449D6"
+    selection_fg = p.on_blue
     slider_groove = "#26262B" if is_dark else "#D4D4CE"
 
     return f"""
@@ -155,7 +253,7 @@ QMainWindow, QDialog, QWidget#FieldRoot {{
     background-color: {p.chassis};
     color: {p.ink};
     font-family: {font_stack};
-    font-size: 11px;
+    font-size: {fs(11)};
 }}
 
 QWidget {{
@@ -173,6 +271,24 @@ QFrame#FieldSurfaceBox {{
     background-color: {p.surface};
     border: 1px solid {p.hairline};
     border-radius: 2px;
+}}
+
+QFrame#FieldDeck[dragActive="true"] {{
+    background-color: {p.surface};
+    border: 2px solid {p.blue};
+}}
+
+QSplitter#FieldBodySplitter::handle {{
+    background-color: {p.hairline};
+}}
+
+QSplitter#FieldBodySplitter::handle:hover {{
+    background-color: {p.blue};
+}}
+
+QScrollArea#FieldAnalyzerScroll {{
+    background-color: {p.chassis};
+    border: none;
 }}
 
 QFrame#FieldHairlineH {{
@@ -195,32 +311,32 @@ QLabel {{
 }}
 
 QLabel#FieldBrandLabel {{
-    font-size: 12px;
+    font-size: {fs(12)};
     font-weight: 700;
     letter-spacing: 1px;
     color: {p.ink};
 }}
 
 QLabel#FieldSectionLabel {{
-    font-size: 10px;
+    font-size: {fs(10)};
     font-weight: 700;
     letter-spacing: 0.8px;
     color: {p.muted_ink};
 }}
 
 QLabel#FieldMutedLabel {{
-    font-size: 10px;
+    font-size: {fs(10)};
     color: {p.muted_ink};
 }}
 
 QLabel#FieldValueLabel {{
-    font-size: 11px;
+    font-size: {fs(11)};
     font-weight: 600;
     color: {p.ink};
 }}
 
 QLabel#FieldStatusHint {{
-    font-size: 10px;
+    font-size: {fs(10)};
     color: {p.muted_ink};
 }}
 
@@ -231,7 +347,7 @@ QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{
     border-radius: 2px;
     padding: 3px 6px;
     font-family: {font_stack};
-    font-size: 11px;
+    font-size: {fs(11)};
     selection-background-color: {selection_bg};
     selection-color: {selection_fg};
 }}
@@ -244,6 +360,16 @@ QLineEdit:disabled, QComboBox:disabled {{
     color: {p.muted_ink};
 }}
 
+QLineEdit#FieldReadOnlyPath {{
+    background-color: {p.panel};
+    color: {p.muted_ink};
+    border-style: dashed;
+}}
+
+QLineEdit#FieldReadOnlyPath:focus {{
+    border: 1px solid {p.hairline};
+}}
+
 QComboBox::drop-down {{
     border: none;
     width: 18px;
@@ -254,7 +380,7 @@ QComboBox QAbstractItemView {{
     color: {p.ink};
     border: 1px solid {p.hairline};
     selection-background-color: {p.blue};
-    selection-color: #FFFFFF;
+    selection-color: {p.on_blue};
     outline: 0;
 }}
 
@@ -290,6 +416,13 @@ QSlider::handle:horizontal:hover {{
     background: {p.surface};
 }}
 
+QPushButton:focus {{
+    outline-color: {p.blue};
+    outline-style: solid;
+    outline-width: {fs(2)};
+    outline-offset: {fs(2)};
+}}
+
 QPushButton[fieldVariant="default"] {{
     background-color: {p.surface};
     color: {p.ink};
@@ -297,7 +430,7 @@ QPushButton[fieldVariant="default"] {{
     border-radius: 2px;
     padding: 4px 9px;
     font-family: {font_stack};
-    font-size: 10px;
+    font-size: {fs(10)};
     font-weight: 600;
     letter-spacing: 0.4px;
 }}
@@ -319,24 +452,24 @@ QPushButton[fieldVariant="default"]:disabled {{
 
 QPushButton[fieldVariant="orange"] {{
     background-color: {p.orange};
-    color: #FFFFFF;
+    color: {p.on_orange};
     border: 1px solid {p.orange};
     border-radius: 2px;
     padding: 4px 11px;
     font-family: {font_stack};
-    font-size: 10px;
+    font-size: {fs(10)};
     font-weight: 700;
     letter-spacing: 0.5px;
 }}
 
 QPushButton[fieldVariant="orange"]:hover {{
-    background-color: {orange_hover};
-    border-color: {orange_hover};
+    background-color: {p.orange_button_hover};
+    border-color: {p.orange_button_hover};
 }}
 
 QPushButton[fieldVariant="orange"]:pressed {{
-    background-color: {orange_pressed};
-    border-color: {orange_pressed};
+    background-color: {p.orange_button_pressed};
+    border-color: {p.orange_button_pressed};
 }}
 
 QPushButton[fieldVariant="orange"]:disabled {{
@@ -347,24 +480,24 @@ QPushButton[fieldVariant="orange"]:disabled {{
 
 QPushButton[fieldVariant="blue"] {{
     background-color: {p.blue};
-    color: #FFFFFF;
+    color: {p.on_blue};
     border: 1px solid {p.blue};
     border-radius: 2px;
     padding: 4px 10px;
     font-family: {font_stack};
-    font-size: 10px;
+    font-size: {fs(10)};
     font-weight: 700;
     letter-spacing: 0.5px;
 }}
 
 QPushButton[fieldVariant="blue"]:hover {{
-    background-color: {blue_hover};
-    border-color: {blue_hover};
+    background-color: {p.blue_button_hover};
+    border-color: {p.blue_button_hover};
 }}
 
 QPushButton[fieldVariant="blue"]:pressed {{
-    background-color: {blue_pressed};
-    border-color: {blue_pressed};
+    background-color: {p.blue_button_pressed};
+    border-color: {p.blue_button_pressed};
 }}
 
 QPushButton[fieldVariant="blue"]:disabled {{
@@ -380,7 +513,7 @@ QPushButton[fieldVariant="pill"] {{
     border-radius: 9px;
     padding: 2px 8px;
     font-family: {font_stack};
-    font-size: 10px;
+    font-size: {fs(10)};
     font-weight: 600;
     letter-spacing: 0.4px;
 }}
@@ -396,6 +529,28 @@ QPushButton[fieldVariant="pill"]:checked {{
     border-color: {p.ink};
 }}
 
+QPushButton#FieldInlineInspect {{
+    background-color: {p.surface};
+    border: 1px solid {p.hairline};
+    border-radius: 2px;
+    padding: 1px;
+}}
+
+QPushButton#FieldInlineInspect:hover {{
+    background-color: {hover_surface};
+    border-color: {p.blue};
+}}
+
+QPushButton#FieldInlineInspect:pressed {{
+    background-color: {pressed_surface};
+    border-color: {p.ink};
+}}
+
+QPushButton#FieldInlineInspect:disabled {{
+    background-color: {p.surface};
+    border-color: {p.hairline};
+}}
+
 QTableWidget {{
     background-color: {p.surface};
     alternate-background-color: {p.panel};
@@ -404,8 +559,8 @@ QTableWidget {{
     border: 1px solid {p.hairline};
     border-radius: 2px;
     selection-background-color: {p.blue};
-    selection-color: #FFFFFF;
-    font-size: 10px;
+    selection-color: {p.on_blue};
+    font-size: {fs(10)};
 }}
 
 QHeaderView {{
@@ -427,7 +582,7 @@ QHeaderView::section {{
     border-right: 1px solid {p.hairline};
     border-bottom: 1px solid {p.hairline};
     padding: 4px 6px;
-    font-size: 9px;
+    font-size: {fs(9)};
     font-weight: 700;
     letter-spacing: 0.5px;
 }}
@@ -440,15 +595,15 @@ QScrollArea {{
 QScrollBar:vertical, QScrollBar:horizontal {{
     background: {p.chassis};
     border: none;
-    width: 8px;
-    height: 8px;
+    width: {fs(12)};
+    height: {fs(12)};
 }}
 
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
     background: {p.hairline};
     border-radius: 2px;
-    min-height: 20px;
-    min-width: 20px;
+    min-height: {fs(24)};
+    min-width: {fs(24)};
 }}
 
 QScrollBar::add-line, QScrollBar::sub-line {{
@@ -462,6 +617,6 @@ QToolTip {{
     border: 1px solid {p.hairline};
     padding: 3px 6px;
     font-family: {font_stack};
-    font-size: 10px;
+    font-size: {fs(10)};
 }}
 """
