@@ -1733,7 +1733,7 @@ class StlipSevenFieldWindow(QMainWindow):
         h_hdr = self.browser_table.horizontalHeader()
         if h_hdr is not None:
             h_hdr.setFont(_mono_font(9.0, bold=True))
-        self.oled.update()
+        self.oled.refresh_fonts()
         self.reel.update()
         self._update_repack_format_width()
         self._resize_browser_table_columns()
@@ -2137,19 +2137,23 @@ class StlipSevenFieldWindow(QMainWindow):
         _call(getattr(self, "library_browse_btn", None), "setEnabled", not is_busy)
         show_stop = active_fg
         stopping = show_stop and bool(getattr(self, "_cancel_requested", False))
-        scan_enabled = (not is_busy) or show_stop or active_operation == "tp7_status"
+        stop_button_name = (
+            "scan_tp7_btn" if str(active_operation or "").startswith("tp7") else "library_scan_btn"
+        )
         for button_name in ("library_scan_btn", "scan_tp7_btn"):
             button = getattr(self, button_name, None)
+            show_button_stop = show_stop and button_name == stop_button_name
+            scan_enabled = (not is_busy) or show_button_stop or active_operation == "tp7_status"
             _call(button, "setEnabled", scan_enabled)
             if button_name == "library_scan_btn":
-                label = ("STOPPING…" if stopping else "STOP") if show_stop else (
+                label = ("STOPPING…" if stopping else "STOP") if show_button_stop else (
                     "RESCAN" if getattr(self, "_library_items", None) else "SCAN"
                 )
             else:
-                label = ("STOPPING…" if stopping else "STOP") if show_stop else "SCAN TP-7"
+                label = ("STOPPING…" if stopping else "STOP") if show_button_stop else "SCAN TP-7"
             _call(button, "setText", label)
             _call(button, "set_active_accent", None)
-            _call(button, "set_variant", "orange" if show_stop else "blue")
+            _call(button, "set_variant", "orange" if show_button_stop else "blue")
         has_current = getattr(self, "_current_wav_path", None) is not None
         _call(getattr(self, "extract_btn", None), "setEnabled", (not is_busy) and has_current)
         selected_library = getattr(self, "_selected_library_paths", None)
@@ -2775,13 +2779,21 @@ class StlipSevenFieldWindow(QMainWindow):
 
     def _on_library_scan_or_stop_clicked(self) -> None:
         if self._busy and not self._quiet_status_poll:
-            self.stop_current_operation()
+            active_op = str(self._active_operation or "")
+            if active_op == "tp7_status":
+                self.scan_library()
+            elif not active_op.startswith("tp7"):
+                self.stop_current_operation()
         else:
             self.scan_library()
 
     def _on_tp7_scan_or_stop_clicked(self) -> None:
         if self._busy and not self._quiet_status_poll:
-            self.stop_current_operation()
+            active_op = str(self._active_operation or "")
+            if active_op == "tp7_status":
+                self.scan_tp7()
+            elif active_op.startswith("tp7"):
+                self.stop_current_operation()
         else:
             self.scan_tp7()
 

@@ -369,11 +369,13 @@ class OLEDStatusWidget(QWidget):
         self.stage_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.stage_label.setFont(_mono_font(9.5 if not compact else 8.5))
         self.stage_label.setText(self._stage_text)
+        self._sync_stage_label_style()
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Field operation status")
         self.setToolTip(self._stage_text)
         self._sync_accessible_description()
         self._update_size_constraints()
+        self._sync_stage_label()
 
     def _update_size_constraints(self) -> None:
         scale = get_field_font_scale()
@@ -402,23 +404,67 @@ class OLEDStatusWidget(QWidget):
         self.setAccessibleDescription(description)
         self.stage_label.setAccessibleDescription(self._stage_text)
 
-    def _place_stage_label(self, rect: QRectF) -> None:
+    def _stage_layout(self) -> tuple[QRectF, float]:
         scale = get_field_font_scale()
-        scaled = QRectF(rect.x() * scale, rect.y() * scale, rect.width() * scale, rect.height() * scale)
-        self.stage_label.setGeometry(scaled.toAlignedRect())
-        if self.stage_label.text() != self._stage_text:
-            self.stage_label.setText(self._stage_text)
+        width = float(self.width()) / scale
+        pad_x = 10.0
+        pct_w = 36.0 if self._compact else 40.0
+        stage_y = 41.0 if self._compact else 30.0
+        stage_h = 14.0 if self._compact else 17.0
+        min_stage_w = 40.0 if self._compact else 80.0
+        stage_rect = QRectF(
+            pad_x,
+            stage_y,
+            max(min_stage_w, width - pad_x * 2.0 - pct_w),
+            stage_h,
+        )
+        return stage_rect, pct_w
+
+    def _sync_stage_label_style(self) -> None:
+        self.stage_label.setStyleSheet(
+            f"background: transparent; color: {self._palette.oled_muted};"
+        )
+
+    def _sync_stage_label(self) -> None:
+        rect, _ = self._stage_layout()
+        scale = get_field_font_scale()
+        scaled = QRectF(
+            rect.x() * scale,
+            rect.y() * scale,
+            rect.width() * scale,
+            rect.height() * scale,
+        )
+        geometry = scaled.toAlignedRect()
+        if self.stage_label.geometry() != geometry:
+            self.stage_label.setGeometry(geometry)
+        metrics = QFontMetrics(self.stage_label.font())
+        visible_text = metrics.elidedText(
+            self._stage_text,
+            Qt.TextElideMode.ElideRight,
+            max(0, geometry.width()),
+        )
+        if self.stage_label.text() != visible_text:
+            self.stage_label.setText(visible_text)
+        if self.stage_label.toolTip() != self._stage_text:
             self.stage_label.setToolTip(self._stage_text)
-            self._sync_accessible_description()
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._sync_stage_label()
+
+    def refresh_fonts(self) -> None:
+        self.stage_label.setFont(_mono_font(8.5 if self._compact else 9.5))
+        self._update_size_constraints()
+        self._sync_stage_label()
+        self.update()
 
     def set_compact(self, compact: bool) -> None:
         self._compact = bool(compact)
-        self.stage_label.setFont(_mono_font(8.5 if compact else 9.5))
-        self._update_size_constraints()
-        self.update()
+        self.refresh_fonts()
 
     def set_palette(self, palette: FieldPalette) -> None:
         self._palette = palette
+        self._sync_stage_label_style()
         self.update()
 
     def set_status(
@@ -440,6 +486,7 @@ class OLEDStatusWidget(QWidget):
         self._accent_kind = accent
         self.setToolTip(raw_stage)
         self._sync_accessible_description()
+        self._sync_stage_label()
         self.set_progress(progress)
 
     def set_stage(self, stage_text: str, progress: float | None = None, accent: str | None = None) -> None:
@@ -447,6 +494,7 @@ class OLEDStatusWidget(QWidget):
         self._stage_text = _collapse_single_line(raw_stage)
         self.setToolTip(raw_stage)
         self._sync_accessible_description()
+        self._sync_stage_label()
         if accent is not None:
             self._accent_kind = accent
         if progress is not None:
@@ -599,13 +647,10 @@ class OLEDStatusWidget(QWidget):
             indeterminate = self._indeterminate and self._progress <= 0.05
             is_pulsing = indeterminate and not reduced_motion
             pct_str = "SCAN" if indeterminate else f"{int(round(self._progress * 100.0)):3d}%"
-            pct_w = 36.0
-            stage_rect = QRectF(pad_x, 41.0, max(40.0, w - pad_x * 2.0 - pct_w), 14.0)
-            self.stage_label.setStyleSheet(f"background: transparent; color: {p.oled_muted};")
-            self._place_stage_label(stage_rect)
+            stage_rect, pct_w = self._stage_layout()
             painter.setPen(accent)
             painter.drawText(
-                QRectF(w - pad_x - pct_w, 41.0, pct_w, 14.0),
+                QRectF(w - pad_x - pct_w, stage_rect.y(), pct_w, stage_rect.height()),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 pct_str,
             )
@@ -667,13 +712,10 @@ class OLEDStatusWidget(QWidget):
             indeterminate = self._indeterminate and self._progress <= 0.05
             is_pulsing = indeterminate and not reduced_motion
             pct_str = "SCAN" if indeterminate else f"{int(round(self._progress * 100.0)):3d}%"
-            pct_w = 40.0
-            stage_rect = QRectF(pad_x, 30.0, max(80.0, w - pad_x * 2.0 - pct_w), 17.0)
-            self.stage_label.setStyleSheet(f"background: transparent; color: {p.oled_muted};")
-            self._place_stage_label(stage_rect)
+            stage_rect, pct_w = self._stage_layout()
             painter.setPen(accent)
             painter.drawText(
-                QRectF(w - pad_x - pct_w, 30.0, pct_w, 17.0),
+                QRectF(w - pad_x - pct_w, stage_rect.y(), pct_w, stage_rect.height()),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 pct_str,
             )

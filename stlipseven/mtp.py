@@ -1109,10 +1109,12 @@ def list_tp7_wav_files_with_storage(
                             hdr_map[f.file_id] = parsed
                     if on_progress is not None:
                         on_progress(0.40 + 0.60 * (idx / total_files))
+            if cancellation_requested(cancel_event):
+                raise TP7MtpError("TP-7 listing cancelled")
+            if include_headers and files:
                 _LAST_HEADER_MAP = hdr_map
-            else:
-                if on_progress is not None:
-                    on_progress(1.0)
+            elif on_progress is not None:
+                on_progress(1.0)
             return files, storage
         finally:
             lib.LIBMTP_Release_Device(dev)

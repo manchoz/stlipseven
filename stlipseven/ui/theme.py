@@ -416,6 +416,13 @@ QSlider::handle:horizontal:hover {{
     background: {p.surface};
 }}
 
+QPushButton:focus {{
+    outline-color: {p.blue};
+    outline-style: solid;
+    outline-width: {fs(2)};
+    outline-offset: {fs(2)};
+}}
+
 QPushButton[fieldVariant="default"] {{
     background-color: {p.surface};
     color: {p.ink};

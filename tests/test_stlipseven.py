@@ -7173,6 +7173,65 @@ File ID: 105
         self.assertEqual(rel_mock.call_count, 2)
         self.assertEqual(mtp_sleep_mock.call_count, 2)
 
+    def test_mtp_listing_cancellation_rejects_partial_libmtp_results(self) -> None:
+        """A cancelled libmtp listing must not return or cache partial headers."""
+        import threading
+
+        import stlipseven.mtp as mtp_mod
+        from stlipseven.mtp import get_last_tp7_header_map, list_tp7_wav_files_with_storage
+
+        data_bytes = 4
+        wav_hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_bytes,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            2,
+            48000,
+            192000,
+            4,
+            16,
+            b"data",
+            data_bytes,
+        )
+        fake_files = [
+            mtp_mod.TP7DeviceFile(
+                file_id=file_id,
+                filename=f"{file_id}.wav",
+                folder_path="/recordings",
+                size_bytes=44 + data_bytes,
+                modified_timestamp=0,
+            )
+            for file_id in (101, 102)
+        ]
+        fake_storage = mtp_mod.TP7StorageInfo(total_bytes=128, free_bytes=64)
+        fake_lib = mock.MagicMock()
+        dev = object()
+        cancel_event = threading.Event()
+
+        def _cancel_after_first_header(*_args: object) -> bytes:
+            cancel_event.set()
+            return wav_hdr
+
+        with (
+            mock.patch.object(mtp_mod, "_load_libmtp", return_value=fake_lib),
+            mock.patch.object(mtp_mod, "_open_libmtp_device", return_value=dev),
+            mock.patch.object(mtp_mod, "_read_libmtp_storage_info", return_value=fake_storage),
+            mock.patch.object(mtp_mod, "_list_wav_files_via_lib", return_value=fake_files),
+            mock.patch.object(
+                mtp_mod, "_read_mtp_partial_bytes", side_effect=_cancel_after_first_header
+            ) as partial_mock,
+        ):
+            with self.assertRaisesRegex(TP7MtpError, "TP-7 listing cancelled"):
+                list_tp7_wav_files_with_storage(include_headers=True, cancel_event=cancel_event)
+
+        partial_mock.assert_called_once()
+        fake_lib.LIBMTP_Release_Device.assert_called_once_with(dev)
+        self.assertEqual(get_last_tp7_header_map(), {})
+
     def test_mtp_and_controller_granular_progress_and_datetime(self) -> None:
         """Verify granular on_stage/on_progress callbacks in MTP helpers and UIController tp7_list date_time."""
         import stlipseven.mtp as mtp_mod
@@ -7610,17 +7669,32 @@ File ID: 105
             win.library_filter_edit.clear()
             win._populate_library_table()
 
-            # Library scan button: SCAN -> STOP (enabled while scanning) -> RESCAN (when items loaded)
+            # Only the operation-owning scan button exposes STOP.
             self.assertEqual(win.library_scan_btn.text(), "SCAN")
             win._active_operation = "scan_library"
             win._set_busy(True)
             self.assertEqual(win.library_scan_btn.text(), "STOP")
             self.assertTrue(win.library_scan_btn.isEnabled())
+            self.assertEqual(win.scan_tp7_btn.text(), "SCAN TP-7")
+            self.assertFalse(win.scan_tp7_btn.isEnabled())
+            with mock.patch.object(win, "stop_current_operation") as stop:
+                win._on_tp7_scan_or_stop_clicked()
+                stop.assert_not_called()
             win.stop_current_operation()
             self.assertTrue(win._controller._cancel_event.is_set())
+            self.assertEqual(win.library_scan_btn.text(), "STOPPING…")
+            self.assertEqual(win.scan_tp7_btn.text(), "SCAN TP-7")
             win._active_operation = None
             win._set_busy(False)
             self.assertEqual(win.library_scan_btn.text(), "RESCAN")
+
+            win._active_operation = "batch_repack"
+            win._set_busy(True)
+            self.assertEqual(win.library_scan_btn.text(), "STOP")
+            self.assertEqual(win.scan_tp7_btn.text(), "SCAN TP-7")
+            self.assertFalse(win.scan_tp7_btn.isEnabled())
+            win._active_operation = None
+            win._set_busy(False)
 
             # Legacy DAW Export modal opens cleanly and owns ALIGN GRID / WARP / DAW buttons
             win.open_legacy_daw_dialog()
@@ -8205,6 +8279,10 @@ assert captured == [sys.argv], (captured, sys.argv)
             self.assertIn("font-size: 20px", scaled_qss)
             self.assertIn("width: 24px", scaled_qss)
             self.assertIn("QPushButton#FieldInlineInspect", scaled_qss)
+            self.assertIn("QPushButton:focus", scaled_qss)
+            self.assertIn(f"outline-color: {palette.blue}", scaled_qss)
+            self.assertIn("outline-width: 4px", scaled_qss)
+            self.assertIn("outline-offset: 4px", scaled_qss)
             svg = build_inspect_icon_svg(palette)
             self.assertEqual(svg.count("<path"), 5)
             self.assertNotIn("<circle", svg)
@@ -8293,6 +8371,19 @@ assert captured == [sys.argv], (captured, sys.argv)
                 win.oled.grab()
                 self.assertEqual(win.oled.stage_label.text(), "ACCESSIBLE TEST STATUS")
                 self.assertIn("ACCESSIBLE TEST STATUS", win.oled.accessibleDescription())
+                long_stage = ("LONG STAGE STATUS " * 20).strip()
+                win.oled.set_stage(long_stage)
+                win.oled.grab()
+                from PyQt6.QtGui import QFontMetrics
+
+                stage_label = win.oled.stage_label
+                stage_metrics = QFontMetrics(stage_label.font())
+                self.assertNotEqual(stage_label.text(), long_stage)
+                self.assertLessEqual(
+                    stage_metrics.horizontalAdvance(stage_label.text()),
+                    stage_label.width(),
+                )
+                self.assertIn(long_stage, stage_label.accessibleDescription())
                 win.meter_strips[0].meter_canvas.set_levels(-6.0, -9.0, -70.0)
                 self.assertIn("Left -6.0 dBFS", win.meter_strips[0].meter_canvas.accessibleDescription())
 
@@ -8572,12 +8663,22 @@ assert captured == [sys.argv], (captured, sys.argv)
                 win._busy = True
                 win._active_operation = "tp7_backup"
                 win._cancel_requested = False
+                with mock.patch.object(win, "stop_current_operation") as stop:
+                    win._on_library_scan_or_stop_clicked()
+                    stop.assert_not_called()
                 with mock.patch.object(win._controller, "cancel_current") as cancel:
                     win.stop_current_operation()
                     cancel.assert_called_once()
                 self.assertTrue(win._cancel_requested)
-                self.assertEqual(win.library_scan_btn.text(), "STOPPING…")
+                self.assertEqual(
+                    win.library_scan_btn.text(),
+                    "RESCAN" if win._library_items else "SCAN",
+                )
+                self.assertFalse(win.library_scan_btn.isEnabled())
+                self.assertEqual(win.library_scan_btn.variant, "blue")
                 self.assertEqual(win.scan_tp7_btn.text(), "STOPPING…")
+                self.assertTrue(win.scan_tp7_btn.isEnabled())
+                self.assertEqual(win.scan_tp7_btn.variant, "orange")
                 win._active_operation = None
                 win._set_busy(False)
                 self.assertFalse(win._cancel_requested)
