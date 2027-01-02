@@ -142,6 +142,9 @@ select.inp{padding:2px 4px}
 .row.ext{grid-template-columns:20px 58px minmax(0,1fr) 70px 106px 56px 48px 56px 52px}
 .actionbar{display:flex; align-items:center; gap:6px; padding:6px; flex-wrap:wrap; flex:none}
 .actionbar .fmt-label{font-size:9px; font-weight:700; letter-spacing:.5px; color:var(--muted)}
+.settingsbar{display:flex; align-items:center; gap:14px; padding:4px 6px; border-bottom:1px solid var(--hairline); flex-wrap:wrap; flex:none; background:var(--panel)}
+.setgroup{display:inline-flex; align-items:center; gap:5px; min-width:0}
+.setpath{font-size:10px; color:var(--muted); max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .statusline{padding:3px 8px 5px; font-size:10px; color:var(--muted); min-height:18px; flex:none}
 .statusline.err{color:var(--error)}
 .statusline.ok{color:var(--success)}
@@ -238,7 +241,7 @@ select.inp{padding:2px 4px}
 .vB .datecell{display:none}
 .vB .group-h{flex-wrap:wrap}
 .vB.rail .browser{width:46px}
-.vB.rail .browser .browser-top, .vB.rail .browser .colhead, .vB.rail .browser .rows, .vB.rail .browser .actionbar, .vB.rail .browser .statusline{display:none}
+.vB.rail .browser .browser-top, .vB.rail .browser .colhead, .vB.rail .browser .rows, .vB.rail .browser .settingsbar, .vB.rail .browser .actionbar, .vB.rail .browser .statusline{display:none}
 .vB .rail-label{writing-mode:vertical-rl; text-orientation:mixed; font-size:9px; font-weight:700; letter-spacing:1px; color:var(--muted); padding:8px 0; margin:0 auto; display:none; cursor:pointer}
 .vB .rail-label:hover{color:var(--ink)}
 .vB.rail .rail-label{display:block}
@@ -300,6 +303,7 @@ select.inp{padding:2px 4px}
 </head>
 <body>
 <div id="stage"><div id="app"></div></div>
+<input type="file" id="folder-picker" webkitdirectory directory multiple style="display:none" aria-hidden="true" tabindex="-1">
 <div id="modal-root"><div class="modal" id="modal"></div></div>
 <div id="proto-help"></div>
 <div id="proto-bar">
@@ -396,6 +400,8 @@ const S = {
   drawerOpen:false, rail:false,               // adaptive browser (A narrow / B always)
   tab:"analysis",                             // variant B inspector tabs
   details:false, filter:"",
+  libraryDir:"~/Field Recordings", backupFormat:".mka", repackFormat:".mka",
+  destDir:"~/Archives", stemsDir:"~/Stems", pickerTarget:null,
   ov:{},                                      // groupId → {working:{}, applied:{}} (#46: Recording-wide)
   remoteThr:{},                               // repId → dB, session-only spot reclassification (#45)
   deviceConnected:true,
@@ -531,7 +537,7 @@ function actionbarHtml(){
       ${actionBtn("backup", "Back up ({n})", "backup", {cls:"orange", emptyReason:"Back up applies to loose WAV rows — select one."})}
       <span class="fmt-label">FORMAT</span>
       <select class="inp" data-action="repack-format" title="Repack target format (selection only)" aria-label="Repack format">
-        <option>.mka</option><option>.tp7/</option><option>.wv</option>
+        ${[".mka",".tp7/",".wv"].map(f => `<option value="${f}" ${S.repackFormat===f?"selected":""}>${f}</option>`).join("")}
       </select>
       ${actionBtn("repack", "Repack ({n})", "repack", {emptyReason:"Repack converts between archives — select an .mka / .tp7/ / .wv row. Session archives cannot be repacked."})}
       ${actionBtn("restore", "Restore ({n})", "restore", {emptyReason:"Restore produces the original WAV from an archive — select an archive row."})}
@@ -569,12 +575,22 @@ function colheadHtml(opts={}){
   const extCells = S.details ? `<span class="rcell">ACTIVE</span><span class="rcell">BPM</span><span class="rcell">KEY</span><span class="rcell">DUR</span>` : "";
   return `<div class="row colhead${ext}">${cells}${extCells}</div>`;
 }
+function settingsbarHtml(){
+  const fmtSel = (action, cur, label) => `<select class="inp" data-action="${action}" aria-label="${label}" title="${label} — labelled dropdown, selection only; separate command buttons perform work">${[".mka",".tp7/",".wv"].map(f => `<option value="${f}" ${cur===f?"selected":""}>${f}</option>`).join("")}</select>`;
+  const lib = S.mode === "library" ? `<span class="setgroup"><span class="micro">SOURCE</span><span class="setpath" title="${esc(S.libraryDir)}">${esc(S.libraryDir)}</span><button class="btn small" data-action="choose-library" title="Choose the local folder to scan (demo rows are unchanged)">FOLDER…</button></span>` : "";
+  return `<div class="settingsbar" aria-label="Folder and output settings">
+    ${lib}
+    <span class="setgroup"><span class="micro">BACKUP FORMAT</span>${fmtSel("backup-format", S.backupFormat, "Backup format")}</span>
+    <span class="setgroup"><span class="micro">DESTINATION</span><span class="setpath" title="${esc(S.destDir)}">${esc(S.destDir)}</span><button class="btn small" data-action="choose-dest" title="Choose the destination folder for Back up / Repack / Restore / Pull">Choose…</button></span>
+  </div>`;
+}
 function browserHtml(opts={}){
   return `<section class="browser deck" aria-label="Recording browser">
     ${opts.railLabel ? `<div class="rail-label" data-action="toggle-rail" title="Expand browser">BROWSER</div>` : ""}
     ${toolbarHtml()}
     ${colheadHtml(opts)}
     <div class="rows" id="rows">${groupsHtml(opts)}</div>
+    ${settingsbarHtml()}
     ${actionbarHtml()}
     ${statuslineHtml()}
   </section>`;
@@ -731,7 +747,7 @@ function outputHtml(rep){
   const dis = dirty || !!S.op;
   return `<div class="section-label">OUTPUT — PRIMARY ONLY</div>
     <div class="output-rows">
-      <div class="orow"><span class="micro">STEMS OUTPUT</span><input class="inp" value="~/Stems" style="flex:1; min-width:120px" aria-label="Stems output directory"><button class="btn">Choose…</button></div>
+      <div class="orow"><span class="micro">STEMS OUTPUT</span><input class="inp" value="${esc(S.stemsDir)}" readonly style="flex:1; min-width:120px" aria-label="Stems output directory"><button class="btn" data-action="choose-stems">Choose…</button></div>
       <div class="orow">
         <button class="btn orange" data-action="extract" ${dis?"disabled":""} title="${esc(disReason)}">Extract stems</button>
         <button class="btn blue" data-action="export" ${dis || session ? "disabled" : ""} title="${session?"Export DAW is unsupported for session archives.":esc(disReason)}">Export DAW</button>
@@ -1040,7 +1056,13 @@ function doBatch(kind, reps, title, phase){
     items: batchItems(reps, phase, demoScript),
     note: () => armedDelete ? "Originals deleted only after each target verified (demo); the modifier auto-disarmed." :
       kind === "restore" && reps.some(r => r.kind === "SESSION") ? "Session archive Restore produced a per-track folder — not bit-exact, never overwriting." : "",
-    onDone:() => setStatus(`${title} finished — ${S.result.summary}.`, "ok")});
+    onDone:() => {
+      const dest = kind === "backup" ? ` → ${S.destDir} (${S.backupFormat})`
+        : kind === "repack" ? ` → ${S.destDir} (${S.repackFormat})`
+        : (kind === "restore" || kind === "pull") ? ` → ${S.destDir}`
+        : kind === "extract-batch" ? ` → ${S.stemsDir}` : "";
+      setStatus(`${title} finished — ${S.result.summary}${dest}.`, "ok");
+    }});
   if (armedDelete){
     confirmModal({
       title:`Delete originals after verified ${title}?`,
@@ -1094,7 +1116,7 @@ function doPull(){
     ] : [],
     onDone:(items) => {
       items.forEach((it, i) => { if (it.outcome === "Completed") addPulledLocal(reps[i]); });
-      setStatus(`Pull finished — ${S.result.summary}. Stayed in TP-7 mode; Selection and Primary preserved. Pulled WAVs wait as local rows.`, "ok");
+      setStatus(`Pull finished — ${S.result.summary} → ${S.destDir}. Stayed in TP-7 mode; Selection and Primary preserved. Pulled WAVs wait as local rows.`, "ok");
     }});
 }
 function doApply(){
@@ -1114,7 +1136,7 @@ function doSimplePrimaryOp(kind){
   const label = kind === "extract" ? "Extract stems" : "Export DAW";
   startOp({kind, title:label,
     items:[{phase:label, name:rep.name, bytes:true, size: kind === "extract" ? 2.4e8 : 2e6, script:"Completed"}],
-    onDone:() => setStatus(`${label} completed for ${rep.name} — consumed Applied overrides; source bytes untouched.`, "ok")});
+    onDone:() => setStatus(`${label} completed for ${rep.name} → ${kind === "extract" ? S.stemsDir : S.destDir} — consumed Applied overrides; source bytes untouched.`, "ok")});
 }
 
 /* ----- confirm modal ----- */
@@ -1127,6 +1149,25 @@ function confirmModal({title, body, confirmLabel, danger, onConfirm}){
   root.querySelector('[data-modal="cancel"]').onclick = () => root.classList.remove("open");
   root.querySelector('[data-modal="ok"]').onclick = () => { root.classList.remove("open"); onConfirm(); };
 }
+
+/* ----- folder pickers (real native directory chooser; demo data unchanged) ----- */
+function pickFolder(target){
+  S.pickerTarget = target;
+  const inp = document.getElementById("folder-picker");
+  inp.value = "";
+  inp.click();
+}
+document.getElementById("folder-picker").addEventListener("change", (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  const name = (f.webkitRelativePath || "").split("/")[0] || f.name;
+  const label = {library:"Source folder", dest:"Destination", stems:"Stems output"}[S.pickerTarget] || "Folder";
+  if (S.pickerTarget === "library") S.libraryDir = "~/" + name;
+  else if (S.pickerTarget === "dest") S.destDir = "~/" + name;
+  else if (S.pickerTarget === "stems") S.stemsDir = "~/" + name;
+  setStatus(`${label} set to ~/${name} — demo rows and outputs are unchanged.`, "ok");
+  render();
+});
 
 /* ============================================================
    Events (delegated)
@@ -1177,6 +1218,9 @@ document.addEventListener("click", (e) => {
       render(); break;
     }
     case "scan": doScan(); break;
+    case "choose-library": pickFolder("library"); break;
+    case "choose-dest": pickFolder("dest"); break;
+    case "choose-stems": pickFolder("stems"); break;
     case "details": S.details = !S.details; render(); break;
     case "toggle-drawer": S.drawerOpen = !S.drawerOpen; if (S.drawerOpen) S.rail = false; render(); break;
     case "toggle-rail": S.rail = !S.rail; if (S.rail) S.drawerOpen = false; render(); break;
@@ -1194,7 +1238,7 @@ document.addEventListener("click", (e) => {
     case "backup-all": {
       const all = tp7Groups.flatMap(g => g.reps);
       confirmModal({title:`Back up all ${all.length} remote representations?`,
-        body:`<p>Explicit All scope — independent of Selection. Streams every TP-7 remote row to verified local archives in <b>~/Archives</b>.</p><p class="muted" style="margin-top:6px">Multi-item Pull preflight refuses the whole batch on any destination collision and writes nothing.</p>`,
+        body:`<p>Explicit All scope — independent of Selection. Streams every TP-7 remote row to verified local archives in <b>${esc(S.destDir)}</b> as <b>${esc(S.backupFormat)}</b> (change both in the settings bar above the action row).</p><p class="muted" style="margin-top:6px">Multi-item Pull preflight refuses the whole batch on any destination collision and writes nothing.</p>`,
         confirmLabel:`Back up all (${all.length})`, onConfirm:() => doBatch("backup", all, "Back up all", "Back up")});
       break;
     }
@@ -1298,6 +1342,16 @@ document.addEventListener("input", (e) => {
 });
 document.addEventListener("change", (e) => {
   const t = e.target;
+  if (t.dataset && t.dataset.action === "backup-format"){
+    S.backupFormat = t.value;
+    setStatus(`Backup format set to ${t.value} — consumed by Back up in both modes.`);
+    render(); return;
+  }
+  if (t.dataset && t.dataset.action === "repack-format"){
+    S.repackFormat = t.value;
+    setStatus(`Repack target format set to ${t.value}.`);
+    return;
+  }
   if (t.dataset && t.dataset.field){
     const rep = curPrimary();
     if (!rep || rep.remote) return;
@@ -1376,7 +1430,8 @@ $("#proto-help").innerHTML = `<b>Things to try</b> (behavior decided in #41–#4
 · Switch <b>LOCAL FOLDER / TP-7 USB</b>: Selection clears; each mode remembers its own Primary. Inspect a remote row for the <b>spot-sample</b> snapshot; try <b>Pull &amp; extract</b> (composed stages) and the <b>Device:</b> toggle for the stale-snapshot state.<br>
 · <b>Group headers</b> (A/B) are display-only — click collapses. Variant C uses flat rows with group chips instead.<br>
 · Width presets <b>1120 / 740 / 500</b> (or resize the window): A collapses the browser to an overlay drawer, B always uses a drawer/rail, C is vertical-first.<br>
-· <b>Theme</b> and <b>Motion</b> toggles: Reduce Motion replaces the indeterminate chase with a static segmented pattern — no spinning reel anywhere (retired per #47).`;
+· <b>Theme</b> and <b>Motion</b> toggles: Reduce Motion replaces the indeterminate chase with a static segmented pattern — no spinning reel anywhere (retired per #47).<br>
+· <b>Folders &amp; formats:</b> the settings bar above the action row holds <b>SOURCE</b> (FOLDER… opens a real folder picker; demo rows stay canned), <b>BACKUP FORMAT</b> (.mka / .tp7/ / .wv — consumed by Back up), and <b>DESTINATION</b> (Choose… — used by Back up / Repack / Restore / Pull; stems go to STEMS OUTPUT in the right pane). Where these settings should live in the unified workspace is an open layout question — tell me what feels right.`;
 
 /* ============================================================
    Init
@@ -1452,6 +1507,12 @@ function runDemo(d){
     /* Single synthetic click: verifies surgical selection + actionbar relabel. */
     const row = document.querySelector('.row[data-rep="r1"]');
     if (row) row.dispatchEvent(new MouseEvent("click", {bubbles:true}));
+  } else if (d === "dest"){
+    /* Settings bar with chosen folders/formats (native pickers can't run headless). */
+    S.libraryDir = "/Volumes/Field/Inbox"; S.destDir = "/Volumes/Field/Archives";
+    S.backupFormat = ".tp7/"; S.repackFormat = ".wv"; S.stemsDir = "/Volumes/Field/Stems";
+    setStatus("Source folder set to /Volumes/Field/Inbox — demo rows and outputs are unchanged.", "ok");
+    render();
   }
 }
 </script>
