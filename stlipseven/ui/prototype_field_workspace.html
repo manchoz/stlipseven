@@ -1,0 +1,1406 @@
+<!DOCTYPE html>
+<!--
+  PROTOTYPE — THROWAWAY. Not production UI. Branch: prototype/field-workspace (never merged).
+  Question (wayfinder ticket #48): How should the unified adaptive dual-pane Field workspace look and behave?
+  Three structurally different variants of the same decided behavior set (#41–#47), switchable below.
+  Open stlipseven/ui/prototype_field_workspace.html in a browser. ?variant=A|B|C, arrow keys cycle.
+  Field identity tokens copied from stlipseven/ui/theme.py (FIELD_WHITE / FIELD_BLACK) and DESIGN.md.
+-->
+<html lang="en" data-theme="white" data-motion="full">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE — Field workspace (throwaway)</title>
+<style>
+/* ---------- Field tokens (from stlipseven/ui/theme.py) ---------- */
+:root{
+  --stack:"Menlo","Monaco","Consolas","DejaVu Sans Mono",monospace;
+  --chassis:#E6E6E3; --panel:#F4F4F1; --surface:#EAEAE6; --ink:#141414; --muted:#5C5C58;
+  --hairline:#C4C4BF; --orange:#FF3B00; --blue:#1A5CFF; --green:#00A846; --amber:#F59E0B; --red:#DC2626;
+  --on-orange:#141414; --on-blue:#FFFFFF; --on-red:#FFFFFF;
+  --info:#1449D6; --success:#067A38; --warning:#92400E; --archive:#B83200; --error:#B91C1C;
+  --oled-bg:#0E1012; --oled-fg:#F4F4F0; --oled-muted:#8E9299; --oled-edge:#26282E;
+  --oled-info:#60A5FA; --oled-error:#EF4444; --oled-unlit:#1E2126;
+  --meter-well:#DCDCD7; --meter-unlit:#C8C8C2;
+  --notice-amber-bg:#FDF4DF; --notice-error-bg:#FCEAE8;
+  --hover:#E2E2DD; --pressed:#DCDCD7;
+}
+html[data-theme="black"]{
+  --chassis:#121214; --panel:#1A1A1D; --surface:#232327; --ink:#F2F2F0; --muted:#8E8E93;
+  --hairline:#2E2E33; --orange:#FF4500; --blue:#3B82F6; --green:#10B981; --amber:#F59E0B; --red:#EF4444;
+  --on-orange:#141414; --on-blue:#141414; --on-red:#141414;
+  --info:#60A5FA; --success:#10B981; --warning:#F59E0B; --archive:#FF4500; --error:#F87171;
+  --oled-bg:#090A0B; --oled-fg:#F6F6F4; --oled-muted:#7C8088;
+  --oled-info:#3B82F6; --oled-error:#EF4444;
+  --meter-well:#101214; --meter-unlit:#24262B;
+  --notice-amber-bg:#2B2418; --notice-error-bg:#2A181A;
+  --hover:#2A2A2F; --pressed:#2C2C32;
+}
+*{box-sizing:border-box; margin:0; padding:0}
+html,body{height:100%}
+body{
+  background:var(--chassis); color:var(--ink);
+  font:11px/1.45 var(--stack);
+  display:flex; flex-direction:column; align-items:center;
+  padding:14px 14px 64px;
+}
+::selection{background:var(--blue); color:var(--on-blue)}
+button{font-family:var(--stack); cursor:pointer}
+button:focus-visible, input:focus-visible, select:focus-visible{outline:2px solid var(--blue); outline-offset:2px}
+html[data-motion="reduced"] *{transition:none !important; animation:none !important; scroll-behavior:auto !important}
+
+/* ---------- Stage (width-controlled, container for adaptive queries) ---------- */
+#stage{width:1120px; max-width:100%; height:min(740px, calc(100vh - 110px)); container-type:inline-size; position:relative}
+#app{height:100%}
+.app{height:100%; display:flex; flex-direction:column; gap:8px}
+.app > *{min-width:0}
+
+/* ---------- Hardware primitives ---------- */
+.deck{background:var(--panel); border:1px solid var(--hairline); border-radius:3px}
+.micro{font-size:9px; font-weight:700; letter-spacing:.5px; color:var(--muted)}
+.section-label{font-size:10px; font-weight:700; letter-spacing:.8px; color:var(--muted); margin:10px 0 4px}
+.muted{color:var(--muted)}
+.btn{
+  background:var(--surface); color:var(--ink); border:1px solid var(--hairline); border-radius:2px;
+  padding:4px 9px; font-size:10px; font-weight:600; letter-spacing:.4px;
+}
+.btn:hover:not(:disabled){background:var(--hover); border-color:var(--muted)}
+.btn:active:not(:disabled){background:var(--pressed); border-color:var(--ink)}
+.btn:disabled{color:var(--muted); border-color:var(--hairline); cursor:not-allowed}
+.btn.orange{background:var(--orange); border-color:var(--orange); color:var(--on-orange); font-weight:700; letter-spacing:.5px}
+.btn.orange:hover:not(:disabled){filter:brightness(1.08)}
+.btn.orange:disabled{background:var(--surface); border-color:var(--hairline); color:var(--muted); filter:none}
+.btn.blue{background:var(--blue); border-color:var(--blue); color:var(--on-blue); font-weight:700; letter-spacing:.5px}
+.btn.blue:disabled{background:var(--surface); border-color:var(--hairline); color:var(--muted)}
+.btn.pill{border-radius:9px; padding:2px 8px}
+.btn.pill.checked{background:var(--ink); color:var(--panel); border-color:var(--ink)}
+.btn.armed{background:var(--red); border-color:var(--red); color:var(--on-red); font-weight:700}
+.btn.small{padding:1px 6px; font-size:9px}
+.seg-ctl{display:inline-flex; border:1px solid var(--hairline); border-radius:2px; overflow:hidden}
+.seg-ctl button{background:var(--surface); color:var(--muted); border:none; border-right:1px solid var(--hairline); padding:4px 10px; font-size:10px; font-weight:700; letter-spacing:.5px}
+.seg-ctl button:last-child{border-right:none}
+.seg-ctl button.on{background:var(--ink); color:var(--panel)}
+.inp{background:var(--surface); color:var(--ink); border:1px solid var(--hairline); border-radius:2px; padding:3px 6px; font:11px var(--stack)}
+.inp:focus{border-color:var(--blue); outline:none}
+.inp:disabled{color:var(--muted)}
+select.inp{padding:2px 4px}
+.badge{display:inline-block; font-size:9px; font-weight:700; letter-spacing:.5px; padding:1px 5px; border-radius:9px; border:1px solid var(--hairline); color:var(--muted); vertical-align:middle}
+.badge.set{color:var(--orange); border-color:var(--orange)}
+.badge.primary{background:var(--orange); border-color:var(--orange); color:var(--on-orange)}
+.badge.dirty{background:var(--notice-amber-bg); color:var(--warning); border-color:var(--warning)}
+.badge.chip{background:var(--surface)}
+.kpill{display:inline-block; font-size:9px; font-weight:700; letter-spacing:.5px; padding:1px 6px; border-radius:9px; border:1px solid var(--hairline); white-space:nowrap}
+.k-WAV{background:var(--surface); color:var(--ink)}
+.k-MKA{background:color-mix(in srgb, var(--info) 14%, var(--panel)); color:var(--info); border-color:color-mix(in srgb, var(--info) 40%, var(--hairline))}
+.k-TP7{background:color-mix(in srgb, var(--success) 14%, var(--panel)); color:var(--success); border-color:color-mix(in srgb, var(--success) 40%, var(--hairline))}
+.k-WV{background:color-mix(in srgb, var(--archive) 12%, var(--panel)); color:var(--archive); border-color:color-mix(in srgb, var(--archive) 40%, var(--hairline))}
+.k-SESSION{background:color-mix(in srgb, var(--amber) 16%, var(--panel)); color:var(--warning); border-color:color-mix(in srgb, var(--amber) 45%, var(--hairline))}
+.k-REMOTE{background:transparent; color:var(--info); border-color:var(--info)}
+.anno{font-size:9px; font-weight:600; padding:0 5px; border-radius:9px; border:1px solid var(--hairline); color:var(--muted); white-space:nowrap; display:inline-flex; align-items:center; gap:3px}
+.anno.on-tp7{color:var(--info); border-color:var(--info)}
+.anno.already-local{color:var(--success); border-color:var(--success)}
+.anno.dup{color:var(--warning); border-color:var(--warning)}
+.anno.warn{color:var(--error); border-color:var(--error)}
+
+/* ---------- Header ---------- */
+.hdr{display:flex; align-items:center; gap:10px; padding:6px 10px; flex:none; flex-wrap:wrap}
+.brand{display:flex; align-items:center; gap:8px; font-size:12px; font-weight:700; letter-spacing:1px; white-space:nowrap}
+.brand .sub{font-size:9px; color:var(--muted); letter-spacing:.8px; font-weight:700}
+.hdr .spacer{flex:1}
+.conn-pill{display:inline-flex; align-items:center; gap:5px; font-size:9px; font-weight:700; letter-spacing:.5px; padding:2px 8px; border-radius:9px; border:1px solid var(--hairline); color:var(--muted)}
+.conn-pill .dot{width:7px; height:7px; border-radius:50%; background:var(--meter-unlit)}
+.conn-pill.on{color:var(--success); border-color:var(--success)}
+.conn-pill.on .dot{background:var(--green)}
+
+/* ---------- Browser ---------- */
+.browser{display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden}
+.browser-top{display:flex; align-items:center; gap:6px; padding:6px; border-bottom:1px solid var(--hairline); flex-wrap:wrap; flex:none}
+.rows{flex:1; overflow:auto; min-height:0; background:var(--surface); border-bottom:1px solid var(--hairline)}
+.group-h{display:flex; align-items:center; gap:6px; padding:3px 6px; background:var(--panel); border-bottom:1px solid var(--hairline); cursor:pointer; user-select:none; position:sticky; top:0; z-index:1}
+.group-h:hover{background:var(--hover)}
+.group-h .gname{font-size:10px; font-weight:700; letter-spacing:.4px; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.group-h .gchips{margin-left:auto; display:flex; gap:4px; align-items:center; flex:none}
+.chev{transition:transform .12s ease-out; flex:none}
+.chev.closed{transform:rotate(-90deg)}
+.row{display:grid; grid-template-columns:20px 58px minmax(0,1fr) 70px 106px; gap:6px; align-items:center; padding:3px 6px 3px 14px; border:1px solid transparent; border-bottom-color:var(--hairline); cursor:default}
+.row:hover{background:var(--hover)}
+.row.selected{background:var(--blue); color:var(--on-blue)}
+.row.selected .rname, .row.selected .rcell{color:var(--on-blue)}
+.row.primary{border-color:var(--orange)}
+.colhead{background:var(--panel); cursor:default; padding-top:2px; padding-bottom:2px; flex:none; border-bottom:1px solid var(--hairline)}
+.colhead:hover{background:var(--panel)}
+.colhead span{font-size:9px; font-weight:700; letter-spacing:.5px; color:var(--muted)}
+.colhead .rcell{color:var(--muted)}
+.row .rname{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:flex; gap:5px; align-items:center; min-width:0}
+.row .rname .nm{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.row .rcell{font-size:10px; color:var(--muted); text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.row.selected .rcell{color:var(--on-blue)}
+.row .inspect-btn{background:none; border:none; padding:0; display:flex; opacity:.55}
+.row .inspect-btn:hover{opacity:1}
+.row.selected .inspect-btn{opacity:1}
+.row.selected .inspect-btn svg path{stroke:var(--on-blue)}
+.row.ext{grid-template-columns:20px 58px minmax(0,1fr) 70px 106px 56px 48px 56px 52px}
+.actionbar{display:flex; align-items:center; gap:6px; padding:6px; flex-wrap:wrap; flex:none}
+.actionbar .fmt-label{font-size:9px; font-weight:700; letter-spacing:.5px; color:var(--muted)}
+.statusline{padding:3px 8px 5px; font-size:10px; color:var(--muted); min-height:18px; flex:none}
+.statusline.err{color:var(--error)}
+.statusline.ok{color:var(--success)}
+
+/* ---------- Inspector ---------- */
+.inspector{display:flex; flex-direction:column; min-height:0; min-width:0; overflow:hidden}
+.insp-head{padding:8px 10px; border-bottom:1px solid var(--hairline); flex:none}
+.insp-head .ptitle{display:flex; align-items:center; gap:6px; font-size:12px; font-weight:700; flex-wrap:wrap}
+.insp-head .ppath{font-size:9px; color:var(--muted); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.insp-body{flex:1; overflow:auto; padding:0 10px 10px; min-height:0}
+.empty-state{flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; color:var(--muted); text-align:center; padding:20px}
+.empty-state .big{font-size:12px; font-weight:700; color:var(--ink); letter-spacing:.5px}
+.measure-grid{display:grid; grid-template-columns:repeat(auto-fill, minmax(140px,1fr)); gap:4px 12px; padding:4px 0}
+.measure-grid .m{display:flex; justify-content:space-between; gap:8px; border-bottom:1px dotted var(--hairline); padding:1px 0; align-items:baseline}
+.measure-grid .m .k{font-size:9px; font-weight:700; letter-spacing:.5px; color:var(--muted); flex:none}
+.measure-grid .m .v{font-size:11px; font-weight:600; text-align:right; overflow-wrap:anywhere; min-width:0}
+.meters{display:grid; grid-template-columns:repeat(6, minmax(64px,1fr)); gap:6px; padding:6px 0}
+.meter{border:1px solid var(--hairline); border-radius:2px; background:var(--meter-well); padding:4px; display:flex; flex-direction:column; gap:3px; min-width:0}
+.meter .mh{display:flex; justify-content:space-between; align-items:center; gap:4px}
+.meter .mn{font-size:9px; font-weight:700; letter-spacing:.4px; color:var(--ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.seg{display:flex; gap:2px}
+.seg i{flex:1; height:9px; background:var(--meter-unlit); border-radius:1px; min-width:2px}
+.seg i.on{background:var(--green)}
+.seg i.hot{background:var(--red)}
+.meter .mv{font-size:9px; color:var(--muted); display:flex; justify-content:space-between; gap:4px}
+.act-pill{font-size:8px; font-weight:700; letter-spacing:.4px; padding:0 4px; border-radius:9px; border:1px solid var(--hairline); color:var(--muted)}
+.act-pill.active{color:var(--success); border-color:var(--success)}
+.field-row{display:grid; grid-template-columns:118px minmax(0,1fr) auto; gap:6px; align-items:center; padding:3px 0; border-bottom:1px dotted var(--hairline)}
+.field-row .fl{font-size:10px; font-weight:600; color:var(--ink)}
+.field-row .fv{font-size:10px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.field-row .fctl{display:flex; gap:4px; align-items:center; justify-content:flex-end}
+.field-row .fctl .inp{width:110px}
+.field-row.disabled .fl, .field-row.disabled .fv{color:var(--muted)}
+.dirty-bar{display:flex; align-items:center; gap:6px; padding:6px; margin:8px 0; background:var(--notice-amber-bg); border:1px solid var(--warning); border-radius:2px; flex-wrap:wrap}
+.dirty-bar .t{font-size:10px; font-weight:700; color:var(--warning); letter-spacing:.4px}
+.output-rows{display:flex; flex-direction:column; gap:6px; padding:4px 0}
+.output-rows .orow{display:flex; gap:6px; align-items:center; flex-wrap:wrap}
+.note{font-size:10px; padding:5px 7px; border-radius:2px; border:1px solid var(--hairline); background:var(--surface); color:var(--muted); margin:6px 0}
+.note.amber{background:var(--notice-amber-bg); border-color:var(--warning); color:var(--warning)}
+.note.err{background:var(--notice-error-bg); border-color:var(--error); color:var(--error)}
+.note b{color:var(--ink)}
+.tabs{display:flex; gap:4px; padding:6px 8px 0; border-bottom:1px solid var(--hairline); flex:none}
+.tabs button{background:none; border:1px solid transparent; border-bottom:none; padding:4px 10px; font-size:10px; font-weight:700; letter-spacing:.6px; color:var(--muted); border-radius:2px 2px 0 0}
+.tabs button.on{color:var(--ink); border-color:var(--hairline); background:var(--panel)}
+
+/* ---------- OLED activity strip + segmented progress ---------- */
+.oled{background:var(--oled-bg); color:var(--oled-fg); border:1px solid var(--oled-edge); border-radius:2px; padding:6px 10px; display:flex; align-items:center; gap:12px; flex:none; min-height:34px}
+.oled .stage-txt{font-size:11px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0}
+.oled .sub-txt{font-size:9px; color:var(--oled-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+.oled .err{color:var(--oled-error)}
+.oled .info{color:var(--oled-info)}
+.oled .grow{flex:1; min-width:0; display:flex; flex-direction:column; gap:1px}
+.oseg{display:flex; gap:2px; flex:none}
+.oseg i{width:5px; height:12px; background:var(--oled-unlit); border-radius:1px}
+.oseg i.on{background:var(--orange)}
+.oseg i.done{background:var(--green)}
+.oled .btn.stop{background:var(--orange); border-color:var(--orange); color:var(--on-orange); font-weight:700}
+.oled .btn.stop:disabled{background:var(--oled-unlit); border-color:var(--oled-edge); color:var(--oled-muted)}
+.oled .btn.ghost{background:transparent; border-color:var(--oled-edge); color:var(--oled-fg)}
+
+/* ---------- Recovery panel ---------- */
+.recovery{background:var(--panel); border:1px solid var(--hairline); border-radius:3px; padding:8px 10px; flex:none; max-height:180px; overflow:auto}
+.recovery .rhead{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px}
+.recovery .rtitle{font-size:10px; font-weight:700; letter-spacing:.6px}
+.counts{display:flex; gap:8px; flex-wrap:wrap; font-size:10px; font-weight:600}
+.ritem{display:grid; grid-template-columns:minmax(0,1fr) 84px; gap:6px; padding:2px 0; border-bottom:1px dotted var(--hairline); font-size:10px; align-items:center}
+.ritem .reason{grid-column:1 / -1; color:var(--muted); font-size:9px; padding-bottom:2px}
+.out{font-size:9px; font-weight:700; letter-spacing:.4px; padding:1px 6px; border-radius:9px; border:1px solid var(--hairline); text-align:center; white-space:nowrap}
+.out-Completed{color:var(--success); border-color:var(--success); background:color-mix(in srgb, var(--success) 10%, var(--panel))}
+.out-Skipped{color:var(--info); border-color:var(--info); background:color-mix(in srgb, var(--info) 10%, var(--panel))}
+.out-Refused{color:var(--warning); border-color:var(--warning); background:var(--notice-amber-bg)}
+.out-Failed{color:var(--error); border-color:var(--error); background:var(--notice-error-bg)}
+.out-Cancelled{color:var(--muted)}
+.out-Notrun{color:var(--muted)}
+
+/* ---------- Variant A: Console (horizontal split, bottom strip) ---------- */
+.vA .vA-body{flex:1; display:grid; grid-template-columns:minmax(0,1fr) 576px; gap:8px; min-height:0; position:relative}
+.vA .scrim{display:none}
+@container (max-width: 899px){
+  .vA .vA-body{grid-template-columns:minmax(0,1fr)}
+  .vA .browser{position:absolute; top:0; bottom:0; left:0; width:min(430px, 92%); z-index:6; display:none}
+  .vA.drawer-open .browser{display:flex}
+  .vA .scrim{position:absolute; inset:0; background:color-mix(in srgb, var(--ink) 28%, transparent); z-index:5}
+  .vA.drawer-open .scrim{display:block}
+  .vA .browser-toggle{display:inline-block}
+}
+.browser-toggle{display:none}
+
+/* ---------- Variant B: Rack (drawer browser, top strip, tabbed inspector) ---------- */
+.vB .vB-body{flex:1; display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px; min-height:0; position:relative}
+.vB .browser{width:380px; transition:width .12s ease-out}
+.vB .row{grid-template-columns:20px 58px minmax(0,1fr) 70px}
+.vB .row.ext{grid-template-columns:20px 58px minmax(0,1fr) 70px 56px 48px 56px 52px}
+.vB .datecell{display:none}
+.vB .group-h{flex-wrap:wrap}
+.vB.rail .browser{width:46px}
+.vB.rail .browser .browser-top, .vB.rail .browser .rows, .vB.rail .browser .actionbar, .vB.rail .browser .statusline{display:none}
+.vB .rail-label{writing-mode:vertical-rl; text-orientation:mixed; font-size:9px; font-weight:700; letter-spacing:1px; color:var(--muted); padding:8px 0; margin:0 auto; display:none}
+.vB.rail .rail-label{display:block}
+.vB .scrim{display:none}
+@container (max-width: 899px){
+  .vB .vB-body{grid-template-columns:minmax(0,1fr)}
+  .vB .browser{position:absolute; top:0; bottom:0; left:0; width:min(430px, 92%) !important; z-index:6; display:none}
+  .vB.drawer-open .browser{display:flex}
+  .vB .scrim{position:absolute; inset:0; background:color-mix(in srgb, var(--ink) 28%, transparent); z-index:5}
+  .vB.drawer-open .scrim{display:block}
+  .vB .rail-label{display:none}
+}
+
+/* ---------- Variant C: Deck (vertical stack, spine strip, sheet inspector) ---------- */
+.vC{display:grid; grid-template-rows:auto minmax(150px, 38%) auto auto minmax(0,1fr); gap:8px; height:100%}
+.vC > *{min-width:0}
+.vC .browser{min-height:0}
+.vC .row{grid-template-columns:20px 58px 130px minmax(0,1fr) 70px 106px; padding-left:6px}
+.vC .row.ext{grid-template-columns:20px 58px 130px minmax(0,1fr) 70px 106px 56px 48px 56px 52px}
+.vC .gchip{font-size:9px; font-weight:600; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border:1px dashed var(--hairline); border-radius:2px; padding:0 4px; justify-self:start; max-width:100%}
+.row.selected .gchip{color:var(--on-blue); border-color:var(--on-blue)}
+@container (max-width: 639px){
+  .vC{grid-template-rows:auto minmax(140px, 34%) auto auto minmax(0,1fr)}
+  .meters{grid-template-columns:repeat(3, minmax(64px,1fr))}
+  .field-row{grid-template-columns:96px minmax(0,1fr) auto}
+}
+
+/* ---------- Modal ---------- */
+#modal-root{position:fixed; inset:0; display:none; align-items:center; justify-content:center; z-index:40; background:color-mix(in srgb, var(--ink) 30%, transparent)}
+#modal-root.open{display:flex}
+.modal{background:var(--chassis); border:1px solid var(--hairline); border-radius:3px; width:min(440px, 92vw); padding:14px; display:flex; flex-direction:column; gap:10px}
+.modal .mt{font-size:12px; font-weight:700; letter-spacing:.5px}
+.modal .mb{font-size:11px; color:var(--ink); max-height:220px; overflow:auto}
+.modal .mb ul{margin:6px 0 0 16px; color:var(--muted); font-size:10px}
+.modal .mrow{display:flex; gap:8px; justify-content:flex-end}
+
+/* ---------- Prototype switcher (NOT part of the evaluated design) ---------- */
+#proto-bar{
+  position:fixed; bottom:12px; left:50%; transform:translateX(-50%); z-index:50;
+  display:flex; align-items:center; gap:8px; background:#111; color:#F4F4F0;
+  border:1px solid #000; border-radius:9px; padding:6px 10px;
+  box-shadow:0 4px 18px rgba(0,0,0,.35); font:11px var(--stack); white-space:nowrap; max-width:96vw; flex-wrap:wrap; justify-content:center;
+}
+#proto-bar .pb-title{font-size:9px; font-weight:700; letter-spacing:1px; color:#FF3B00}
+#proto-bar button{background:#232327; color:#F4F4F0; border:1px solid #3A3A40; border-radius:2px; padding:3px 8px; font:600 10px var(--stack); cursor:pointer}
+#proto-bar button:hover{background:#2E2E33; border-color:#8E8E93}
+#proto-bar button.on{background:#F4F4F0; color:#141414; border-color:#F4F4F0}
+#proto-bar .vlabel{min-width:260px; text-align:center; font-weight:700; white-space:normal}
+#proto-bar .sep{width:1px; height:18px; background:#3A3A40}
+#proto-help{position:fixed; bottom:56px; left:50%; transform:translateX(-50%); z-index:50; display:none; background:#111; color:#F4F4F0; border:1px solid #3A3A40; border-radius:3px; padding:10px 14px; font:10px/1.7 var(--stack); max-width:min(560px, 94vw); box-shadow:0 4px 18px rgba(0,0,0,.35)}
+#proto-help.open{display:block}
+#proto-help b{color:#FF3B00}
+</style>
+</head>
+<body>
+<div id="stage"><div id="app"></div></div>
+<div id="modal-root"><div class="modal" id="modal"></div></div>
+<div id="proto-help"></div>
+<div id="proto-bar">
+  <span class="pb-title">PROTOTYPE</span>
+  <button id="pb-prev" title="Previous variant (Left arrow)">&#8592;</button>
+  <span class="vlabel" id="pb-label"></span>
+  <button id="pb-next" title="Next variant (Right arrow)">&#8594;</button>
+  <span class="sep"></span>
+  <button id="pb-theme" title="Toggle Field White / Field Black">Theme: White</button>
+  <button id="pb-motion" title="Toggle Reduce Motion">Motion: Full</button>
+  <span class="sep"></span>
+  <button class="pb-w" data-w="1120">1120</button>
+  <button class="pb-w" data-w="740">740</button>
+  <button class="pb-w" data-w="500">500</button>
+  <span class="sep"></span>
+  <button id="pb-help-btn" title="Things to try">?</button>
+</div>
+<script>
+"use strict";
+/* ============================================================
+   Demo data — logical Recordings, their Representations, groups.
+   Vocabulary per GLOSSARY.md; behavior per tickets #41–#47.
+   ============================================================ */
+const ANAL_FULL = {
+  dur:"12:44", rate:"48 kHz", ch:"12 ch · 6 stereo pairs", peak:"-3.2 dBFS", rms:"-18.4 dBFS",
+  bpm:"128.0", key:"A minor", bwf:"14:02:33.120",
+  pairs:[
+    {n:"CH 1-2", peak:-6.1, active:true}, {n:"CH 3-4", peak:-9.4, active:true},
+    {n:"CH 5-6", peak:-12.8, active:true}, {n:"CH 7-8", peak:-24.1, active:false},
+    {n:"CH 9-10", peak:-7.7, active:true}, {n:"CH 11-12", peak:-31.2, active:false},
+  ],
+};
+const ANAL_SESSION = {
+  dur:"09:31", rate:"48 kHz", ch:"12 ch · 6 stereo pairs", peak:"-4.0 dBFS", rms:"-19.1 dBFS",
+  bpm:"120.0", key:"D minor", bwf:"—",
+  pairs:[
+    {n:"CH 1-2", peak:-5.2, active:true}, {n:"CH 3-4", peak:-8.8, active:true},
+    {n:"CH 5-6", peak:-11.0, active:true}, {n:"CH 7-8", peak:-14.6, active:true},
+    {n:"CH 9-10", peak:-22.9, active:false}, {n:"CH 11-12", peak:-27.4, active:false},
+  ],
+};
+const SNAP_REMOTE = {
+  dur:"12:44", format:"WAV · 48 kHz · 12 ch", spotPeak:-9.8, spotRms:"-21.2 dBFS",
+  spotWindow:"~1 s mid-file spot sample", cues:"4 cue marks (unlabeled)",
+};
+
+let libGroups = [
+  {id:"g1", name:"TDR-01_chorus_take3", reps:[
+    {id:"r1", kind:"WAV", name:"TDR-01_chorus_take3.WAV", size:1330000000, dur:"12:44", date:"2026-06-30 14:02", annot:"on TP-7", an:ANAL_FULL, bpm:"128", key:"Am", active:"4/6"},
+    {id:"r2", kind:"MKA", name:"TDR-01_chorus_take3.mka", size:902000000, dur:"12:44", date:"2026-06-30 15:20", an:ANAL_FULL, cached:"manifest", bpm:"128", key:"Am", active:"4/6"},
+    {id:"r3", kind:"WV", name:"TDR-01_chorus_take3.wv", size:941000000, dur:"12:44", date:"2026-06-30 15:31", an:ANAL_FULL, cached:"manifest", bpm:"128", key:"Am", active:"4/6"},
+  ]},
+  {id:"g2", name:"TDR-02_verse", reps:[
+    {id:"r4", kind:"WAV", name:"TDR-02_verse.WAV", size:1180000000, dur:"11:18", date:"2026-06-30 14:26", an:ANAL_FULL, bpm:"128", key:"Am", active:"5/6"},
+    {id:"r5", kind:"TP7", name:"TDR-02_verse.tp7/", size:812000000, dur:"11:18", date:"2026-06-30 16:02", an:ANAL_FULL, cached:"manifest", bpm:"128", key:"Am", active:"5/6"},
+  ]},
+  {id:"g3", name:"TDR-03_bridge", session:true, reps:[
+    {id:"r6", kind:"SESSION", name:"TDR-03_bridge.mka", size:640000000, dur:"09:31", date:"2026-06-29 09:12", an:ANAL_SESSION, cached:"session", bpm:"120", key:"Dm", active:"4/6"},
+  ]},
+  {id:"g4", name:"field_0007", reps:[
+    {id:"r7", kind:"WAV", name:"field_0007.WAV", size:96000000, dur:"01:02", date:"2026-06-28 22:41", warn:true, failInspect:true, an:ANAL_FULL, bpm:"—", key:"—", active:"—"},
+  ]},
+  {id:"g5", name:"TDR-04_hook", reps:[
+    {id:"r8", kind:"MKA", name:"TDR-04_hook.mka", size:488000000, dur:"06:12", date:"2026-06-27 11:03", dup:true, an:ANAL_FULL, cached:"manifest", bpm:"140", key:"Em", active:"3/6"},
+    {id:"r9", kind:"MKA", name:"TDR-04_hook (copy).mka", size:488000000, dur:"06:12", date:"2026-06-27 11:40", dup:true, an:ANAL_FULL, cached:"manifest", bpm:"140", key:"Em", active:"3/6"},
+  ]},
+];
+let tp7Groups = [
+  {id:"tg1", name:"TDR-01_chorus_take3", reps:[
+    {id:"t1", kind:"REMOTE", name:"TDR-01_chorus_take3.WAV", size:1330000000, dur:"12:44", date:"2026-06-30 14:02", annot:"already local", remote:true},
+  ]},
+  {id:"tg2", name:"TDR-05_outro", reps:[
+    {id:"t2", kind:"REMOTE", name:"TDR-05_outro.WAV", size:720000000, dur:"07:52", date:"2026-06-30 18:20", remote:true},
+  ]},
+  {id:"tg3", name:"TDR-02_verse", reps:[
+    {id:"t3", kind:"REMOTE", name:"TDR-02_verse.WAV", size:1180000000, dur:"11:18", date:"2026-06-30 14:26", annot:"already local", remote:true},
+    {id:"t4", kind:"REMOTE", name:"TDR-02_verse_alt.WAV", size:1180000000, dur:"11:18", date:"2026-06-30 14:31", remote:true},
+  ]},
+];
+const ALL_REPS = {};
+[...libGroups, ...tp7Groups].forEach(g => g.reps.forEach(r => { r.groupId = g.id; ALL_REPS[r.id] = r; }));
+const groupOf = id => [...libGroups, ...tp7Groups].find(g => g.id === id);
+const modeGroups = () => (S.mode === "library" ? libGroups : tp7Groups);
+
+/* ============================================================
+   State
+   ============================================================ */
+const S = {
+  variant:"A", theme:"white", motion:"full", stageWidth:1120,
+  mode:"library",
+  sel:{library:new Set(), tp7:new Set()},
+  primary:{library:null, tp7:null},           // per-mode Primary memory (#44)
+  collapsed:new Set(),                        // display-only group headers (#42)
+  drawerOpen:false, rail:false,               // adaptive browser (A narrow / B always)
+  tab:"analysis",                             // variant B inspector tabs
+  details:false, filter:"",
+  ov:{},                                      // groupId → {working:{}, applied:{}} (#46: Recording-wide)
+  remoteThr:{},                               // repId → dB, session-only spot reclassification (#45)
+  deviceConnected:true,
+  op:null, result:null, recoveryOpen:false,
+  deleteArmed:false,
+  status:{library:"", tp7:""}, statusKind:{library:"", tp7:""},
+};
+const curSel = () => S.sel[S.mode];
+const curPrimary = () => S.primary[S.mode] ? ALL_REPS[S.primary[S.mode]] : null;
+function ovOf(groupId){
+  if (!S.ov[groupId]) S.ov[groupId] = {working:{}, applied:{}};
+  return S.ov[groupId];
+}
+function isDirty(groupId){
+  const o = ovOf(groupId);
+  return JSON.stringify(o.working) !== JSON.stringify(o.applied);
+}
+function setStatus(msg, kind){ S.status[S.mode] = msg; S.statusKind[S.mode] = kind || ""; }
+
+/* ============================================================
+   Helpers
+   ============================================================ */
+const $ = sel => document.querySelector(sel);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function fmtBytes(n){
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + " GB";
+  if (n >= 1e6) return Math.round(n / 1e6) + " MB";
+  if (n >= 1e3) return Math.round(n / 1e3) + " KB";
+  return n + " B";
+}
+const KIND_LABEL = {WAV:"WAV", MKA:"MKA", TP7:"TP7", WV:"WV", SESSION:"SESSION", REMOTE:"TP-7"};
+const kindPill = k => `<span class="kpill k-${k}">${KIND_LABEL[k]}</span>`;
+const SPLIT_T = `<svg width="20" height="20" viewBox="0 0 1024 1024" fill="none" aria-hidden="true"><path d="M256 256 H768 V416 H592 V768 H431 V512 L560 384 H742 V282 H599 L457 416 H256 Z M458 520 L566 418 V741 H458 Z" fill="var(--ink)" fill-rule="evenodd"/></svg>`;
+const INSPECT_SVG = (size=15) => {
+  const bars = [[4,9,15,"ink"],[8,6,18,"acc"],[12,3,21,"acc"],[16,6,18,"acc"],[20,9,15,"ink"]]
+    .map(([x,y1,y2,c]) => `<path d="M${x} ${y1} V${y2}" stroke="${c==="acc"?"var(--blue)":"var(--ink)"}" stroke-width="2.2"/>`).join("");
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke-linecap="square" aria-hidden="true">${bars}</svg>`;
+};
+const CHEV = (closed) => `<svg class="chev${closed?" closed":""}" width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3 L5 7 L9 3" stroke="var(--muted)" stroke-width="1.6" fill="none" stroke-linecap="square"/></svg>`;
+const WARN_SVG = `<svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1 L11 10 H1 Z" fill="none" stroke="var(--error)" stroke-width="1.2"/><path d="M6 4.4 V7" stroke="var(--error)" stroke-width="1.2"/><circle cx="6" cy="8.6" r=".7" fill="var(--error)"/></svg>`;
+
+/* Applicability per the #41 action matrix */
+const APPLIES = {
+  backup:  r => r.kind === "WAV" || r.kind === "REMOTE",
+  repack:  r => ["MKA","TP7","WV"].includes(r.kind),
+  restore: r => ["MKA","TP7","WV","SESSION"].includes(r.kind),
+  extract: r => r.kind !== "REMOTE",
+  reveal:  r => r.kind !== "REMOTE",
+  pull:    r => r.kind === "REMOTE",
+};
+function selectedReps(){ return [...curSel()].map(id => ALL_REPS[id]).filter(Boolean); }
+function applicableCount(fn){ return selectedReps().filter(APPLIES[fn]).length; }
+
+/* ============================================================
+   Shared render components
+   ============================================================ */
+function rowHtml(r, opts={}){
+  const sel = curSel().has(r.id);
+  const pri = S.primary[S.mode] === r.id;
+  const ext = S.details ? " ext" : "";
+  const chips = [];
+  if (pri) chips.push(`<span class="badge primary">PRIMARY</span>`);
+  if (r.annot === "on TP-7") chips.push(`<span class="anno on-tp7">on TP-7</span>`);
+  if (r.annot === "already local") chips.push(`<span class="anno already-local">already local</span>`);
+  if (r.annot === "pulled just now") chips.push(`<span class="anno already-local">pulled just now</span>`);
+  if (r.dup) chips.push(`<span class="anno dup">duplicate</span>`);
+  if (r.warn) chips.push(`<span class="anno warn">${WARN_SVG} ungroupable</span>`);
+  const gchip = opts.flat ? `<span class="gchip" title="Recording group (display only)">${esc(groupOf(r.groupId).name)}</span>` : "";
+  const extCells = S.details ? `<span class="rcell">${esc(r.active||"—")}</span><span class="rcell">${esc(r.bpm||"—")}</span><span class="rcell">${esc(r.key||"—")}</span><span class="rcell">${esc(r.dur||"—")}</span>` : "";
+  return `<div class="row${ext}${sel?" selected":""}${pri?" primary":""}" data-rep="${r.id}" title="${esc(r.name)} — double-click to Inspect">
+    <button class="inspect-btn" data-action="inspect" data-rep="${r.id}" title="Inspect ${esc(r.name)} (Ctrl+Space)" aria-label="Inspect ${esc(r.name)}">${INSPECT_SVG()}</button>
+    <span>${kindPill(r.kind)}</span>
+    ${gchip}
+    <span class="rname"><span class="nm">${esc(r.name)}</span>${chips.join("")}</span>
+    <span class="rcell">${fmtBytes(r.size)}</span>
+    <span class="rcell datecell">${esc(r.date||"")}</span>
+    ${extCells}
+  </div>`;
+}
+function groupsHtml(opts={}){
+  const q = S.filter.trim().toLowerCase();
+  let html = "";
+  for (const g of modeGroups()){
+    const reps = g.reps.filter(r => !q || r.name.toLowerCase().includes(q) || g.name.toLowerCase().includes(q));
+    if (!reps.length) continue;
+    if (opts.flat){
+      html += reps.map(r => rowHtml(r, {flat:true})).join("");
+      continue;
+    }
+    const closed = S.collapsed.has(g.id);
+    const present = [...new Set(g.reps.map(r => r.kind))].map(k => kindPill(k)).join("");
+    html += `<div class="group-h" data-action="toggle-group" data-group="${g.id}" title="Recording group — display only; click to collapse">
+      ${CHEV(closed)}
+      <span class="gname">${esc(g.name)}</span>
+      ${g.session ? `<span class="anno">session</span>` : ""}
+      <span class="gchips">${present}</span>
+    </div>`;
+    if (!closed) html += reps.map(r => rowHtml(r)).join("");
+  }
+  if (!html) html = `<div style="padding:16px; color:var(--muted); font-size:10px">No representations match the filter.</div>`;
+  return html;
+}
+
+/* ----- action bars (Selected scope; labels count applicable rows only, #44) ----- */
+function actionBtn(action, label, fn, opts={}){
+  const n = applicableCount(fn);
+  const disabled = n === 0 || !!S.op;
+  const reason = n === 0 ? (opts.emptyReason || "Select rows to enable this action.") : "";
+  const excluded = selectedReps().filter(r => !APPLIES[fn](r));
+  const title = disabled ? reason : (excluded.length ? `${n} applicable; ${excluded.length} selected row(s) not applicable and will be excluded.` : "");
+  return `<button class="btn ${opts.cls||""}" data-action="${action}" ${disabled?"disabled":""} title="${esc(title)}">${label.replace("{n}", n)}</button>`;
+}
+function actionbarHtml(){
+  if (S.mode === "library"){
+    return `<div class="actionbar">
+      ${actionBtn("backup", "Back up ({n})", "backup", {cls:"orange", emptyReason:"Back up applies to loose WAV rows — select one."})}
+      <span class="fmt-label">FORMAT</span>
+      <select class="inp" data-action="repack-format" title="Repack target format (selection only)" aria-label="Repack format">
+        <option>.mka</option><option>.tp7/</option><option>.wv</option>
+      </select>
+      ${actionBtn("repack", "Repack ({n})", "repack", {emptyReason:"Repack converts between archives — select an .mka / .tp7/ / .wv row. Session archives cannot be repacked."})}
+      ${actionBtn("restore", "Restore ({n})", "restore", {emptyReason:"Restore produces the original WAV from an archive — select an archive row."})}
+      ${actionBtn("extract-batch", "Extract stems ({n})", "extract", {emptyReason:"Extract stems runs on local rows — remote rows use Pull & extract from the right pane."})}
+      ${actionBtn("reveal", "Reveal ({n})", "reveal", {emptyReason:"Reveal requires a local file — select a local row."})}
+      <button class="btn pill ${S.deleteArmed?"armed":""}" data-action="arm-delete" title="Arms Delete originals as a confirmed modifier of Back up / Repack — deletes each source only after its target verifies.">${S.deleteArmed?"DELETE ORIGINALS · ARMED":"DELETE ORIGINALS"}</button>
+    </div>`;
+  }
+  const total = tp7Groups.reduce((a,g) => a + g.reps.length, 0);
+  return `<div class="actionbar">
+    ${actionBtn("pull", "Pull selected ({n})", "pull", {cls:"orange", emptyReason:"Pull downloads remote rows — select one."})}
+    ${actionBtn("backup", "Back up ({n})", "backup", {emptyReason:"Back up applies to remote rows — select one."})}
+    <button class="btn" data-action="backup-all" ${S.op?"disabled":""} title="Explicit All scope — independent of Selection (#44)">Back up all (${total})</button>
+    <button class="btn small" data-action="toggle-device" title="Demo: simulate device disconnect / reconnect (#45 stale snapshot)">Device: ${S.deviceConnected?"connected":"disconnected"}</button>
+  </div>`;
+}
+function toolbarHtml(){
+  const scanLabel = S.mode === "library" ? "SCAN / RESCAN" : "SCAN TP-7";
+  return `<div class="browser-top">
+    <button class="btn" data-action="scan" ${S.op?"disabled":""}>${scanLabel}</button>
+    <input class="inp" id="filter-inp" placeholder="Filter recordings…" value="${esc(S.filter)}" aria-label="Filter recordings" style="flex:1; min-width:80px">
+    <button class="btn pill ${S.details?"checked":""}" data-action="details" title="Toggle extended columns (Active / BPM / Key / Duration)">DETAILS</button>
+    ${S.mode === "tp7" ? `<span class="conn-pill ${S.deviceConnected?"on":""}" title="Quiet status poll — updates this pill only, never the activity strip (#47)"><span class="dot"></span>TP-7 ${S.deviceConnected?"connected":"disconnected"}</span>` : ""}
+  </div>`;
+}
+function statuslineHtml(){
+  const msg = S.status[S.mode], kind = S.statusKind[S.mode];
+  return `<div class="statusline ${kind}">${esc(msg)}</div>`;
+}
+function colheadHtml(opts={}){
+  const ext = S.details ? " ext" : "";
+  const cells = opts.flat
+    ? `<span></span><span>FMT</span><span>GROUP</span><span>RECORDING</span><span class="rcell">SIZE</span><span class="rcell datecell">DATE</span>`
+    : `<span></span><span>FMT</span><span>RECORDING</span><span class="rcell">SIZE</span><span class="rcell datecell">DATE</span>`;
+  const extCells = S.details ? `<span class="rcell">ACTIVE</span><span class="rcell">BPM</span><span class="rcell">KEY</span><span class="rcell">DUR</span>` : "";
+  return `<div class="row colhead${ext}">${cells}${extCells}</div>`;
+}
+function browserHtml(opts={}){
+  return `<section class="browser deck" aria-label="Recording browser">
+    ${toolbarHtml()}
+    ${colheadHtml(opts)}
+    <div class="rows" id="rows">${groupsHtml(opts)}</div>
+    ${actionbarHtml()}
+    ${statuslineHtml()}
+  </section>`;
+}
+
+/* ----- inspector ----- */
+function meterHtml(p, thresholdDb){
+  const thr = thresholdDb == null ? -60 : thresholdDb;
+  const active = p.peak > thr;
+  const segs = Array.from({length:12}, (_,i) => {
+    const frac = (p.peak + 90) / 90;
+    const on = (i + 1) / 12 <= frac;
+    const hot = on && i >= 10;
+    return `<i class="${on ? (hot ? "hot" : "on") : ""}"></i>`;
+  }).join("");
+  return `<div class="meter" title="${esc(p.n)} peak ${p.peak} dBFS">
+    <div class="mh"><span class="mn">${esc(p.n)}</span><span class="act-pill ${active?"active":""}">${active?"ACTIVE":"SILENT"}</span></div>
+    <div class="seg">${segs}</div>
+    <div class="mv"><span>peak</span><span>${p.peak.toFixed(1)} dB</span></div>
+  </div>`;
+}
+function thrOf(rep){
+  if (rep.remote) return S.remoteThr[rep.id] != null ? S.remoteThr[rep.id] : -60;
+  const o = ovOf(rep.groupId);
+  return o.working.threshold != null ? Number(o.working.threshold) : (o.applied.threshold != null ? Number(o.applied.threshold) : -60);
+}
+function analysisHtml(rep){
+  if (rep.remote) return remoteAnalysisHtml(rep);
+  const a = rep.an;
+  const cached = rep.cached === "manifest" ? `<div class="note">Manifest-cached analysis — read from the archive manifest, not re-decoded. <b>Source analysis is immutable.</b></div>`
+    : rep.cached === "session" ? `<div class="note amber">Cached creation-time analysis from <b>session.json</b> — immutable. Active states below derive from the current threshold.</div>` : "";
+  return `${cached}
+    <div class="section-label">SOURCE ANALYSIS — IMMUTABLE</div>
+    <div class="meters">${a.pairs.map(p => meterHtml(p, thrOf(rep))).join("")}</div>
+    <div class="measure-grid">
+      <div class="m"><span class="k">DURATION</span><span class="v">${a.dur}</span></div>
+      <div class="m"><span class="k">FORMAT</span><span class="v">${a.rate} · ${a.ch}</span></div>
+      <div class="m"><span class="k">PEAK</span><span class="v">${a.peak}</span></div>
+      <div class="m"><span class="k">RMS</span><span class="v">${a.rms}</span></div>
+      <div class="m"><span class="k">BPM</span><span class="v">${a.bpm} <span class="muted">(detected)</span></span></div>
+      <div class="m"><span class="k">KEY</span><span class="v">${a.key} <span class="muted">(detected)</span></span></div>
+      <div class="m"><span class="k">BWF TIME REF</span><span class="v">${a.bwf}</span></div>
+    </div>`;
+}
+function remoteAnalysisHtml(rep){
+  const stale = !S.deviceConnected;
+  const thr = thrOf(rep);
+  const spotActive = SNAP_REMOTE.spotPeak > thr;
+  return `<div class="note ${stale?"amber":""}">Remote inspection snapshot — <b>${stale?"disconnected · stale":"current"}</b>. Session-cached; never whole-file analysis. ${stale?"Reconnect and Inspect to refresh; identity is filename + exact size, never file_id.":""}</div>
+    <div class="section-label">SPOT SAMPLE — NOT WHOLE-FILE ACTIVITY</div>
+    <div class="measure-grid">
+      <div class="m"><span class="k">DURATION</span><span class="v">${SNAP_REMOTE.dur} <span class="muted">(header)</span></span></div>
+      <div class="m"><span class="k">FORMAT</span><span class="v">${SNAP_REMOTE.format}</span></div>
+      <div class="m"><span class="k">SPOT PEAK</span><span class="v">${SNAP_REMOTE.spotPeak} dBFS</span></div>
+      <div class="m"><span class="k">SPOT RMS</span><span class="v">${SNAP_REMOTE.spotRms}</span></div>
+      <div class="m"><span class="k">WINDOW</span><span class="v">${SNAP_REMOTE.spotWindow}</span></div>
+      <div class="m"><span class="k">CUES</span><span class="v">${SNAP_REMOTE.cues}</span></div>
+      <div class="m"><span class="k">SPOT STATE</span><span class="v"><span class="act-pill ${spotActive?"active":""}" id="spot-state">${spotActive?"ACTIVE":"SILENT"}</span> at ${thr} dB</span></div>
+    </div>
+    <div class="note">Whole-file peaks, tempo, beat phase, key, BWF time reference, and labeled track names <b>require Pull</b>.</div>`;
+}
+const KEY_ROOTS = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+function fieldRow(rep, key, label, autoVal, controlHtml, opts={}){
+  const o = ovOf(rep.groupId);
+  const inWorking = o.working[key] != null;
+  const dis = opts.disabled;
+  return `<div class="field-row ${dis?"disabled":""}" title="${dis?esc(opts.reason||""):""}">
+    <span class="fl">${label}</span>
+    <span class="fv">${inWorking ? "override → " + esc(String(o.working[key])) : "Auto · " + esc(autoVal)}</span>
+    <span class="fctl">${controlHtml}
+      <span class="badge ${inWorking?"set":""}" id="badge-${key}">${inWorking?"SET":"AUTO"}</span>
+      ${inWorking && !dis ? `<button class="btn small" data-action="field-auto" data-field="${key}" title="Return this field to Auto">Auto</button>` : ""}
+    </span>
+  </div>`;
+}
+function overridesHtml(rep){
+  if (rep.remote) return remoteOverridesHtml(rep);
+  const g = groupOf(rep.groupId);
+  const o = ovOf(rep.groupId);
+  const session = rep.kind === "SESSION";
+  const disReason = "Immutable cached analysis — session archives keep creation-time measurements.";
+  const w = o.working;
+  const inp = (key, val, attrs="") => `<input class="inp" data-field="${key}" data-rep="${rep.id}" value="${esc(val==null?"":val)}" ${attrs} aria-label="${key}">`;
+  const autoOpt = (key, label) => `<option value="" ${w[key]==null?"selected":""}>Auto · ${esc(label)}</option>`;
+  const rows = [
+    fieldRow(rep, "threshold", "Silence threshold", "-60 dB (global default)",
+      inp("threshold", w.threshold, 'type="number" step="1" min="-90" max="0" placeholder="-60" style="width:76px"') + `<span class="muted" style="font-size:9px">dB</span>`),
+    fieldRow(rep, "bpm", "BPM", `${rep.an.bpm} (detected)`,
+      session ? `<input class="inp" value="${rep.an.bpm}" disabled>` : inp("bpm", w.bpm, `type="number" step="0.1" min="5" max="990" placeholder="${rep.an.bpm}" style="width:76px"`),
+      session ? {disabled:true, reason:disReason} : {}),
+    fieldRow(rep, "tempo", "Tempo ref track", "Track 1 (first active)",
+      session ? `<input class="inp" value="1" disabled>` : inp("tempo", w.tempo, 'type="number" min="1" step="1" placeholder="1" style="width:56px"'),
+      session ? {disabled:true, reason:disReason} : {}),
+    fieldRow(rep, "keyRoot", "Key root", rep.an.key.split(" ")[0] + " (detected)",
+      session ? `<input class="inp" value="${rep.an.key.split(" ")[0]}" disabled>` :
+        `<select class="inp" data-field="keyRoot" data-rep="${rep.id}" aria-label="Key root">${autoOpt("keyRoot", rep.an.key.split(" ")[0])}${KEY_ROOTS.map(k => `<option value="${k}" ${w.keyRoot===k?"selected":""}>${k}</option>`).join("")}</select>`),
+    fieldRow(rep, "keyMode", "Key mode", (rep.an.key.split(" ")[1] || "minor") + " (detected)",
+      session ? `<input class="inp" value="minor" disabled>` :
+        `<select class="inp" data-field="keyMode" data-rep="${rep.id}" aria-label="Key mode">${autoOpt("keyMode", rep.an.key.split(" ")[1] || "minor")}<option value="Minor" ${w.keyMode==="Minor"?"selected":""}>Minor</option><option value="Major" ${w.keyMode==="Major"?"selected":""}>Major</option></select>`),
+    fieldRow(rep, "profile", "Profile", "default (global default)",
+      session ? `<input class="inp" value="default" disabled>` :
+        `<select class="inp" data-field="profile" data-rep="${rep.id}" aria-label="Profile">${autoOpt("profile", "default")}<option value="default" ${w.profile==="default"?"selected":""}>default</option><option value="opxy" ${w.profile==="opxy"?"selected":""}>opxy</option></select>`,
+      session ? {disabled:true, reason:disReason} : {}),
+    fieldRow(rep, "project", "Project name", g.name + " (recording name)",
+      inp("project", w.project, 'placeholder="' + esc(g.name) + '"')),
+  ];
+  const trackRows = rep.an.pairs.map((p, i) => {
+    const key = "trk" + i;
+    const autoName = "Track " + (i + 1) + " (" + p.n + ")";
+    return fieldRow(rep, key, "Name " + p.n, autoName,
+      inp(key, w[key], 'placeholder="' + esc(autoName) + '" style="width:130px"'));
+  });
+  const dirty = isDirty(rep.groupId);
+  const hasApplied = Object.keys(o.applied).length > 0;
+  return `<div class="section-label">WORKING OVERRIDES — NON-DESTRUCTIVE</div>
+    <div class="note">Editing is Primary-only and session-transient until <b>Apply</b>. Applied overrides belong to the <b>Recording</b> and are shared by its representations. Outputs consume Applied only.</div>
+    ${rows.join("")}
+    <div class="section-label">TRACK NAMES — EXPLICIT → PROFILE DEFAULT → SOURCE</div>
+    ${trackRows.join("")}
+    ${dirty ? `<div class="dirty-bar" id="dirty-bar"><span class="t">UNAPPLIED CHANGES</span><span class="muted" style="font-size:10px">draft preserved for this Recording this session</span><span style="flex:1"></span>
+      <button class="btn orange" data-action="apply">Apply</button>
+      <button class="btn" data-action="revert">Revert</button></div>` : `<div id="dirty-bar"></div>`}
+    <div style="display:flex; gap:6px; margin-top:6px; align-items:center; flex-wrap:wrap">
+      <button class="btn" data-action="reset-overrides" ${hasApplied && !S.op ? "" : "disabled"} title="${hasApplied?"Clear all Applied overrides for this Recording — confirmed, never touches source audio":"No Applied overrides to clear"}">Reset overrides…</button>
+      ${session ? `<span class="muted" style="font-size:9px">Session archive: threshold, project name, and track names only.</span>` : ""}
+    </div>`;
+}
+function remoteOverridesHtml(rep){
+  const thr = thrOf(rep);
+  return `<div class="section-label">WORKING OVERRIDES — REMOTE LIMIT</div>
+    <div class="note amber"><b>SPOT SAMPLE — not whole-file activity.</b> The only remote edit reclassifies the cached spot sample; it performs no device read, is session-only, and is never persisted or propagated to local siblings.</div>
+    <div class="field-row">
+      <span class="fl">Silence threshold</span>
+      <span class="fv">spot reclassification · session-only</span>
+      <span class="fctl"><input class="inp" id="remote-thr" type="number" step="1" min="-90" max="0" value="${thr}" style="width:76px" aria-label="Spot threshold"> <span class="muted" style="font-size:9px">dB</span></span>
+    </div>
+    ${["BPM","Key","Tempo ref track","Profile","Project name","Track names"]
+      .map(l => `<div class="field-row disabled" title="Pull required"><span class="fl">${l}</span><span class="fv">requires Pull</span><span class="fctl"><input class="inp" disabled placeholder="Pull required"></span></div>`).join("")}`;
+}
+function outputHtml(rep){
+  const dirty = !rep.remote && isDirty(rep.groupId);
+  const session = rep.kind === "SESSION";
+  if (rep.remote){
+    const dis = !S.deviceConnected || !!S.op;
+    const reason = !S.deviceConnected ? "Device disconnected — reconnect to Pull." : "";
+    return `<div class="section-label">OUTPUT — COMPOSED WORKFLOWS</div>
+      <div class="output-rows">
+        <div class="orow"><button class="btn orange" data-action="pull-extract" ${dis?"disabled":""} title="${esc(reason || "Verified Pull → local Inspect → Extract stems, one confirmed operation")}">Pull &amp; extract</button>
+          <button class="btn blue" data-action="pull-export" ${dis?"disabled":""} title="${esc(reason || "Verified Pull → local Inspect → Export DAW")}">Pull &amp; export</button></div>
+        <div class="note">Composed stages report per-stage outcomes; STOP cancels at the next safe boundary and keeps any verified pulled WAV. Repack / Restore / Reveal / Delete are disabled for remote rows.</div>
+      </div>`;
+  }
+  const disReason = dirty ? "Apply or Revert changes first — outputs consume Applied overrides only, never a dirty draft." : "";
+  const dis = dirty || !!S.op;
+  return `<div class="section-label">OUTPUT — PRIMARY ONLY</div>
+    <div class="output-rows">
+      <div class="orow"><span class="micro">STEMS OUTPUT</span><input class="inp" value="~/Stems" style="flex:1; min-width:120px" aria-label="Stems output directory"><button class="btn">Choose…</button></div>
+      <div class="orow">
+        <button class="btn orange" data-action="extract" ${dis?"disabled":""} title="${esc(disReason)}">Extract stems</button>
+        <button class="btn blue" data-action="export" ${dis || session ? "disabled" : ""} title="${session?"Export DAW is unsupported for session archives.":esc(disReason)}">Export DAW</button>
+        ${dirty ? `<span class="badge dirty">APPLY OR REVERT FIRST</span>` : ""}
+      </div>
+      ${session ? `<div class="note">Session archive Restore produces a per-track WAV folder (not bit-exact) and never overwrites. Export DAW unsupported.</div>` : ""}
+    </div>`;
+}
+function inspectorHeadHtml(rep){
+  if (!rep) return "";
+  const labels = [];
+  if (rep.remote) labels.push(`<span class="badge chip">${S.deviceConnected?"REMOTE SNAPSHOT · CURRENT":"REMOTE SNAPSHOT · STALE"}</span>`);
+  else if (rep.cached === "manifest") labels.push(`<span class="badge chip">MANIFEST-CACHED</span>`);
+  else if (rep.cached === "session") labels.push(`<span class="badge chip">CACHED AT CREATION</span>`);
+  return `<div class="insp-head">
+    <div class="ptitle"><span class="badge primary">PRIMARY</span> ${kindPill(rep.kind)} <span>${esc(rep.name)}</span></div>
+    <div class="ppath">${esc("/Volumes/Field/" + groupOf(rep.groupId).name + "/" + rep.name)} · ${fmtBytes(rep.size)} ${labels.join(" ")}</div>
+  </div>`;
+}
+function emptyInspectorHtml(){
+  return `<div class="empty-state">
+    ${INSPECT_SVG(34)}
+    <div class="big">NO PRIMARY</div>
+    <div>Double-click a row or press <b>Ctrl+Space</b> to Inspect.<br>Single-click only selects. A successful Inspect promotes that row to Primary and fills this pane.</div>
+    <div style="display:flex; gap:6px; margin-top:8px">
+      <button class="btn orange" disabled title="No Primary — Inspect a row first.">Extract stems</button>
+      <button class="btn blue" disabled title="No Primary — Inspect a row first.">Export DAW</button>
+    </div>
+  </div>`;
+}
+function inspectorHtml(variant){
+  const rep = curPrimary();
+  if (!rep) return `<section class="inspector deck" aria-label="Primary inspector">${emptyInspectorHtml()}</section>`;
+  const head = inspectorHeadHtml(rep);
+  if (variant === "B"){
+    const tab = S.tab;
+    const body = tab === "analysis" ? analysisHtml(rep) : tab === "edit" ? overridesHtml(rep) : outputHtml(rep);
+    const dirtyDot = !rep.remote && isDirty(rep.groupId) ? ` <span class="badge dirty">UNAPPLIED</span>` : "";
+    return `<section class="inspector deck" aria-label="Primary inspector">${head}
+      <div class="tabs" role="tablist">
+        <button class="${tab==="analysis"?"on":""}" data-action="tab" data-tab="analysis" role="tab">ANALYSIS</button>
+        <button class="${tab==="edit"?"on":""}" data-action="tab" data-tab="edit" role="tab">EDIT${dirtyDot}</button>
+        <button class="${tab==="output"?"on":""}" data-action="tab" data-tab="output" role="tab">OUTPUT</button>
+      </div>
+      <div class="insp-body">${body}</div></section>`;
+  }
+  if (variant === "C"){
+    return `<section class="inspector deck" aria-label="Primary inspector">${head}<div class="insp-body">${analysisHtml(rep)}${overridesHtml(rep)}${outputHtml(rep)}</div></section>`;
+  }
+  return `<section class="inspector deck" aria-label="Primary inspector">${head}
+    <div class="insp-body">${analysisHtml(rep)}${overridesHtml(rep)}${outputHtml(rep)}</div></section>`;
+}
+
+/* ----- activity strip + recovery (#47) ----- */
+function osegHtml(op){
+  const N = 36;
+  if (!op) return `<div class="oseg" aria-hidden="true">${Array.from({length:N}, () => "<i></i>").join("")}</div>`;
+  if (op.indeterminate){
+    const pos = S.motion === "reduced" ? 0 : (op.chase || 0);
+    return `<div class="oseg" aria-hidden="true">${Array.from({length:N}, (_,i) => {
+      const on = S.motion === "reduced" ? i % 3 === 0 : (i >= pos && i < pos + 8);
+      return `<i class="${on?"on":""}"></i>`;
+    }).join("")}</div>`;
+  }
+  const done = op.items.length ? op.doneCount / op.items.length : 0;
+  const lit = Math.round(done * N);
+  const terminal = !S.op && S.result;
+  return `<div class="oseg" role="progressbar" aria-valuenow="${Math.round(done*100)}" aria-valuemin="0" aria-valuemax="100" aria-label="Aggregate operation progress">${Array.from({length:N}, (_,i) =>
+    `<i class="${i < lit ? (terminal ? "done" : "on") : ""}"></i>`).join("")}</div>`;
+}
+function activityHtml(){
+  const op = S.op, res = S.result;
+  let left, mid, right;
+  if (op){
+    const item = op.items[op.it];
+    const stageTxt = op.stopping ? "Stopping…" : (item ? `${item.phase} — ${item.name}` : op.title);
+    const sub = op.stopping ? "cooperative STOP at the next safe boundary; completed outputs are kept"
+      : item && item.bytes ? `${fmtBytes(Math.round((item.size||1e8) * op.prog))} / ${fmtBytes(item.size||1e8)} · item ${op.it+1} of ${op.items.length}`
+      : item ? `item ${op.it+1} of ${op.items.length} · aggregate ${op.doneCount}/${op.items.length} terminal` : "";
+    left = `<div class="grow"><div class="stage-txt">${esc(op.title)} · ${esc(stageTxt)}</div><div class="sub-txt">${esc(sub)}</div></div>`;
+    mid = osegHtml(op);
+    right = `<button class="btn stop" data-action="stop" ${op.stopping?"disabled":""}>${op.stopping?"STOPPING…":"STOP"}</button>`;
+  } else {
+    left = `<div class="grow"><div class="stage-txt" style="color:var(--oled-muted)">No operation in progress</div>
+      <div class="sub-txt">${res ? esc(`Last: ${res.title} — ${res.summary}`) : "Foreground work appears here · quiet TP-7 polls never do"}</div></div>`;
+    mid = osegHtml(null);
+    right = res ? `<button class="btn ghost" data-action="toggle-recovery">${res.failedCount ? `Review failures (${res.failedCount})` : "Operation result"}</button>` : "";
+  }
+  return `<div class="oled" role="status" aria-live="polite">${left}${mid}${right}</div>`;
+}
+function recoveryHtml(){
+  const res = S.result;
+  if (!res || !S.recoveryOpen) return "";
+  const items = res.items.map(it => `<div class="ritem">
+    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(it.name)}</span>
+    <span class="out out-${it.outcome.replace(" ","")}">${it.outcome}</span>
+    ${it.reason ? `<span class="reason">${esc(it.reason)}</span>` : ""}
+  </div>`).join("");
+  const follow = (res.followUps || []).map(f => `<button class="btn" data-action="${f.action}">${esc(f.label)}</button>`).join("");
+  return `<div class="recovery" aria-label="Operation result">
+    <div class="rhead"><span class="rtitle">OPERATION RESULT — ${esc(res.title)}</span>
+      <span class="counts">${res.countsHtml}</span><span style="flex:1"></span>
+      ${res.retryCount ? `<button class="btn orange" data-action="retry-failed">Retry failed (${res.retryCount})</button>` : ""}
+      ${follow}
+      <button class="btn" data-action="toggle-recovery">Dismiss</button>
+    </div>
+    ${items}
+    ${res.note ? `<div class="note" style="margin-top:6px">${esc(res.note)}</div>` : ""}
+  </div>`;
+}
+
+/* ----- headers per variant ----- */
+function modeSwitchHtml(style){
+  if (style === "keys"){
+    return `<button class="btn pill ${S.mode==="library"?"checked":""}" data-action="mode" data-mode="library">LOCAL FOLDER</button>
+            <button class="btn pill ${S.mode==="tp7"?"checked":""}" data-action="mode" data-mode="tp7">TP-7 USB</button>`;
+  }
+  return `<div class="seg-ctl" role="tablist" aria-label="Source mode">
+    <button class="${S.mode==="library"?"on":""}" data-action="mode" data-mode="library" role="tab">LOCAL FOLDER</button>
+    <button class="${S.mode==="tp7"?"on":""}" data-action="mode" data-mode="tp7" role="tab">TP-7 USB</button>
+  </div>`;
+}
+function headerHtml(variant){
+  const browserBtn = `<button class="btn browser-toggle" data-action="toggle-drawer" aria-label="Toggle browser">BROWSER</button>`;
+  if (variant === "B"){
+    return `<header class="hdr deck">${SPLIT_T}<span class="brand">STLIPSEVEN <span class="sub">// FIELD</span></span>
+      ${modeSwitchHtml("keys")}<span class="spacer"></span>
+      <button class="btn" data-action="toggle-drawer">BROWSER</button>
+      <button class="btn" data-action="toggle-rail" title="Collapse the docked browser to a rail (wide windows)">RAIL</button>
+    </header>`;
+  }
+  return `<header class="hdr deck">${SPLIT_T}<span class="brand">STLIPSEVEN <span class="sub">// FIELD — ARCHIVE MANAGER</span></span>
+    <span class="spacer"></span>${browserBtn}${modeSwitchHtml("seg")}</header>`;
+}
+/* ============================================================
+   Variant shells — same decided behavior, different structure
+   ============================================================ */
+function renderApp(){
+  const app = $("#app");
+  const v = S.variant;
+  if (v === "A"){
+    app.innerHTML = `<div class="app vA ${S.drawerOpen?"drawer-open":""}">
+      ${headerHtml("A")}
+      <div class="vA-body">
+        <div class="scrim" data-action="toggle-drawer"></div>
+        ${browserHtml()}
+        ${inspectorHtml("A")}
+      </div>
+      ${recoveryHtml()}
+      ${activityHtml()}
+    </div>`;
+  } else if (v === "B"){
+    app.innerHTML = `<div class="app vB ${S.drawerOpen?"drawer-open":""} ${S.rail?"rail":""}">
+      ${headerHtml("B")}
+      ${activityHtml()}
+      ${recoveryHtml()}
+      <div class="vB-body">
+        <div class="scrim" data-action="toggle-drawer"></div>
+        ${browserHtml()}
+        <div class="rail-label">BROWSER</div>
+        ${inspectorHtml("B")}
+      </div>
+    </div>`;
+  } else {
+    app.innerHTML = `<div class="app vC">
+      ${headerHtml("C")}
+      ${browserHtml({flat:true})}
+      ${activityHtml()}
+      ${recoveryHtml()}
+      ${inspectorHtml("C")}
+    </div>`;
+  }
+  const lbl = $("#pb-label");
+  if (lbl) lbl.textContent = {A:"A — Console · horizontal split · bottom strip", B:"B — Rack · drawer browser · top strip · tabs", C:"C — Deck · vertical stack · spine strip · flat rows"}[v];
+}
+function renderRowsOnly(){
+  const rows = $("#rows");
+  if (rows) rows.innerHTML = groupsHtml({flat: S.variant === "C"});
+}
+function render(){ renderApp(); }
+
+/* ============================================================
+   Operation simulator (#47 pattern: one strip, truthful progress,
+   six item outcomes, shared STOP, retained result + retry-failed)
+   ============================================================ */
+const OUTCOME_REASON = {
+  Skipped:  "Valid target already exists — no work needed.",
+  Refused:  "Destination exists and does not verify. Reveal to resolve; never overwritten.",
+  Failed:   "Simulated read error (demo). Retry failed redispatches only this item.",
+  Cancelled:"Stopped at a cooperative safe boundary; partial staging discarded.",
+  "Not run":"Not attempted after STOP — never reported as Failed.",
+};
+function startOp(op){
+  S.op = op; S.result = null; S.recoveryOpen = false;
+  op.prog = 0; op.it = 0; op.doneCount = 0; op.chase = 0; op.stopping = false;
+  render();
+  scheduleTick(op);
+}
+function scheduleTick(op){
+  clearTimeout(op.timer);
+  op.timer = setTimeout(() => {
+    if (S.op !== op) return;
+    if (op.stopping){ finishStop(op); return; }
+    stepOp(op);
+    if (S.op === op) scheduleTick(op);
+  }, 130);
+}
+function stepOp(op){
+  const item = op.items[op.it];
+  if (!item){ finishOp(op); return; }
+  if (item.ind){
+    op.chase = ((op.chase || 0) + 3) % 36;
+    item.dwell = (item.dwell || 0) + 1;
+    if (item.dwell >= (item.ticks || 6)){ completeItem(op, item); }
+  } else {
+    op.prog += 0.16 + Math.random() * 0.14;
+    if (op.prog >= 1){ op.prog = 1; completeItem(op, item); }
+  }
+  render();
+}
+function completeItem(op, item){
+  item.outcome = item.script || "Completed";
+  item.reason = OUTCOME_REASON[item.outcome] || "";
+  op.doneCount++;
+  op.it++; op.prog = 0;
+  if (op.it >= op.items.length) finishOp(op);
+}
+function finishStop(op){
+  const item = op.items[op.it];
+  if (item && !item.outcome){ item.outcome = "Cancelled"; item.reason = OUTCOME_REASON.Cancelled; op.doneCount++; op.it++; }
+  while (op.it < op.items.length){
+    const it = op.items[op.it];
+    if (!it.outcome){ it.outcome = "Not run"; it.reason = OUTCOME_REASON["Not run"]; }
+    op.it++;
+  }
+  finishOp(op, true);
+}
+function finishOp(op, wasStopped){
+  clearTimeout(op.timer);
+  const items = op.items.map(i => ({name:i.name, outcome:i.outcome || "Not run", reason:i.reason || "", phase:i.phase}));
+  const count = o => items.filter(i => i.outcome === o).length;
+  const failed = count("Failed"), refused = count("Refused");
+  const parts = ["Completed","Skipped","Refused","Failed","Cancelled","Not run"]
+    .filter(o => count(o)).map(o => `${count(o)} ${o.toLowerCase()}`);
+  const result = {
+    kind: op.kind, title: op.title, items,
+    summary: parts.join(" · "),
+    countsHtml: ["Completed","Skipped","Refused","Failed","Cancelled","Not run"].filter(o => count(o))
+      .map(o => `<span class="out out-${o.replace(" ","")}">${count(o)} ${o}</span>`).join(""),
+    failedCount: failed + refused, retryCount: failed,
+    followUps: op.followUps || [], note: op.note ? op.note(items, wasStopped) : "",
+  };
+  S.op = null; S.result = result;
+  if (op.onDone) op.onDone(items, wasStopped);
+  if (S.deleteArmed) S.deleteArmed = false;
+  render();
+}
+function requestStop(){
+  if (!S.op || S.op.stopping) return;
+  S.op.stopping = true;
+  render();
+}
+function batchItems(reps, phase, scriptFn){
+  return reps.map((r, i) => ({
+    phase, name:r.name, bytes:true, size:r.size,
+    script: scriptFn ? scriptFn(r, i) : "Completed",
+  }));
+}
+function demoScript(r, i){
+  /* Guarantees every outcome appears in a 4-item demo batch. */
+  return ["Completed","Skipped","Refused","Failed"][i] || "Completed";
+}
+
+/* ----- action dispatch ----- */
+function doInspect(repId){
+  const rep = ALL_REPS[repId];
+  if (!rep || S.op) return;
+  if (rep.remote && !S.deviceConnected){
+    setStatus(`Inspect failed: ${rep.name} — device disconnected. Previous Primary preserved.`, "err");
+    render(); return;
+  }
+  startOp({kind:"inspect", title:"Inspect", indeterminate:true,
+    items:[{phase:"Inspect", name:rep.name, ind:true, ticks:5, script: rep.failInspect ? "Failed" : "Completed"}],
+    onDone:(items) => {
+      if (items[0].outcome === "Completed"){
+        S.primary[S.mode] = rep.id;
+        setStatus(`Inspected ${rep.name} — promoted to Primary.`, "ok");
+      } else {
+        setStatus(`Inspect failed: ${rep.name} — unreadable header. Previous Primary and its analysis preserved.`, "err");
+      }
+    }});
+}
+function doScan(){
+  if (S.op) return;
+  const label = S.mode === "library" ? "Local folder" : "TP-7 USB";
+  startOp({kind:"scan", title:"Scan", indeterminate:true,
+    items:[{phase:"Scanning", name:label, ind:true, ticks:8, script:"Completed"}],
+    onDone:() => {
+      const n = modeGroups().reduce((a,g) => a + g.reps.length, 0);
+      setStatus(`Scan complete — ${n} representations in ${modeGroups().length} recording groups. Selection and Primary restored by stable identity.`, "ok");
+    }});
+}
+function doBatch(kind, reps, title, phase){
+  if (S.op || !reps.length) return;
+  const armedDelete = S.deleteArmed && (kind === "backup" || kind === "repack");
+  const run = () => startOp({kind, title,
+    items: batchItems(reps, phase, demoScript),
+    note: () => armedDelete ? "Originals deleted only after each target verified (demo); the modifier auto-disarmed." :
+      kind === "restore" && reps.some(r => r.kind === "SESSION") ? "Session archive Restore produced a per-track folder — not bit-exact, never overwriting." : "",
+    onDone:() => setStatus(`${title} finished — ${S.result.summary}.`, "ok")});
+  if (armedDelete){
+    confirmModal({
+      title:`Delete originals after verified ${title}?`,
+      body:`<p>The armed modifier deletes each source only after its target verifies. Affected files:</p><ul>${reps.map(r => `<li>${esc(r.name)}</li>`).join("")}</ul><p style="margin-top:6px" class="muted">Auto-disarms after the run. No remote delete; nothing outside a verified creation.</p>`,
+      confirmLabel:"Delete originals after verify", danger:true, onConfirm:run,
+    });
+  } else run();
+}
+function doPullExtract(exportMode){
+  const rep = curPrimary();
+  if (!rep || !rep.remote || S.op || !S.deviceConnected) return;
+  const title = exportMode ? "Pull & export" : "Pull & extract";
+  startOp({kind:"pullExtract", title,
+    items:[
+      {phase:"Stage 1 · Pull", name:rep.name, bytes:true, size:rep.size, script:"Completed"},
+      {phase:"Stage 2 · Inspect", name:rep.name, ind:true, ticks:5, script:"Completed"},
+      {phase:exportMode ? "Stage 3 · Export DAW" : "Stage 3 · Extract stems", name:rep.name, bytes:true, size:4e7, script:"Completed"},
+    ],
+    note:(items) => items[0].outcome === "Completed" && items.some(i => i.outcome !== "Completed")
+      ? "Verified pulled WAV remains a local row; later stages Not run. The result names the exact stage where stopping occurred." : "",
+    onDone:(items) => {
+      if (items.every(i => i.outcome === "Completed")){
+        const local = addPulledLocal(rep);
+        S.mode = "library";
+        S.sel.library = new Set(); S.sel.tp7 = new Set();
+        S.primary.library = local.id;
+        setStatus(`${title} completed — verified Pull → local Inspect → ${exportMode?"Export DAW":"Extract stems"}. Pulled WAV kept as a local row and promoted to Primary.`, "ok");
+      } else {
+        const stopped = items.find(i => i.outcome === "Cancelled" || i.outcome === "Failed");
+        setStatus(`${title} stopped at ${stopped ? stopped.phase : "a stage"} — earlier verified outputs kept.`, "err");
+      }
+    }});
+}
+function addPulledLocal(remoteRep){
+  const stemName = remoteRep.name.replace(/\.WAV$/i, "");
+  let g = libGroups.find(g => g.name === stemName);
+  if (!g){ g = {id:"g-" + remoteRep.id, name:stemName, reps:[]}; libGroups.push(g); }
+  const local = {id:"local-" + remoteRep.id, kind:"WAV", name:remoteRep.name, size:remoteRep.size,
+    dur:remoteRep.dur, date:"just now", an:ANAL_FULL, bpm:"128", key:"Am", active:"4/6", groupId:g.id, annot:"pulled just now"};
+  g.reps.push(local); ALL_REPS[local.id] = local;
+  return local;
+}
+function doPull(){
+  const reps = selectedReps().filter(APPLIES.pull);
+  if (!reps.length || S.op) return;
+  startOp({kind:"pull", title:"Pull selected",
+    items: batchItems(reps, "Pull", demoScript),
+    followUps: reps.length === 1 ? [
+      {action:"follow-reveal", label:"Reveal output"},
+      {action:"follow-inspect-pulled", label:"Inspect pulled WAV"},
+    ] : [],
+    onDone:(items) => {
+      items.forEach((it, i) => { if (it.outcome === "Completed") addPulledLocal(reps[i]); });
+      setStatus(`Pull finished — ${S.result.summary}. Stayed in TP-7 mode; Selection and Primary preserved. Pulled WAVs wait as local rows.`, "ok");
+    }});
+}
+function doApply(){
+  const rep = curPrimary();
+  if (!rep || rep.remote || S.op) return;
+  const o = ovOf(rep.groupId);
+  startOp({kind:"apply", title:"Apply overrides", indeterminate:true,
+    items:[{phase:"Applying", name:groupOf(rep.groupId).name + (o.working.tempo != null ? " — reanalyzing tempo reference" : ""), ind:true, ticks:6, script:"Completed"}],
+    onDone:() => {
+      o.applied = JSON.parse(JSON.stringify(o.working));
+      setStatus(`Overrides applied to ${groupOf(rep.groupId).name} — atomic; outputs now consume Applied values.`, "ok");
+    }});
+}
+function doSimplePrimaryOp(kind){
+  const rep = curPrimary();
+  if (!rep || S.op) return;
+  const label = kind === "extract" ? "Extract stems" : "Export DAW";
+  startOp({kind, title:label,
+    items:[{phase:label, name:rep.name, bytes:true, size: kind === "extract" ? 2.4e8 : 2e6, script:"Completed"}],
+    onDone:() => setStatus(`${label} completed for ${rep.name} — consumed Applied overrides; source bytes untouched.`, "ok")});
+}
+
+/* ----- confirm modal ----- */
+function confirmModal({title, body, confirmLabel, danger, onConfirm}){
+  const root = $("#modal-root");
+  $("#modal").innerHTML = `<div class="mt">${esc(title)}</div><div class="mb">${body}</div>
+    <div class="mrow"><button class="btn" data-modal="cancel">Cancel</button>
+    <button class="btn ${danger?"armed":"orange"}" data-modal="ok">${esc(confirmLabel)}</button></div>`;
+  root.classList.add("open");
+  root.querySelector('[data-modal="cancel"]').onclick = () => root.classList.remove("open");
+  root.querySelector('[data-modal="ok"]').onclick = () => { root.classList.remove("open"); onConfirm(); };
+}
+
+/* ============================================================
+   Events (delegated)
+   ============================================================ */
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-action], .row, .group-h");
+  if (!t) return;
+  const action = t.dataset.action;
+  const repId = t.dataset.rep;
+  /* row selection: plain click selects exclusively, Ctrl/Cmd toggles (#44) */
+  if (t.classList.contains("row") && !action){
+    const id = t.dataset.rep;
+    if (e.metaKey || e.ctrlKey){
+      curSel().has(id) ? curSel().delete(id) : curSel().add(id);
+    } else {
+      S.sel[S.mode] = new Set([id]);
+    }
+    setStatus("");
+    render(); return;
+  }
+  if (!action) return;
+  switch (action){
+    case "inspect": e.stopPropagation(); doInspect(repId); break;
+    case "toggle-group": {
+      const gid = t.dataset.group;
+      S.collapsed.has(gid) ? S.collapsed.delete(gid) : S.collapsed.add(gid);
+      render(); break;
+    }
+    case "mode": {
+      const m = t.dataset.mode;
+      if (m === S.mode) break;
+      if (S.op && S.mode === "tp7"){ setStatus("Source switch locked during active TP-7 foreground work.", "err"); render(); break; }
+      S.mode = m;                       /* always clears Selection (#44); per-mode Primary memory restores */
+      S.drawerOpen = false;
+      setStatus("");
+      render(); break;
+    }
+    case "scan": doScan(); break;
+    case "details": S.details = !S.details; render(); break;
+    case "toggle-drawer": S.drawerOpen = !S.drawerOpen; render(); break;
+    case "toggle-rail": S.rail = !S.rail; render(); break;
+    case "tab": S.tab = t.dataset.tab; render(); break;
+    case "backup": doBatch("backup", selectedReps().filter(APPLIES.backup), "Back up", "Back up"); break;
+    case "repack": doBatch("repack", selectedReps().filter(APPLIES.repack), "Repack", "Repack"); break;
+    case "restore": doBatch("restore", selectedReps().filter(APPLIES.restore), "Restore", "Restore"); break;
+    case "extract-batch": doBatch("extract-batch", selectedReps().filter(APPLIES.extract), "Extract stems", "Extract stems"); break;
+    case "reveal": {
+      const reps = selectedReps().filter(APPLIES.reveal);
+      setStatus(reps.length ? `Revealed ${reps.length} item(s) in the file manager (demo).` : "", "ok");
+      render(); break;
+    }
+    case "pull": doPull(); break;
+    case "backup-all": {
+      const all = tp7Groups.flatMap(g => g.reps);
+      confirmModal({title:`Back up all ${all.length} remote representations?`,
+        body:`<p>Explicit All scope — independent of Selection. Streams every TP-7 remote row to verified local archives in <b>~/Archives</b>.</p><p class="muted" style="margin-top:6px">Multi-item Pull preflight refuses the whole batch on any destination collision and writes nothing.</p>`,
+        confirmLabel:`Back up all (${all.length})`, onConfirm:() => doBatch("backup", all, "Back up all", "Back up")});
+      break;
+    }
+    case "arm-delete": S.deleteArmed = !S.deleteArmed;
+      setStatus(S.deleteArmed ? "DELETE ORIGINALS armed — applies to the next Back up / Repack, confirmed, auto-disarms after the run." : "Delete originals disarmed.", S.deleteArmed ? "err" : "");
+      render(); break;
+    case "toggle-device":
+      S.deviceConnected = !S.deviceConnected;
+      setStatus(S.deviceConnected ? "TP-7 reconnected — Inspect the same remote identity (filename + exact size) to refresh a stale snapshot."
+        : "Device lost — active device work fails; the last remote snapshot remains readable, labeled disconnected · stale.", S.deviceConnected ? "ok" : "err");
+      render(); break;
+    case "stop": requestStop(); break;
+    case "toggle-recovery": S.recoveryOpen = !S.recoveryOpen; render(); break;
+    case "retry-failed": {
+      const res = S.result;
+      if (!res) break;
+      const failedItems = res.items.filter(i => i.outcome === "Failed");
+      startOp({kind:res.kind, title:res.title + " — retry failed",
+        items: failedItems.map(i => ({phase:"Retry", name:i.name, bytes:true, size:1e8, script:"Completed"})),
+        onDone:() => setStatus(`Retry finished — only Failed items were redispatched with captured targets and original parameters.`, "ok")});
+      break;
+    }
+    case "apply": doApply(); break;
+    case "revert": {
+      const rep = curPrimary();
+      if (rep && !rep.remote){ const o = ovOf(rep.groupId); o.working = JSON.parse(JSON.stringify(o.applied)); setStatus("Working draft reverted to the last Applied values."); render(); }
+      break;
+    }
+    case "reset-overrides": {
+      const rep = curPrimary();
+      if (!rep || rep.remote) break;
+      const gid = rep.groupId;
+      confirmModal({title:`Reset all Applied overrides for ${groupOf(gid).name}?`,
+        body:`<p>Clears every Applied override and returns each field to <b>Auto</b>. ${isDirty(gid)?"The dirty Working draft is also discarded. ":""}Never modifies source audio, archives, or metadata.</p>`,
+        confirmLabel:"Reset overrides", danger:true, onConfirm:() => {
+          S.ov[gid] = {working:{}, applied:{}};
+          setStatus("Overrides reset — every field returned to Auto.", "ok"); render();
+        }});
+      break;
+    }
+    case "field-auto": {
+      const rep = curPrimary();
+      if (rep && !rep.remote){ delete ovOf(rep.groupId).working[t.dataset.field]; render(); }
+      break;
+    }
+    case "extract": doSimplePrimaryOp("extract"); break;
+    case "export": doSimplePrimaryOp("export"); break;
+    case "pull-extract": doPullExtract(false); break;
+    case "pull-export": doPullExtract(true); break;
+    case "follow-reveal": setStatus("Revealed the pull output in the file manager (demo).", "ok"); render(); break;
+    case "follow-inspect-pulled": {
+      const lastLocal = Object.values(ALL_REPS).filter(r => r.id.startsWith("local-")).pop();
+      if (lastLocal){
+        S.mode = "library"; S.sel.library = new Set(); S.sel.tp7 = new Set();
+        doInspect(lastLocal.id);
+      }
+      break;
+    }
+  }
+});
+/* double-click inspects the clicked row whether or not selected (#44) */
+document.addEventListener("dblclick", (e) => {
+  const row = e.target.closest(".row");
+  if (row && !e.target.closest("[data-action]")) doInspect(row.dataset.rep);
+});
+/* Ctrl+Space inspects exactly one selected row; arrows cycle prototype variants */
+document.addEventListener("keydown", (e) => {
+  const tag = document.activeElement && document.activeElement.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if (e.key === " " && (e.ctrlKey || e.metaKey) && !typing){
+    e.preventDefault();
+    if (curSel().size === 1) doInspect([...curSel()][0]);
+    else { setStatus("Ctrl+Space Inspect needs exactly one selected row.", "err"); render(); }
+  }
+  if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !typing){
+    cycleVariant(e.key === "ArrowRight" ? 1 : -1);
+  }
+});
+/* live filter + override field editing (surgical updates keep focus) */
+document.addEventListener("input", (e) => {
+  const t = e.target;
+  if (t.id === "filter-inp"){ S.filter = t.value; renderRowsOnly(); return; }
+  if (t.id === "remote-thr"){
+    const rep = curPrimary();
+    if (rep && rep.remote){
+      S.remoteThr[rep.id] = Number(t.value);
+      const active = SNAP_REMOTE.spotPeak > Number(t.value);
+      const pill = $("#spot-state");
+      if (pill){ pill.textContent = active ? "ACTIVE" : "SILENT"; pill.className = "act-pill " + (active ? "active" : ""); }
+    }
+    return;
+  }
+  const field = t.dataset.field;
+  if (field){
+    const rep = curPrimary();
+    if (!rep || rep.remote) return;
+    const o = ovOf(rep.groupId);
+    if (t.value === "") delete o.working[field]; else o.working[field] = t.value;
+    updateDirtyUI(rep);
+  }
+});
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  if (t.dataset && t.dataset.field){
+    const rep = curPrimary();
+    if (!rep || rep.remote) return;
+    if (t.tagName === "SELECT"){
+      const o = ovOf(rep.groupId);
+      if (t.value === "") delete o.working[t.dataset.field]; else o.working[t.dataset.field] = t.value;
+    }
+    render(); /* normalize resolved-value text and badges on blur/commit */
+  }
+});
+function updateDirtyUI(rep){
+  const o = ovOf(rep.groupId);
+  const dirty = isDirty(rep.groupId);
+  for (const key of Object.keys(o.working)){
+    const b = document.getElementById("badge-" + key);
+    if (b){ b.textContent = "SET"; b.classList.add("set"); }
+  }
+  const bar = document.getElementById("dirty-bar");
+  if (bar){
+    bar.outerHTML = dirty
+      ? `<div class="dirty-bar" id="dirty-bar"><span class="t">UNAPPLIED CHANGES</span><span class="muted" style="font-size:10px">draft preserved for this Recording this session</span><span style="flex:1"></span><button class="btn orange" data-action="apply">Apply</button><button class="btn" data-action="revert">Revert</button></div>`
+      : `<div id="dirty-bar"></div>`;
+  }
+  document.querySelectorAll('[data-action="extract"],[data-action="export"]').forEach(b => {
+    b.disabled = dirty || !!S.op;
+    b.title = dirty ? "Apply or Revert changes first — outputs consume Applied overrides only." : "";
+  });
+}
+
+/* ============================================================
+   Prototype switcher chrome (not part of the evaluated design)
+   ============================================================ */
+const VARIANTS = ["A","B","C"];
+function cycleVariant(dir){
+  const i = VARIANTS.indexOf(S.variant);
+  S.variant = VARIANTS[(i + dir + VARIANTS.length) % VARIANTS.length];
+  S.drawerOpen = false;
+  syncUrl(); render(); syncProtoBar();
+}
+function syncUrl(){
+  const p = new URLSearchParams(location.search);
+  p.set("variant", S.variant); p.set("theme", S.theme); p.set("motion", S.motion);
+  history.replaceState(null, "", "?" + p.toString());
+}
+function syncProtoBar(){
+  $("#pb-theme").textContent = "Theme: " + (S.theme === "white" ? "White" : "Black");
+  $("#pb-motion").textContent = "Motion: " + (S.motion === "full" ? "Full" : "Reduced");
+  document.querySelectorAll(".pb-w").forEach(b => b.classList.toggle("on", Number(b.dataset.w) === S.stageWidth));
+  $("#pb-theme").classList.toggle("on", S.theme === "black");
+  $("#pb-motion").classList.toggle("on", S.motion === "reduced");
+}
+$("#pb-prev").onclick = () => cycleVariant(-1);
+$("#pb-next").onclick = () => cycleVariant(1);
+$("#pb-theme").onclick = () => {
+  S.theme = S.theme === "white" ? "black" : "white";
+  document.documentElement.dataset.theme = S.theme;
+  syncUrl(); syncProtoBar();
+};
+$("#pb-motion").onclick = () => {
+  S.motion = S.motion === "full" ? "reduced" : "full";
+  document.documentElement.dataset.motion = S.motion;
+  syncUrl(); syncProtoBar(); render();
+};
+document.querySelectorAll(".pb-w").forEach(b => b.onclick = () => {
+  S.stageWidth = Number(b.dataset.w);
+  $("#stage").style.width = S.stageWidth + "px";
+  syncProtoBar();
+});
+$("#pb-help-btn").onclick = () => $("#proto-help").classList.toggle("open");
+$("#proto-help").innerHTML = `<b>Things to try</b> (behavior decided in #41–#47; layout is what's being prototyped):<br>
+· <b>Double-click</b> a row (or select one and press <b>Ctrl+Space</b>, or its spectrum icon) to Inspect — success promotes it to <b>Primary</b>; the right pane header always names the Primary.<br>
+· <b>Single-click</b> selects only; <b>Ctrl/⌘-click</b> multi-selects. Selection highlight and the PRIMARY chip are independent channels.<br>
+· <b>field_0007.WAV</b> fails Inspect on purpose — the previous Primary is preserved.<br>
+· Select rows, then <b>Back up (n)</b>: labels count applicable rows only; disabled actions name their reason on hover. Run 4 rows to see Completed / Skipped / Refused / Failed; press <b>STOP</b> mid-run for Cancelled / Not run.<br>
+· Edit any override field → <b>UNAPPLIED CHANGES</b> appears and Extract stems / Export DAW disable until <b>Apply</b> or <b>Revert</b>. <b>Reset overrides…</b> is a separate confirmed action.<br>
+· Switch <b>LOCAL FOLDER / TP-7 USB</b>: Selection clears; each mode remembers its own Primary. Inspect a remote row for the <b>spot-sample</b> snapshot; try <b>Pull &amp; extract</b> (composed stages) and the <b>Device:</b> toggle for the stale-snapshot state.<br>
+· <b>Group headers</b> (A/B) are display-only — click collapses. Variant C uses flat rows with group chips instead.<br>
+· Width presets <b>1120 / 740 / 500</b> (or resize the window): A collapses the browser to an overlay drawer, B always uses a drawer/rail, C is vertical-first.<br>
+· <b>Theme</b> and <b>Motion</b> toggles: Reduce Motion replaces the indeterminate chase with a static segmented pattern — no spinning reel anywhere (retired per #47).`;
+
+/* ============================================================
+   Init
+   ============================================================ */
+(function init(){
+  const p = new URLSearchParams(location.search);
+  if (VARIANTS.includes(p.get("variant"))) S.variant = p.get("variant");
+  if (p.get("theme") === "black") S.theme = "black";
+  if (p.get("motion") === "reduced") S.motion = "reduced";
+  document.documentElement.dataset.theme = S.theme;
+  document.documentElement.dataset.motion = S.motion;
+  $("#stage").style.width = S.stageWidth + "px";
+  setStatus("Double-click a row or press Ctrl+Space to Inspect — no Primary yet.");
+  syncProtoBar();
+  render();
+  const demo = p.get("demo");
+  if (demo) runDemo(demo);
+})();
+
+/* Scripted states for screenshot verification (prototype chrome only). */
+function runDemo(d){
+  if (d === "primary"){
+    S.primary.library = "r1"; S.sel.library = new Set(["r1"]);
+    setStatus("Inspected TDR-01_chorus_take3.WAV — promoted to Primary.", "ok"); render();
+  } else if (d === "dirty"){
+    S.primary.library = "r1";
+    const o = ovOf("g1"); o.working = {bpm:"140", project:"Chorus cut"}; o.applied = {threshold:"-54"};
+    setStatus("Inspected TDR-01_chorus_take3.WAV — promoted to Primary.", "ok"); render();
+  } else if (d === "batch" || d === "stop"){
+    S.sel.library = new Set(["r1","r2","r4","r5"]); render();
+    doBatch("extract-batch", selectedReps().filter(APPLIES.extract), "Extract stems", "Extract stems");
+    if (d === "stop") setTimeout(requestStop, 600);
+  } else if (d === "result"){
+    S.sel.library = new Set(["r1","r2","r4","r5"]);
+    S.result = {kind:"extract-batch", title:"Extract stems", summary:"1 completed · 1 skipped · 1 refused · 1 failed",
+      countsHtml:`<span class="out out-Completed">1 Completed</span><span class="out out-Skipped">1 Skipped</span><span class="out out-Refused">1 Refused</span><span class="out out-Failed">1 Failed</span>`,
+      failedCount:2, retryCount:1, followUps:[],
+      items:[
+        {name:"TDR-01_chorus_take3.WAV", outcome:"Completed", reason:""},
+        {name:"TDR-01_chorus_take3.mka", outcome:"Skipped", reason:OUTCOME_REASON.Skipped},
+        {name:"TDR-02_verse.WAV", outcome:"Refused", reason:OUTCOME_REASON.Refused},
+        {name:"TDR-02_verse.tp7/", outcome:"Failed", reason:OUTCOME_REASON.Failed},
+      ], note:""};
+    S.recoveryOpen = true; render();
+  } else if (d === "remote"){
+    S.mode = "tp7"; S.primary.tp7 = "t1";
+    setStatus("Inspected TDR-01_chorus_take3.WAV — promoted to Primary (remote inspection snapshot).", "ok"); render();
+  } else if (d === "remote-stale"){
+    S.mode = "tp7"; S.primary.tp7 = "t1"; S.deviceConnected = false;
+    setStatus("Device lost — the last remote snapshot remains readable, labeled disconnected · stale.", "err"); render();
+  } else if (d === "session"){
+    S.primary.library = "r6";
+    setStatus("Inspected TDR-03_bridge.mka — promoted to Primary (cached creation-time analysis).", "ok"); render();
+  } else if (d === "narrow"){
+    S.stageWidth = 500; $("#stage").style.width = "500px"; syncProtoBar(); render();
+  } else if (d === "narrow-open"){
+    S.stageWidth = 500; $("#stage").style.width = "500px"; S.drawerOpen = true; syncProtoBar(); render();
+  }
+}
+</script>
+</body>
+</html>
