@@ -238,9 +238,15 @@ select.inp{padding:2px 4px}
 .vB .datecell{display:none}
 .vB .group-h{flex-wrap:wrap}
 .vB.rail .browser{width:46px}
-.vB.rail .browser .browser-top, .vB.rail .browser .rows, .vB.rail .browser .actionbar, .vB.rail .browser .statusline{display:none}
-.vB .rail-label{writing-mode:vertical-rl; text-orientation:mixed; font-size:9px; font-weight:700; letter-spacing:1px; color:var(--muted); padding:8px 0; margin:0 auto; display:none}
+.vB.rail .browser .browser-top, .vB.rail .browser .colhead, .vB.rail .browser .rows, .vB.rail .browser .actionbar, .vB.rail .browser .statusline{display:none}
+.vB .rail-label{writing-mode:vertical-rl; text-orientation:mixed; font-size:9px; font-weight:700; letter-spacing:1px; color:var(--muted); padding:8px 0; margin:0 auto; display:none; cursor:pointer}
+.vB .rail-label:hover{color:var(--ink)}
 .vB.rail .rail-label{display:block}
+.vB .btn-browser-narrow{display:none}
+@container (max-width: 899px){
+  .vB .btn-rail{display:none}
+  .vB .btn-browser-narrow{display:inline-block}
+}
 .vB .scrim{display:none}
 @container (max-width: 899px){
   .vB .vB-body{grid-template-columns:minmax(0,1fr)}
@@ -248,7 +254,7 @@ select.inp{padding:2px 4px}
   .vB.drawer-open .browser{display:flex}
   .vB .scrim{position:absolute; inset:0; background:color-mix(in srgb, var(--ink) 28%, transparent); z-index:5}
   .vB.drawer-open .scrim{display:block}
-  .vB .rail-label{display:none}
+  .vB .rail-label, .vB.rail .rail-label{display:none}
 }
 
 /* ---------- Variant C: Deck (vertical stack, spine strip, sheet inspector) ---------- */
@@ -548,6 +554,7 @@ function colheadHtml(opts={}){
 }
 function browserHtml(opts={}){
   return `<section class="browser deck" aria-label="Recording browser">
+    ${opts.railLabel ? `<div class="rail-label" data-action="toggle-rail" title="Expand browser">BROWSER</div>` : ""}
     ${toolbarHtml()}
     ${colheadHtml(opts)}
     <div class="rows" id="rows">${groupsHtml(opts)}</div>
@@ -835,8 +842,8 @@ function headerHtml(variant){
   if (variant === "B"){
     return `<header class="hdr deck">${SPLIT_T}<span class="brand">STLIPSEVEN <span class="sub">// FIELD</span></span>
       ${modeSwitchHtml("keys")}<span class="spacer"></span>
-      <button class="btn" data-action="toggle-drawer">BROWSER</button>
-      <button class="btn" data-action="toggle-rail" title="Collapse the docked browser to a rail (wide windows)">RAIL</button>
+      <button class="btn btn-browser-narrow" data-action="toggle-drawer">BROWSER</button>
+      <button class="btn btn-rail" data-action="toggle-rail" title="Collapse the docked browser to a rail (wide windows)">${S.rail?"EXPAND":"RAIL"}</button>
     </header>`;
   }
   return `<header class="hdr deck">${SPLIT_T}<span class="brand">STLIPSEVEN <span class="sub">// FIELD — ARCHIVE MANAGER</span></span>
@@ -866,8 +873,7 @@ function renderApp(){
       ${recoveryHtml()}
       <div class="vB-body">
         <div class="scrim" data-action="toggle-drawer"></div>
-        ${browserHtml()}
-        <div class="rail-label">BROWSER</div>
+        ${browserHtml({railLabel:true})}
         ${inspectorHtml("B")}
       </div>
     </div>`;
@@ -1143,8 +1149,8 @@ document.addEventListener("click", (e) => {
     }
     case "scan": doScan(); break;
     case "details": S.details = !S.details; render(); break;
-    case "toggle-drawer": S.drawerOpen = !S.drawerOpen; render(); break;
-    case "toggle-rail": S.rail = !S.rail; render(); break;
+    case "toggle-drawer": S.drawerOpen = !S.drawerOpen; if (S.drawerOpen) S.rail = false; render(); break;
+    case "toggle-rail": S.rail = !S.rail; if (S.rail) S.drawerOpen = false; render(); break;
     case "tab": S.tab = t.dataset.tab; render(); break;
     case "backup": doBatch("backup", selectedReps().filter(APPLIES.backup), "Back up", "Back up"); break;
     case "repack": doBatch("repack", selectedReps().filter(APPLIES.repack), "Repack", "Repack"); break;
@@ -1399,6 +1405,8 @@ function runDemo(d){
     S.stageWidth = 500; $("#stage").style.width = "500px"; syncProtoBar(); render();
   } else if (d === "narrow-open"){
     S.stageWidth = 500; $("#stage").style.width = "500px"; S.drawerOpen = true; syncProtoBar(); render();
+  } else if (d === "rail"){
+    S.rail = true; render();
   }
 }
 </script>
