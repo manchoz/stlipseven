@@ -528,13 +528,15 @@ function actionBtn(action, label, fn, opts={}){
   const disabled = n === 0 || !!S.op;
   const reason = n === 0 ? (opts.emptyReason || "Select rows to enable this action.") : "";
   const excluded = selectedReps().filter(r => !APPLIES[fn](r));
-  const title = disabled ? reason : (excluded.length ? `${n} applicable; ${excluded.length} selected row(s) not applicable and will be excluded.` : "");
+  const base = disabled ? reason : (excluded.length ? `${n} applicable; ${excluded.length} selected row(s) not applicable and will be excluded.` : "");
+  const title = [base, opts.hint || ""].filter(Boolean).join(" ");
   return `<button class="btn ${opts.cls||""}" data-action="${action}" ${disabled?"disabled":""} title="${esc(title)}">${label.replace("{n}", n)}</button>`;
 }
+const backupHint = () => `As ${S.backupFormat} → ${S.destDir} · format & destination live in the inspector OUTPUT tab (Output settings).`;
 function actionbarHtml(){
   if (S.mode === "library"){
     return `<div class="actionbar">
-      ${actionBtn("backup", "Back up ({n})", "backup", {cls:"orange", emptyReason:"Back up applies to loose WAV rows — select one."})}
+      ${actionBtn("backup", "Back up ({n})", "backup", {cls:"orange", hint:backupHint(), emptyReason:"Back up applies to loose WAV rows — select one."})}
       <span class="fmt-label">FORMAT</span>
       <select class="inp" data-action="repack-format" title="Repack target format (selection only)" aria-label="Repack format">
         ${[".mka",".tp7/",".wv"].map(f => `<option value="${f}" ${S.repackFormat===f?"selected":""}>${f}</option>`).join("")}
@@ -549,8 +551,8 @@ function actionbarHtml(){
   const total = tp7Groups.reduce((a,g) => a + g.reps.length, 0);
   return `<div class="actionbar">
     ${actionBtn("pull", "Pull selected ({n})", "pull", {cls:"orange", emptyReason:"Pull downloads remote rows — select one."})}
-    ${actionBtn("backup", "Back up ({n})", "backup", {emptyReason:"Back up applies to remote rows — select one."})}
-    <button class="btn" data-action="backup-all" ${S.op?"disabled":""} title="Explicit All scope — independent of Selection (#44)">Back up all (${total})</button>
+    ${actionBtn("backup", "Back up ({n})", "backup", {hint:backupHint(), emptyReason:"Back up applies to remote rows — select one."})}
+    <button class="btn" data-action="backup-all" ${S.op?"disabled":""} title="${esc("Explicit All scope — independent of Selection (#44). " + backupHint())}">Back up all (${total})</button>
     <button class="btn small" data-action="toggle-device" title="Demo: simulate device disconnect / reconnect (#45 stale snapshot)">Device: ${S.deviceConnected?"connected":"disconnected"}</button>
   </div>`;
 }
@@ -576,12 +578,12 @@ function colheadHtml(opts={}){
   return `<div class="row colhead${ext}">${cells}${extCells}</div>`;
 }
 function settingsbarHtml(){
-  const fmtSel = (action, cur, label) => `<select class="inp" data-action="${action}" aria-label="${label}" title="${label} — labelled dropdown, selection only; separate command buttons perform work">${[".mka",".tp7/",".wv"].map(f => `<option value="${f}" ${cur===f?"selected":""}>${f}</option>`).join("")}</select>`;
-  const lib = S.mode === "library" ? `<span class="setgroup"><span class="micro">SOURCE</span><span class="setpath" title="${esc(S.libraryDir)}">${esc(S.libraryDir)}</span><button class="btn small" data-action="choose-library" title="Choose the local folder to scan (demo rows are unchanged)">FOLDER…</button></span>` : "";
-  return `<div class="settingsbar" aria-label="Folder and output settings">
-    ${lib}
-    <span class="setgroup"><span class="micro">BACKUP FORMAT</span>${fmtSel("backup-format", S.backupFormat, "Backup format")}</span>
-    <span class="setgroup"><span class="micro">DESTINATION</span><span class="setpath" title="${esc(S.destDir)}">${esc(S.destDir)}</span><button class="btn small" data-action="choose-dest" title="Choose the destination folder for Back up / Repack / Restore / Pull">Choose…</button></span>
+  /* Browser-scope settings only. Output settings (backup format, destination,
+     stems output) live in the inspector OUTPUT tab — one home per fact, and no
+     second format dropdown next to the repack FORMAT beside REPACK. */
+  if (S.mode !== "library") return "";
+  return `<div class="settingsbar" aria-label="Source folder setting">
+    <span class="setgroup"><span class="micro">SOURCE</span><span class="setpath" title="${esc(S.libraryDir)}">${esc(S.libraryDir)}</span><button class="btn small" data-action="choose-library" title="Choose the local folder to scan (demo rows are unchanged)">FOLDER…</button></span>
   </div>`;
 }
 function browserHtml(opts={}){
@@ -730,13 +732,25 @@ function remoteOverridesHtml(rep){
     ${["BPM","Key","Tempo ref track","Profile","Project name","Track names"]
       .map(l => `<div class="field-row disabled" title="Pull required"><span class="fl">${l}</span><span class="fv">requires Pull</span><span class="fctl"><input class="inp" disabled placeholder="Pull required"></span></div>`).join("")}`;
 }
+function outputSettingsHtml(){
+  /* One home for output settings (matches the real app's Output settings):
+     backup format + destination + stems output. Reachable via the OUTPUT tab. */
+  const fmtSel = `<select class="inp" data-action="backup-format" aria-label="Backup format" title="Backup format — consumed by Back up in both modes; labelled dropdown, selection only, separate command buttons perform work">${[".mka",".tp7/",".wv"].map(f => `<option value="${f}" ${S.backupFormat===f?"selected":""}>${f}</option>`).join("")}</select>`;
+  return `<div class="section-label">OUTPUT SETTINGS</div>
+    <div class="output-rows">
+      <div class="orow"><span class="micro">BACKUP FORMAT</span>${fmtSel}<span class="muted" style="font-size:9px">Back up · both modes</span></div>
+      <div class="orow"><span class="micro">DESTINATION</span><input class="inp" value="${esc(S.destDir)}" readonly style="flex:1; min-width:100px" aria-label="Destination folder" title="Destination for Back up / Repack / Restore / Pull"><button class="btn small" data-action="choose-dest">Choose…</button></div>
+      <div class="orow"><span class="micro">STEMS OUTPUT</span><input class="inp" value="${esc(S.stemsDir)}" readonly style="flex:1; min-width:100px" aria-label="Stems output directory"><button class="btn small" data-action="choose-stems">Choose…</button></div>
+    </div>`;
+}
 function outputHtml(rep){
   const dirty = !rep.remote && isDirty(rep.groupId);
   const session = rep.kind === "SESSION";
   if (rep.remote){
     const dis = !S.deviceConnected || !!S.op;
     const reason = !S.deviceConnected ? "Device disconnected — reconnect to Pull." : "";
-    return `<div class="section-label">OUTPUT — COMPOSED WORKFLOWS</div>
+    return `${outputSettingsHtml()}
+      <div class="section-label">OUTPUT — COMPOSED WORKFLOWS</div>
       <div class="output-rows">
         <div class="orow"><button class="btn orange" data-action="pull-extract" ${dis?"disabled":""} title="${esc(reason || "Verified Pull → local Inspect → Extract stems, one confirmed operation")}">Pull &amp; extract</button>
           <button class="btn blue" data-action="pull-export" ${dis?"disabled":""} title="${esc(reason || "Verified Pull → local Inspect → Export DAW")}">Pull &amp; export</button></div>
@@ -745,9 +759,9 @@ function outputHtml(rep){
   }
   const disReason = dirty ? "Apply or Revert changes first — outputs consume Applied overrides only, never a dirty draft." : "";
   const dis = dirty || !!S.op;
-  return `<div class="section-label">OUTPUT — PRIMARY ONLY</div>
+  return `${outputSettingsHtml()}
+    <div class="section-label">OUTPUT — PRIMARY ONLY</div>
     <div class="output-rows">
-      <div class="orow"><span class="micro">STEMS OUTPUT</span><input class="inp" value="${esc(S.stemsDir)}" readonly style="flex:1; min-width:120px" aria-label="Stems output directory"><button class="btn" data-action="choose-stems">Choose…</button></div>
       <div class="orow">
         <button class="btn orange" data-action="extract" ${dis?"disabled":""} title="${esc(disReason)}">Extract stems</button>
         <button class="btn blue" data-action="export" ${dis || session ? "disabled" : ""} title="${session?"Export DAW is unsupported for session archives.":esc(disReason)}">Export DAW</button>
@@ -889,15 +903,17 @@ function renderApp(){
   const app = $("#app");
   const v = S.variant;
   if (v === "A"){
+    /* Hybrid per reviewer direction: A's horizontal split + group bands,
+       with the activity strip on TOP and the tabbed inspector (from B). */
     app.innerHTML = `<div class="app vA ${S.drawerOpen?"drawer-open":""}">
       ${headerHtml("A")}
+      ${activityHtml()}
+      ${recoveryHtml()}
       <div class="vA-body">
         <div class="scrim" data-action="toggle-drawer"></div>
         ${browserHtml()}
-        ${inspectorHtml("A")}
+        ${inspectorHtml("B")}
       </div>
-      ${recoveryHtml()}
-      ${activityHtml()}
     </div>`;
   } else if (v === "B"){
     app.innerHTML = `<div class="app vB ${S.drawerOpen?"drawer-open":""} ${S.rail?"rail":""}">
@@ -920,7 +936,7 @@ function renderApp(){
     </div>`;
   }
   const lbl = $("#pb-label");
-  if (lbl) lbl.textContent = {A:"A — Console · horizontal split · bottom strip", B:"B — Rack · drawer browser · top strip · tabs", C:"C — Deck · vertical stack · spine strip · flat rows"}[v];
+  if (lbl) lbl.textContent = {A:"A — Console · horizontal split · TOP strip · tabs", B:"B — Rack · drawer browser · top strip · tabs", C:"C — Deck · vertical stack · spine strip · flat rows"}[v];
 }
 function renderRowsOnly(){
   const rows = $("#rows");
@@ -1238,7 +1254,7 @@ document.addEventListener("click", (e) => {
     case "backup-all": {
       const all = tp7Groups.flatMap(g => g.reps);
       confirmModal({title:`Back up all ${all.length} remote representations?`,
-        body:`<p>Explicit All scope — independent of Selection. Streams every TP-7 remote row to verified local archives in <b>${esc(S.destDir)}</b> as <b>${esc(S.backupFormat)}</b> (change both in the settings bar above the action row).</p><p class="muted" style="margin-top:6px">Multi-item Pull preflight refuses the whole batch on any destination collision and writes nothing.</p>`,
+        body:`<p>Explicit All scope — independent of Selection. Streams every TP-7 remote row to verified local archives in <b>${esc(S.destDir)}</b> as <b>${esc(S.backupFormat)}</b> (change both in the inspector <b>OUTPUT</b> tab · Output settings).</p><p class="muted" style="margin-top:6px">Multi-item Pull preflight refuses the whole batch on any destination collision and writes nothing.</p>`,
         confirmLabel:`Back up all (${all.length})`, onConfirm:() => doBatch("backup", all, "Back up all", "Back up")});
       break;
     }
@@ -1431,7 +1447,7 @@ $("#proto-help").innerHTML = `<b>Things to try</b> (behavior decided in #41–#4
 · <b>Group headers</b> (A/B) are display-only — click collapses. Variant C uses flat rows with group chips instead.<br>
 · Width presets <b>1120 / 740 / 500</b> (or resize the window): A collapses the browser to an overlay drawer, B always uses a drawer/rail, C is vertical-first.<br>
 · <b>Theme</b> and <b>Motion</b> toggles: Reduce Motion replaces the indeterminate chase with a static segmented pattern — no spinning reel anywhere (retired per #47).<br>
-· <b>Folders &amp; formats:</b> the settings bar above the action row holds <b>SOURCE</b> (FOLDER… opens a real folder picker; demo rows stay canned), <b>BACKUP FORMAT</b> (.mka / .tp7/ / .wv — consumed by Back up), and <b>DESTINATION</b> (Choose… — used by Back up / Repack / Restore / Pull; stems go to STEMS OUTPUT in the right pane). Where these settings should live in the unified workspace is an open layout question — tell me what feels right.`;
+· <b>Folders &amp; formats:</b> <b>SOURCE</b> (FOLDER… in the browser bar, library mode) opens a real folder picker — demo rows stay canned. <b>Output settings</b> live in the inspector <b>OUTPUT</b> tab: <b>BACKUP FORMAT</b> (.mka / .tp7/ / .wv, consumed by Back up in both modes), <b>DESTINATION</b> (Back up / Repack / Restore / Pull), and <b>STEMS OUTPUT</b>. The FORMAT dropdown beside REPACK is the repack target only. Back up button tooltips always name the current format + destination.`;
 
 /* ============================================================
    Init
@@ -1508,9 +1524,10 @@ function runDemo(d){
     const row = document.querySelector('.row[data-rep="r1"]');
     if (row) row.dispatchEvent(new MouseEvent("click", {bubbles:true}));
   } else if (d === "dest"){
-    /* Settings bar with chosen folders/formats (native pickers can't run headless). */
+    /* Output settings in the inspector OUTPUT tab + SOURCE in the browser bar. */
     S.libraryDir = "/Volumes/Field/Inbox"; S.destDir = "/Volumes/Field/Archives";
     S.backupFormat = ".tp7/"; S.repackFormat = ".wv"; S.stemsDir = "/Volumes/Field/Stems";
+    S.primary.library = "r1"; S.tab = "output";
     setStatus("Source folder set to /Volumes/Field/Inbox — demo rows and outputs are unchanged.", "ok");
     render();
   }
