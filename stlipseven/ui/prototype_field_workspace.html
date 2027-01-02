@@ -415,6 +415,23 @@ function isDirty(groupId){
 }
 function setStatus(msg, kind){ S.status[S.mode] = msg; S.statusKind[S.mode] = kind || ""; }
 
+/* Selection updates are surgical: re-rendering the rows on the first click of a
+   double-click used to destroy the row node, so native dblclick never reached it. */
+let lastRowClick = {rep:null, at:0};
+function selectRowVisual(){
+  document.querySelectorAll(".row[data-rep]").forEach(r => {
+    r.classList.toggle("selected", curSel().has(r.dataset.rep));
+  });
+}
+function refreshActionbar(){
+  const bar = document.querySelector(".actionbar");
+  if (bar) bar.outerHTML = actionbarHtml();
+}
+function refreshStatusline(){
+  const sl = document.querySelector(".statusline");
+  if (sl) sl.outerHTML = statuslineHtml();
+}
+
 /* ============================================================
    Helpers
    ============================================================ */
@@ -1128,7 +1145,19 @@ document.addEventListener("click", (e) => {
       S.sel[S.mode] = new Set([id]);
     }
     setStatus("");
-    render(); return;
+    selectRowVisual();
+    refreshActionbar();
+    refreshStatusline();
+    /* Re-render-safe double-click detection (native dblclick is kept as a fallback
+       below; the S.op guard in doInspect makes duplicate triggers harmless). */
+    const now = Date.now();
+    if (!e.metaKey && !e.ctrlKey && lastRowClick.rep === id && now - lastRowClick.at < 400){
+      lastRowClick = {rep:null, at:0};
+      doInspect(id);
+    } else {
+      lastRowClick = {rep:id, at:now};
+    }
+    return;
   }
   if (!action) return;
   switch (action){
@@ -1407,6 +1436,22 @@ function runDemo(d){
     S.stageWidth = 500; $("#stage").style.width = "500px"; S.drawerOpen = true; syncProtoBar(); render();
   } else if (d === "rail"){
     S.rail = true; render();
+  } else if (d === "gesture"){
+    /* Regression test for the live double-click path: two clicks on the same row
+       node. With the old full-render-on-click, the second dispatch hit a detached
+       node and never reached the document handler (no Inspect). Drive the op to
+       completion synchronously so the capture is deterministic. */
+    const row = document.querySelector('.row[data-rep="r1"]');
+    if (row){
+      row.dispatchEvent(new MouseEvent("click", {bubbles:true}));
+      row.dispatchEvent(new MouseEvent("click", {bubbles:true}));
+      let guard = 0;
+      while (S.op && guard++ < 100) stepOp(S.op);
+    }
+  } else if (d === "click"){
+    /* Single synthetic click: verifies surgical selection + actionbar relabel. */
+    const row = document.querySelector('.row[data-rep="r1"]');
+    if (row) row.dispatchEvent(new MouseEvent("click", {bubbles:true}));
   }
 }
 </script>
