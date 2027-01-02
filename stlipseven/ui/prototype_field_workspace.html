@@ -532,7 +532,7 @@ function actionBtn(action, label, fn, opts={}){
   const title = [base, opts.hint || ""].filter(Boolean).join(" ");
   return `<button class="btn ${opts.cls||""}" data-action="${action}" ${disabled?"disabled":""} title="${esc(title)}">${label.replace("{n}", n)}</button>`;
 }
-const backupHint = () => `As ${S.backupFormat} → ${S.destDir} · format & destination live in the inspector OUTPUT tab (Output settings).`;
+const backupHint = () => `As ${S.backupFormat} → ${S.destDir} · edit in the inspector's Output settings (OUTPUT tab, or the empty state when no Primary).`;
 function actionbarHtml(){
   if (S.mode === "library"){
     return `<div class="actionbar">
@@ -782,13 +782,22 @@ function inspectorHeadHtml(rep){
   </div>`;
 }
 function emptyInspectorHtml(){
-  return `<div class="empty-state">
-    ${INSPECT_SVG(34)}
-    <div class="big">NO PRIMARY</div>
-    <div>Double-click a row or press <b>Ctrl+Space</b> to Inspect.<br>Single-click only selects. A successful Inspect promotes that row to Primary and fills this pane.</div>
-    <div style="display:flex; gap:6px; margin-top:8px">
-      <button class="btn orange" disabled title="No Primary — Inspect a row first.">Extract stems</button>
-      <button class="btn blue" disabled title="No Primary — Inspect a row first.">Export DAW</button>
+  /* Reviewer decision: surface Output settings in the empty state so
+     browser-scope Back up / Repack / Restore / Pull are configurable with no
+     Primary. The inspect hint stays primary; Primary actions stay disabled. */
+  return `<div class="insp-body">
+    <div class="empty-state" style="flex:none; padding:26px 20px 16px">
+      ${INSPECT_SVG(34)}
+      <div class="big">NO PRIMARY</div>
+      <div>Double-click a row or press <b>Ctrl+Space</b> to Inspect.<br>Single-click only selects. A successful Inspect promotes that row to Primary and fills this pane.</div>
+      <div style="display:flex; gap:6px; margin-top:8px">
+        <button class="btn orange" disabled title="No Primary — Inspect a row first.">Extract stems</button>
+        <button class="btn blue" disabled title="No Primary — Inspect a row first.">Export DAW</button>
+      </div>
+    </div>
+    <div style="border-top:1px solid var(--hairline); padding-top:2px">
+      ${outputSettingsHtml()}
+      <div class="note" style="margin-bottom:8px">Output settings are persistent preferences — they apply to browser-scope Back up / Repack / Restore / Pull even with no Primary. Primary actions stay disabled until you Inspect a row.</div>
     </div>
   </div>`;
 }
@@ -1447,7 +1456,7 @@ $("#proto-help").innerHTML = `<b>Things to try</b> (behavior decided in #41–#4
 · <b>Group headers</b> (A/B) are display-only — click collapses. Variant C uses flat rows with group chips instead.<br>
 · Width presets <b>1120 / 740 / 500</b> (or resize the window): A collapses the browser to an overlay drawer, B always uses a drawer/rail, C is vertical-first.<br>
 · <b>Theme</b> and <b>Motion</b> toggles: Reduce Motion replaces the indeterminate chase with a static segmented pattern — no spinning reel anywhere (retired per #47).<br>
-· <b>Folders &amp; formats:</b> <b>SOURCE</b> (FOLDER… in the browser bar, library mode) opens a real folder picker — demo rows stay canned. <b>Output settings</b> live in the inspector <b>OUTPUT</b> tab: <b>BACKUP FORMAT</b> (.mka / .tp7/ / .wv, consumed by Back up in both modes), <b>DESTINATION</b> (Back up / Repack / Restore / Pull), and <b>STEMS OUTPUT</b>. The FORMAT dropdown beside REPACK is the repack target only. Back up button tooltips always name the current format + destination.`;
+· <b>Folders &amp; formats:</b> <b>SOURCE</b> (FOLDER… in the browser bar, library mode) opens a real folder picker — demo rows stay canned. <b>Output settings</b> (BACKUP FORMAT / DESTINATION / STEMS OUTPUT) live in the inspector: the <b>OUTPUT</b> tab when a Primary exists, and surfaced in the <b>empty state</b> when none does — so browser-scope Back up is configurable either way. The FORMAT dropdown beside REPACK is the repack target only. Back up button tooltips always name the current format + destination.`;
 
 /* ============================================================
    Init
