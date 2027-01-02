@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<!--
+  PROTOTYPE — THROWAWAY. Not production UI. Branch: prototype/field-workspace (never merged).
+  Question (wayfinder #48, open verdict): which persistent Primary marker should the browser row use?
+    A — PRIMARY chip + full 1px orange outline (current workspace prototype)
+    B — one-sided 3px left accent bar as the sole marker (#44's other named option)
+  Same rows, same states, both Field themes. Open in a browser; no build.
+-->
+<html lang="en" data-theme="white">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PROTOTYPE — Primary marker: two variants (throwaway)</title>
+<style>
+/* Field tokens — copied from stlipseven/ui/theme.py via the workspace prototype */
+:root{
+  --stack:"Menlo","Monaco","Consolas","DejaVu Sans Mono",monospace;
+  --chassis:#E6E6E3; --panel:#F4F4F1; --surface:#EAEAE6; --ink:#141414; --muted:#5C5C58;
+  --hairline:#C4C4BF; --orange:#FF3B00; --blue:#1A5CFF; --green:#00A846;
+  --on-orange:#141414; --on-blue:#FFFFFF;
+  --info:#1449D6; --archive:#B83200;
+  --hover:#E2E2DD;
+}
+html[data-theme="black"]{
+  --chassis:#121214; --panel:#1A1A1D; --surface:#232327; --ink:#F2F2F0; --muted:#8E8E93;
+  --hairline:#2E2E33; --orange:#FF4500; --blue:#3B82F6; --green:#10B981;
+  --on-orange:#141414; --on-blue:#141414;
+  --info:#60A5FA; --archive:#FF4500;
+  --hover:#2A2A2F;
+}
+*{box-sizing:border-box; margin:0; padding:0}
+body{background:var(--chassis); color:var(--ink); font:11px/1.5 var(--stack); padding:16px; max-width:1280px; margin:0 auto}
+::selection{background:var(--blue); color:var(--on-blue)}
+button{font-family:var(--stack); cursor:pointer}
+
+header{display:flex; align-items:center; gap:10px; margin-bottom:14px; flex-wrap:wrap}
+.brand{display:flex; align-items:center; gap:8px; font-size:12px; font-weight:700; letter-spacing:1px}
+.brand .sub{font-size:9px; color:var(--muted); letter-spacing:.8px}
+header .spacer{flex:1}
+.proto-tag{font-size:9px; font-weight:700; letter-spacing:1px; color:var(--orange); border:1px solid var(--orange); border-radius:9px; padding:2px 8px}
+#theme-btn{background:var(--surface); color:var(--ink); border:1px solid var(--hairline); border-radius:2px; padding:4px 9px; font-size:10px; font-weight:600; letter-spacing:.4px}
+#theme-btn:hover{border-color:var(--muted)}
+
+h1{font-size:13px; letter-spacing:.5px; margin-bottom:4px}
+.lede{font-size:10px; color:var(--muted); margin-bottom:14px; max-width:90ch}
+
+/* Comparison matrix: state label | variant A | variant B */
+.matrix{display:grid; grid-template-columns:150px 1fr 1fr; gap:10px 14px; align-items:start}
+.matrix .vh{font-size:11px; font-weight:700; letter-spacing:.4px; padding-bottom:6px; border-bottom:1px solid var(--hairline)}
+.matrix .vh .desc{display:block; font-size:9px; font-weight:400; color:var(--muted); letter-spacing:0; margin-top:2px}
+.matrix .sh{font-size:9px; font-weight:700; letter-spacing:.5px; color:var(--muted); padding-top:8px}
+.matrix .sh span{display:block; font-weight:400; letter-spacing:0; margin-top:2px; color:var(--muted)}
+
+.deck{background:var(--panel); border:1px solid var(--hairline); border-radius:3px; padding:6px; min-width:0}
+.glabel{font-size:9px; font-weight:700; letter-spacing:.5px; color:var(--muted); padding:2px 4px 5px; display:flex; gap:6px; align-items:center}
+.rows{background:var(--surface); border:1px solid var(--hairline); border-radius:2px; overflow:hidden}
+
+/* Rows — same construction as the workspace prototype */
+.row{display:grid; grid-template-columns:58px minmax(0,1fr) 64px; gap:6px; align-items:center;
+  padding:4px 8px; border:1px solid transparent; border-bottom-color:var(--hairline); font-size:11px}
+.row:last-child{border-bottom-color:transparent}
+.row .rname{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:flex; gap:5px; align-items:center; min-width:0}
+.row .rname .nm{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.row .rcell{font-size:10px; color:var(--muted); text-align:right; white-space:nowrap}
+.row.selected{background:var(--blue); color:var(--on-blue)}
+.row.selected .rname, .row.selected .rcell{color:var(--on-blue)}
+.kpill{display:inline-block; font-size:9px; font-weight:700; letter-spacing:.5px; padding:1px 6px; border-radius:9px; border:1px solid var(--hairline); white-space:nowrap}
+.k-WAV{background:var(--surface); color:var(--ink)}
+.k-MKA{background:color-mix(in srgb, var(--info) 14%, var(--panel)); color:var(--info); border-color:color-mix(in srgb, var(--info) 40%, var(--hairline))}
+.k-WV{background:color-mix(in srgb, var(--archive) 12%, var(--panel)); color:var(--archive); border-color:color-mix(in srgb, var(--archive) 40%, var(--hairline))}
+.badge{display:inline-block; font-size:9px; font-weight:700; letter-spacing:.5px; padding:1px 5px; border-radius:9px; border:1px solid var(--hairline); color:var(--muted); vertical-align:middle; flex:none}
+.badge.primary{background:var(--orange); border-color:var(--orange); color:var(--on-orange)}
+
+/* Variant A — PRIMARY chip + full 1px orange outline (current) */
+.mk-a.primary{border-color:var(--orange)}
+/* Variant B — one-sided 3px left accent bar as the sole marker (#44's option) */
+.mk-b.primary{box-shadow:inset 3px 0 0 var(--orange)}
+.mk-b .row{padding-left:11px}
+
+footer{margin-top:16px; border-top:1px solid var(--hairline); padding-top:10px; font-size:10px; color:var(--muted); max-width:110ch}
+footer p{margin-bottom:6px}
+footer b{color:var(--ink)}
+footer .q{color:var(--ink); font-weight:700}
+
+@media (max-width:900px){
+  .matrix{grid-template-columns:1fr}
+  .matrix .sh{padding-top:14px}
+  .matrix .vh{padding-top:10px}
+}
+</style>
+</head>
+<body>
+<header>
+  <svg width="20" height="20" viewBox="0 0 1024 1024" fill="none" aria-hidden="true"><path d="M256 256 H768 V416 H592 V768 H431 V512 L560 384 H742 V282 H599 L457 416 H256 Z M458 520 L566 418 V741 H458 Z" fill="var(--ink)" fill-rule="evenodd"/></svg>
+  <span class="brand">STLIPSEVEN <span class="sub">// FIELD</span></span>
+  <span class="proto-tag">PROTOTYPE · THROWAWAY</span>
+  <span class="spacer"></span>
+  <button id="theme-btn">Theme: White</button>
+</header>
+
+<h1>Primary marker — two variants</h1>
+<div class="lede">Same representation rows, same states, both treatments. #44 requires a persistent Primary marker visible whether or not the row is selected, independent of the blue selection highlight. Judge each state row across the two columns; toggle the theme to check both palettes.</div>
+
+<div class="matrix">
+  <div></div>
+  <div class="vh">A — chip + full outline<span class="desc">PRIMARY chip + full 1px orange outline · current workspace prototype</span></div>
+  <div class="vh">B — left accent bar<span class="desc">one-sided 3px orange bar as the sole marker · #44's other named option</span></div>
+
+  <div class="sh">1 · Primary only<span>marker without selection</span></div>
+  <div class="deck mk-a"><div class="glabel">TDR-01_chorus_take3</div><div class="rows">
+    <div class="row primary"><span class="kpill k-WAV">WAV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.WAV</span><span class="badge primary">PRIMARY</span></span><span class="rcell">1.33 GB</span></div>
+    <div class="row"><span class="kpill k-MKA">MKA</span><span class="rname"><span class="nm">TDR-01_chorus_take3.mka</span></span><span class="rcell">902 MB</span></div>
+    <div class="row"><span class="kpill k-WV">WV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.wv</span></span><span class="rcell">941 MB</span></div>
+  </div></div>
+  <div class="deck mk-b"><div class="glabel">TDR-01_chorus_take3</div><div class="rows">
+    <div class="row primary"><span class="kpill k-WAV">WAV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.WAV</span></span><span class="rcell">1.33 GB</span></div>
+    <div class="row"><span class="kpill k-MKA">MKA</span><span class="rname"><span class="nm">TDR-01_chorus_take3.mka</span></span><span class="rcell">902 MB</span></div>
+    <div class="row"><span class="kpill k-WV">WV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.wv</span></span><span class="rcell">941 MB</span></div>
+  </div></div>
+
+  <div class="sh">2 · Primary + Selected<span>both channels on one row</span></div>
+  <div class="deck mk-a"><div class="glabel">TDR-01_chorus_take3</div><div class="rows">
+    <div class="row primary selected"><span class="kpill k-WAV">WAV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.WAV</span><span class="badge primary">PRIMARY</span></span><span class="rcell">1.33 GB</span></div>
+    <div class="row"><span class="kpill k-MKA">MKA</span><span class="rname"><span class="nm">TDR-01_chorus_take3.mka</span></span><span class="rcell">902 MB</span></div>
+    <div class="row"><span class="kpill k-WV">WV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.wv</span></span><span class="rcell">941 MB</span></div>
+  </div></div>
+  <div class="deck mk-b"><div class="glabel">TDR-01_chorus_take3</div><div class="rows">
+    <div class="row primary selected"><span class="kpill k-WAV">WAV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.WAV</span></span><span class="rcell">1.33 GB</span></div>
+    <div class="row"><span class="kpill k-MKA">MKA</span><span class="rname"><span class="nm">TDR-01_chorus_take3.mka</span></span><span class="rcell">902 MB</span></div>
+    <div class="row"><span class="kpill k-WV">WV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.wv</span></span><span class="rcell">941 MB</span></div>
+  </div></div>
+
+  <div class="sh">3 · Primary + other rows Selected<span>the common batch case</span></div>
+  <div class="deck mk-a"><div class="glabel">TDR-01_chorus_take3</div><div class="rows">
+    <div class="row primary"><span class="kpill k-WAV">WAV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.WAV</span><span class="badge primary">PRIMARY</span></span><span class="rcell">1.33 GB</span></div>
+    <div class="row selected"><span class="kpill k-MKA">MKA</span><span class="rname"><span class="nm">TDR-01_chorus_take3.mka</span></span><span class="rcell">902 MB</span></div>
+    <div class="row selected"><span class="kpill k-WV">WV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.wv</span></span><span class="rcell">941 MB</span></div>
+  </div></div>
+  <div class="deck mk-b"><div class="glabel">TDR-01_chorus_take3</div><div class="rows">
+    <div class="row primary"><span class="kpill k-WAV">WAV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.WAV</span></span><span class="rcell">1.33 GB</span></div>
+    <div class="row selected"><span class="kpill k-MKA">MKA</span><span class="rname"><span class="nm">TDR-01_chorus_take3.mka</span></span><span class="rcell">902 MB</span></div>
+    <div class="row selected"><span class="kpill k-WV">WV</span><span class="rname"><span class="nm">TDR-01_chorus_take3.wv</span></span><span class="rcell">941 MB</span></div>
+  </div></div>
+</div>
+
+<footer>
+  <p><b>Context, neutrally:</b> #44 named the marker "accent bar / PRIMARY chip". Variant A was built as chip + full outline because one-sided bars on rounded boxes are a craft-floor refusal in this repo's design guidance. Variant B renders #44's bar option as written — including how the orange bar sits on the blue selection in state 2.</p>
+  <p>Both variants keep the two independent channels (selection highlight vs Primary marker). A <b>bar + chip hybrid</b> is also possible if you want both. The inspector header's PRIMARY chip is unaffected by this choice.</p>
+  <p class="q">Which marker should the workspace use — A, B, or the hybrid?</p>
+</footer>
+
+<script>
+"use strict";
+const btn = document.getElementById("theme-btn");
+function setTheme(next){
+  document.documentElement.dataset.theme = next;
+  btn.textContent = "Theme: " + (next === "white" ? "White" : "Black");
+}
+btn.onclick = () => setTheme(document.documentElement.dataset.theme === "white" ? "black" : "white");
+const p = new URLSearchParams(location.search);
+if (p.get("theme") === "black") setTheme("black");
+</script>
+</body>
+</html>
